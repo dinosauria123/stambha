@@ -2065,18 +2065,21 @@ impl Methods {
     /// dictionary is published again for it.
     fn retime(&mut self, refresh: u32) -> Result<()> {
         let ticks = refresh_ticks(refresh);
-        if ticks == self.refresh_ticks {
-            return Ok(());
-        }
+        // Set the scanout even when the rate did not move: the DCP's mode
+        // set is also what leaves the firmware panel's backlight off, and the
+        // scanout's set_refresh re-applies it.
         self.scanout
             .as_mut()
             .ok_or_else(|| refuse!("the DCP has no scanout to set the refresh of"))?
             .set_refresh(refresh)?;
-        self.refresh_ticks = ticks;
-        self.publish_property(
-            DISPLAY_REFRESH,
-            modes::display_refresh(self.refresh_ticks, COUNTER_HZ),
-        )
+        if ticks != self.refresh_ticks {
+            self.refresh_ticks = ticks;
+            self.publish_property(
+                DISPLAY_REFRESH,
+                modes::display_refresh(self.refresh_ticks, COUNTER_HZ),
+            )?;
+        }
+        Ok(())
     }
 
     fn queue_hotplug(&mut self) -> Result<()> {
