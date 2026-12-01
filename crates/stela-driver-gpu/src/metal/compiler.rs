@@ -63,7 +63,7 @@ use super::{
     },
     stitching::{StitchedGraph, StitchedNode},
     vertex::{Attribute, STRIDE_DYNAMIC, StageInputDescriptor, VertexDescriptor, VertexFormat},
-    vulkan::{object::ShaderCode, physical::PhysicalDevice},
+    vulkan::{DriverId, object::ShaderCode, physical::PhysicalDevice},
 };
 use alloc::{
     borrow::Cow,
@@ -417,6 +417,12 @@ impl AirCompiler {
     pub unsafe fn new(service: Service, device: &PhysicalDevice) -> Self {
         let limits = &device.limits;
         let mesh = limits.mesh;
+        // Haswell's hasvk has no fragment shader interlock, so it reports no
+        // raster order groups; ELK's FS backend still lowers the interlock
+        // intrinsics with its software fence. Let the AIR translator use that
+        // path for the storage-attachment shaders WindowServer needs.
+        let hasvk = device.identity.driver_id == DriverId::IntelOpenSourceMesa
+            && !device.features.descriptor_indexing;
         let varying_components = limits
             .max_vertex_output_components
             .min(limits.max_fragment_input_components);
@@ -437,7 +443,8 @@ impl AirCompiler {
             max_mesh_vertices: mesh.map_or(0, |mesh| mesh.max_mesh_output_vertices),
             max_mesh_primitives: mesh.map_or(0, |mesh| mesh.max_mesh_output_primitives),
             stencil_export: limits.stencil_export.into(),
-            raster_order_groups: device.features.fragment_shader_pixel_interlock.into(),
+            raster_order_groups: (device.features.fragment_shader_pixel_interlock || hasvk)
+                .into(),
             fragment_tests: super::capabilities::fragment_tests(device).into(),
             // Metal's atomic_float adds on device and threadgroup memory;
             // a device without Vulkan's adds there (ANV before LSC) takes
