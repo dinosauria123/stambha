@@ -1230,9 +1230,11 @@ impl HeapLayout {
             // hasvk on Haswell: no descriptor indexing and a binding table of
             // 240 entries per stage, so the heap must fit it. Its update-
             // after-bind limits still report a million images, which the
-            // layout pass cannot place.
+            // layout pass cannot place. 238 leaves the two entries the set
+            // places before these arrays, and gives WindowServer 64 samplers
+            // instead of the 16 that ran out first.
             if !physical.features.descriptor_indexing {
-                layout.counts = [64, 64, 16, 16, 16];
+                layout.counts = [64, 64, 64, 23, 23];
             }
         }
         layout

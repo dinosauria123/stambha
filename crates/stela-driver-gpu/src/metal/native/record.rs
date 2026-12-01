@@ -475,12 +475,18 @@ impl Recorder<'_> {
                     slope,
                 } => {
                     device.cmd_set_depth_bias_enable(buffer, enable);
-                    let info = vk::DepthBiasInfoEXT::default()
-                        .depth_bias_constant_factor(constant)
-                        .depth_bias_clamp(clamp)
-                        .depth_bias_slope_factor(slope);
-                    let bias = unsupported(fns.depth_bias.as_ref(), "dynamic depth bias")?;
-                    (bias.fp().cmd_set_depth_bias2_ext)(buffer, &info);
+                    if let Some(bias) = fns.depth_bias.as_ref() {
+                        let info = vk::DepthBiasInfoEXT::default()
+                            .depth_bias_constant_factor(constant)
+                            .depth_bias_clamp(clamp)
+                            .depth_bias_slope_factor(slope);
+                        (bias.fp().cmd_set_depth_bias2_ext)(buffer, &info);
+                    } else {
+                        // Gen7.5 has no VK_EXT_depth_bias_control. The core
+                        // call carries the same constant, clamp and slope,
+                        // with the default representation.
+                        device.cmd_set_depth_bias(buffer, constant, clamp, slope);
+                    }
                 }
                 Command::SetBlendConstants(constants) => {
                     device.cmd_set_blend_constants(buffer, constants);
