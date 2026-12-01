@@ -19,6 +19,8 @@ mod before;
 #[cfg(feature = "nvk")]
 pub(super) mod client;
 #[cfg(feature = "nvk")]
+pub(crate) mod code;
+#[cfg(feature = "nvk")]
 pub(super) mod display;
 #[cfg(feature = "nvk")]
 mod file;
@@ -5014,7 +5016,7 @@ impl PumpPart {
 /// device memory (`iounmap`), Linux pages (`vfree`, `vunmap`), the C
 /// library's file mappings (`munmap`, fixed remaps) and task stacks. Each
 /// costs one shootdown of every other processor.
-static UNMAPS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static UNMAPS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// The [`UNMAPS`] sources.
 #[derive(Clone, Copy)]
@@ -5025,6 +5027,8 @@ pub(super) enum Unmapped {
     Files,
     #[cfg_attr(not(feature = "nvk"), allow(dead_code))]
     Stacks,
+    #[cfg_attr(not(feature = "nvk"), allow(dead_code))]
+    Code,
 }
 
 /// Counts one page-window unmapping from `source`.
@@ -5535,7 +5539,7 @@ pub(super) fn pump_report(tsc_hz: u64) -> Option<String> {
     if serving.is_empty() {
         serving.push('-');
     }
-    let [device, pages, files, stacks] = UNMAPS.each_ref().map(take);
+    let [device, pages, files, stacks, code] = UNMAPS.each_ref().map(take);
     let boot = take(&PUMPS.by_taker[Taker::Boot as usize]);
     let waiting = take(&PUMPS.by_taker[Taker::Waiting as usize]);
     #[cfg(feature = "nvk")]
@@ -5547,7 +5551,7 @@ pub(super) fn pump_report(tsc_hz: u64) -> Option<String> {
          by_deadline={by_deadline} idle={} deferred={} mean_us={} longest_us={} \
          delay_mean_us={} delay_longest_us={} next_us={next_us} next_timer={} \
          step_longest_us={} step_shootdowns={} step_serving={serving} \
-         unmaps={device}/{pages}/{files}/{stacks} by_boot={boot} by_waiting={waiting} \
+         unmaps={device}/{pages}/{files}/{stacks}/{code} by_boot={boot} by_waiting={waiting} \
          by_poster={} woken={} turn_busy={} wakes_held={} boot_delay_mean_us={} boot_delay_longest_us={} \
          waiting_delay_mean_us={} waiting_delay_longest_us={}",
         take(&PUMPS.quiet),

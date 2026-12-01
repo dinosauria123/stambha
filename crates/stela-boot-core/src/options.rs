@@ -39,6 +39,14 @@ pub const MAX_MEDIUM_READ_AHEAD: usize = 16;
 pub const VERIFY_ON_READ: &str = "--verify-on-read";
 pub const UPDATE_RESTORE: &str = mount_interface::UPDATE_RESTORE_OPTION;
 pub const EXTERNAL_DISKS: &str = "--external-disks";
+/// Leave the guest's modeled keyboard and pointer unplugged from the native
+/// hub (`--no-guest-hid`), so macOS cannot bind a DriverKit HID driver to
+/// its three `IOUSBHostInterface`s.
+pub const NO_GUEST_HID: &str = "--no-guest-hid";
+/// Do not link the StelaGPU kext into the guest's auxiliary kernel
+/// collection (`--no-guest-gpu-kext`), so `/arm-io/stela-gpu0` has no client
+/// holding the IORegistry root busy.
+pub const NO_GUEST_GPU_KEXT: &str = "--no-guest-gpu-kext";
 pub const NATIVE_CORES: &str = "--native-cores";
 pub const GUEST_PES: &str = "--guest-pes";
 /// The board's code window in MiB (`--code-window MIB`), in place of the
@@ -635,6 +643,12 @@ pub struct System {
     /// Give the guest a USB Ethernet adapter bridged to a host network
     /// adapter of its own (`--guest-network`).
     pub guest_network: bool,
+    /// Cable the guest's modeled keyboard and pointer to the native hub
+    /// (`--no-guest-hid` leaves that port disconnected).
+    pub guest_hid: bool,
+    /// Whether the guest links the StelaGPU kext (`--no-guest-gpu-kext`
+    /// leaves that IORegistry node without a client).
+    pub guest_gpu_kext: bool,
     /// Give the guest's SMC a battery and AC adapter: the host's
     /// (`--battery`) or a synthetic one (`--test-battery PERCENT,STATE`).
     /// Without either the SMC answers as the Mac mini's.
@@ -746,6 +760,8 @@ impl Default for System {
             usb4_approved: Vec::new(),
             external_disks: false,
             guest_network: false,
+            guest_hid: true,
+            guest_gpu_kext: true,
             battery: None,
             ssid: None,
             wifi_key: None,
@@ -1218,6 +1234,8 @@ impl fmt::Display for System {
         }
         line.flag(EXTERNAL_DISKS, self.external_disks)?;
         line.flag("--guest-network", self.guest_network)?;
+        line.flag(NO_GUEST_HID, !self.guest_hid)?;
+        line.flag(NO_GUEST_GPU_KEXT, !self.guest_gpu_kext)?;
         line.flag(BATTERY, self.battery == Some(Battery::Host))?;
         line.value(
             TEST_BATTERY,

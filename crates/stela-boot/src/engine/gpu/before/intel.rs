@@ -64,14 +64,13 @@ pub(super) static INTEL: Before = Before {
             _ => {}
         }
         let inventory = files(adapter.device)?;
+        // Haswell's i915 needs no downloaded display program: its Video BIOS
+        // Table is still bound under i915's target.
         let target = inventory
             .requests()
             .first()
-            .ok_or(ServiceError::Refused(
-                "the GPU has no pinned firmware recipe",
-            ))?
-            .view()
-            .target;
+            .map(|request| request.view().target)
+            .unwrap_or(stela_loader::host_firmware::recipes::I915_TARGET);
         let table = video_bios_table(&mut observed, target);
         let name = format!("{:04x}", adapter.device);
         let names = drivers.names();
@@ -88,7 +87,13 @@ pub(super) static INTEL: Before = Before {
             searched.extend(host_bridge(&observed));
         }
         Ok(Identified {
-            firmware: select_firmware(&inventory, &name, catalog, table.map(|table| (table, VBT)))?,
+            firmware: select_firmware(
+                &inventory,
+                &name,
+                catalog,
+                table.map(|table| (table, VBT)),
+                Some(stela_loader::host_firmware::recipes::I915_TARGET),
+            )?,
             identity: None,
             chip,
             parameters: Some(drivers.parameters(adapter.device, table.is_some(), address)),
@@ -194,6 +199,13 @@ impl Drivers {
             self.xe.then_some("xe"),
         ];
         for driver in drivers.into_iter().flatten() {
+            if driver == "i915" {
+                // Probe has been failing in display setup with -ENOMEM after
+                // macOS leaves the Haswell panel in a stuck PPS state. The
+                // guest's frames come from lavapipe, so keep GEM/GT and leave
+                // i915's display side out of this experimental image.
+                words.push(alloc::string::String::from("i915.disable_display=1"));
+            }
             if table {
                 words.push(gpu::command_line::video_bios_table(driver, VBT));
             }

@@ -57,7 +57,13 @@ impl ParseState<'_> {
                 }
             }
             MAINTENANCE_WRITE => options.maintenance_write = true,
-            SINGLE_USER => options.single_user = true,
+            SINGLE_USER => {
+                options.single_user = true;
+                // A plain single-user boot leaves the shell unanswered (no
+                // COM1 on this PC) and spins. Run the maintenance driver so
+                // diagnostic commands are typed and the shell reboots cleanly.
+                options.bundle_repair = true;
+            }
             SCANOUT_MIRROR => options.scanout_mirror = true,
             "--monitor-trace" => options.monitor_trace = true,
             "--display-trace" => options.display_trace = true,
@@ -215,6 +221,8 @@ impl ParseState<'_> {
                 options.usb_storage.push(String::from(serial));
             }
             "--guest-network" => options.guest_network = true,
+            NO_GUEST_HID => options.guest_hid = false,
+            NO_GUEST_GPU_KEXT => options.guest_gpu_kext = false,
             BATTERY => {
                 if options.battery.replace(Battery::Host).is_some() {
                     return Err(Error::DuplicateBattery);

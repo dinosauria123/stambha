@@ -404,6 +404,8 @@ pub struct Service<B: Backend, C: Compiler> {
     /// What the last call made, for the platform's log: a render pipeline's
     /// stages and vertex fetch.
     noted: Option<String>,
+    /// Told of a call's steps, so a call that never returns names where.
+    trace: fn(&str),
     /// Command buffers whose commit failed, which did none of their work.
     dropped: Dropped,
     /// The last call's operation and status, for the platform's timing.
@@ -475,6 +477,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             failed_at: 0,
             waiting_from: None,
             noted: None,
+            trace: |_| {},
             dropped: Dropped::default(),
             served: (0, Status::Ok),
             loss_described: false,

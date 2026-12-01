@@ -120,7 +120,10 @@ pub fn admit_named(
 /// The AMD stack's admission: the Vulkan device must be RADV's, for a
 /// family amdgpu's interface names.
 #[cfg(feature = "amdgpu-port")]
-pub const ADMISSION: Admission = Admission { admit };
+pub const ADMISSION: Admission = Admission {
+    admit,
+    emulations: |_| crate::metal::vulkan::backend::Emulations::EMPTY,
+};
 
 #[cfg(feature = "amdgpu-port")]
 fn admit(
@@ -181,6 +184,7 @@ pub const DRIVER: super::native::Driver = {
         // RADV's file waits for.
         keep_lost: true,
         check_first_submission: true,
+        software: false,
     }
 };
 

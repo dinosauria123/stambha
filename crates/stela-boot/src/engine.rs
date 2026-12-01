@@ -34,7 +34,7 @@ pub(crate) mod install;
 mod install_progress;
 pub(crate) mod interrupts;
 mod kernel_work;
-mod large_blocks;
+pub(crate) mod large_blocks;
 mod lid;
 pub(crate) use kernel_work::FirmwareContext;
 mod network;
@@ -668,6 +668,7 @@ impl ConsoleSink for GuestConsole {
 
     fn transmit(&mut self, byte: u8) -> Result<(), ConsoleBusy> {
         // Each byte, for the shell's prompt, which ends no line.
+        crate::console::guest(&[byte]);
         if let Some(driver) = self.repair() {
             driver.output(byte, Self::millis());
             self.report_repair();

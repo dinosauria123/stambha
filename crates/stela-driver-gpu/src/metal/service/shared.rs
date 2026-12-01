@@ -77,7 +77,7 @@ use crate::metal::{
         backend::{Backend, Outside},
     },
 };
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, format, string::String, sync::Arc, vec::Vec};
 use core::{
     any::Any,
     cell::UnsafeCell,
@@ -432,6 +432,9 @@ pub struct ServiceHost {
     pub run: fn(u64, &mut dyn FnMut()),
     /// Told why the service refused a guest's call.
     pub report: fn(&str),
+    /// Told of each call's start and end, so a boot that stops mid-call
+    /// names the operation it was in.
+    pub trace: fn(&str),
     /// Told what a guest's call made, such as a render pipeline's stages and
     /// vertex fetch.
     pub note: fn(&str),
@@ -451,6 +454,19 @@ pub struct ServiceHost {
     /// to start it ([`SharedService::run_job`]) rather than leave it to the
     /// next one that looks.
     pub job_waiting: fn(),
+}
+
+/// Logs a call's return even when the caller leaves early: a boot that
+/// stops with an `IN` and no `OUT` names the call it was in.
+struct CallTrace {
+    trace: fn(&str),
+    line: String,
+}
+
+impl Drop for CallTrace {
+    fn drop(&mut self) {
+        (self.trace)(&self.line);
+    }
 }
 
 /// A guest call the gate served, in the platform's ticks: the PE that rang
@@ -701,6 +717,7 @@ impl<B: Backend, C: Compiler> SharedService<B, C> {
 
 impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     pub fn new(mut service: Service<B, C>, host: ServiceHost) -> Self {
+        service.trace = host.trace;
         service.device().set_clock(host.ticks);
         // Completion needs no invalidation when every host-visible memory
         // type is coherent.
@@ -1803,6 +1820,15 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
         caller: &mut dyn CallerMemory,
     ) -> Result<(), CallerFault> {
         let rang = (self.host.ticks)();
+        let operation = read_call(record, caller).map_or(0, |call| call.operation);
+        let connection_id = connection.get();
+        (self.host.trace)(&format!(
+            "CALL IN op={operation:#x} c={connection_id}"
+        ));
+        let mut trace = CallTrace {
+            trace: self.host.trace,
+            line: format!("CALL OUT op={operation:#x} c={connection_id} status=early"),
+        };
         let served_at_once = |operation: u32, status: Status| {
             let left = (self.host.ticks)();
             (self.host.served)(Served {
@@ -2004,6 +2030,10 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             longest_wait: waited,
             gave_up: false,
         });
+        trace.line = format!(
+            "CALL OUT op={operation:#x} c={connection_id} status={status:?}"
+        );
+        drop(trace);
         for reason in &refused {
             (self.host.report)(reason);
         }

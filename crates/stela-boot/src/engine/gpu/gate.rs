@@ -396,6 +396,10 @@ unsafe fn with_interrupts<R>(body: impl FnOnce() -> R) -> R {
 /// lost device's fault dump is logged as it comes, as `GPU FAULT` lines:
 /// the service bounds it, and each of its lines says something new; its
 /// opening is followed by the kernel's lines of the fault.
+fn trace(line: &str) {
+    output::arguments(format_args!("GPU TRACE {line}\n"));
+}
+
 fn report(reason: &str) {
     static SEEN: Seen<512> = Seen::new();
     if let Some(dump) = reason.strip_prefix(fault_dump::PREFIX) {
@@ -505,6 +509,7 @@ fn driver_message(text: &str) {
     if let Some(unheld) = SEEN.first_time(text) {
         slice::without_yields(|| {
             output::arguments(format_args!("GPU DRIVER {text}{unheld}\n"));
+            output::flush_log();
             report_peaks();
         });
     }
@@ -1149,14 +1154,18 @@ fn report_lock(tsc_hz: u64) {
             let deferrals = calls.deferrals.swap(0, Ordering::Relaxed);
             let held = calls.held.load(Ordering::Relaxed);
             let waited = calls.waited.load(Ordering::Relaxed);
-            (key != 0 && (held | waited | compiled) != 0).then_some((
-                key - 1,
-                held,
-                waited,
-                longest_wait,
-                compiled,
-                deferrals,
-            ))
+            // `then_some` evaluates its argument even when the condition is
+            // false; a zero key would then underflow before being filtered.
+            (key != 0 && (held | waited | compiled) != 0).then(|| {
+                (
+                    key - 1,
+                    held,
+                    waited,
+                    longest_wait,
+                    compiled,
+                    deferrals,
+                )
+            })
         })
         .collect();
     if rows.is_empty() {
@@ -1307,6 +1316,7 @@ fn service(
             stack,
             run,
             report,
+            trace,
             note,
             ticks: host::rdtsc,
             served,
@@ -1426,10 +1436,16 @@ pub(super) fn metal_choice(
     let candidates: Vec<_> = bound
         .iter()
         .enumerate()
-        .map(|(index, bound)| stela_drivers::gpu::stack::Candidate {
-            draws: bound.stack.draws(),
-            integrated: integrated(index, bound),
-            drives_display: display == Some(index),
+        .map(|(index, bound)| {
+            // A Haswell GPU whose own Vulkan driver cannot serve Metal still
+            // draws on lavapipe while its kernel driver shows the display.
+            let draws = bound.stack.draws()
+                || stela_drivers::gpu::stack::software_for(u32::from(bound.drm.device)).is_some();
+            stela_drivers::gpu::stack::Candidate {
+                draws,
+                integrated: integrated(index, bound),
+                drives_display: display == Some(index),
+            }
         })
         .collect();
     stela_drivers::gpu::stack::metal_devices(&candidates)
@@ -1483,28 +1499,32 @@ fn open_gpu(gpu: &Installed, index: usize, bound: &Bound) -> Result<Arc<Shared>,
         crate::output::arguments(format_args!("GPU {}: {reason}\n", bound.name));
         Err(String::from(reason))
     };
-    if !bound.stack.draws() {
+    // Read before the GPU's first work, for the guest's `StelaHost`, with
+    // what the driver says of the chip, for the summary below: once the GPU
+    // hung, a file's close may wait for the driver's reset. The chip is also
+    // what tells us to draw on lavapipe, so read it before the drawing check.
+    let Some(chip) = client::query(index as u32, bound.stack.kernel.chip) else {
+        return refuse("no chipset reported");
+    };
+    // An image with lavapipe draws on the software stack for a Haswell GPU
+    // whose own Vulkan driver cannot serve Metal; i915 still drives the panel.
+    let metal_stack = stela_drivers::gpu::stack::software_for(chip).unwrap_or(bound.stack);
+    if !metal_stack.draws() {
         // Its kernel driver shows frames; `display` takes its outputs.
         return Err(String::from("this image has no Vulkan driver for it"));
     }
-    // Read before the GPU's first work, for the guest's `StelaHost`, with
-    // what the driver says of the chip, for the summary below: once the GPU
-    // hung, a file's close may wait for the driver's reset.
     let facts = client::remember_memory(index as u32, bound.stack);
     let shares_memory = integrated(index, bound);
     let link = match PcieLink::admitted(bound.link, shares_memory) {
         Ok(link) => link,
         Err(reason) => return refuse(reason),
     };
-    let Some(chip) = client::query(index as u32, bound.stack.kernel.chip) else {
-        return refuse("no chipset reported");
-    };
     let Some(stack) = Stack::map(gpu.window, STACK_BYTES) else {
         return refuse("no memory for its service");
     };
     let top = stack.top();
     let target = Gpu {
-        stack: bound.stack,
+        stack: metal_stack,
         pci: PciBusInfo {
             domain: bound.drm.segment.into(),
             bus: bound.drm.bus.into(),

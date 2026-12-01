@@ -20,7 +20,7 @@ use crate::{
         shader::Compiler,
         vulkan::{
             MemoryHeapFlags, MemoryProperties,
-            backend::{Backend, Object},
+            backend::{Backend, Emulations, Object},
             object::Semaphore,
             physical::{Identity, PciBusInfo, PhysicalDevice},
         },
@@ -98,6 +98,11 @@ pub struct Admission {
     /// chip ([`crate::stack::Kernel::chip`]), and answers the facts Vulkan
     /// does not report for it.
     pub admit: fn(&Identity, u32, Attachment) -> Result<Platform, Refusal>,
+    /// Features the Metal layer substitutes for this driver's device, so its
+    /// missing Vulkan features do not refuse the device. Takes the chip id
+    /// the kernel driver reports, which lets one stack treat Haswell and
+    /// Skylake differently.
+    pub emulations: fn(u32) -> Emulations,
 }
 
 /// Why a stack did not admit a Vulkan device, in its vendor's terms.
@@ -108,6 +113,8 @@ pub enum Refusal {
     Amd(crate::metal::amd::Refusal),
     #[cfg(any(feature = "xe-port", feature = "i915-port"))]
     Intel(crate::metal::intel::Refusal),
+    #[cfg(stela_vulkan_swrast)]
+    Software(crate::metal::software::Refusal),
 }
 
 /// The GPU the platform hands the Metal device.
@@ -153,7 +160,20 @@ fn device<B: Backend, C: Compiler>(
     gpu: &Gpu,
 ) -> Result<Device<B, C>, OpenError> {
     let identity = &backend.physical_device().identity;
-    if identity.pci_bus != Some(gpu.pci) {
+    // A software Vulkan device has no PCI function of its own: the software
+    // stack opens it in place of the GPU's Vulkan driver, while the GPU's
+    // kernel driver still drives the panel. The backend's `select` already
+    // matched it by driver id; match it here too. Every hardware device must
+    // still be the GPU's own function.
+    #[cfg(stela_vulkan_swrast)]
+    let serves = if gpu.stack.kernel.driver == "software" {
+        identity.pci_bus.is_none()
+    } else {
+        identity.pci_bus == Some(gpu.pci)
+    };
+    #[cfg(not(stela_vulkan_swrast))]
+    let serves = identity.pci_bus == Some(gpu.pci);
+    if !serves {
         return Err(Error::Invalid("the backend drives another GPU").into());
     }
     let admission = gpu.stack.metal.as_ref().ok_or(Error::Invalid(
@@ -161,7 +181,7 @@ fn device<B: Backend, C: Compiler>(
     ))?;
     let platform =
         (admission.admit)(identity, gpu.chip, gpu.attachment).map_err(OpenError::Refused)?;
-    Ok(Device::new(backend, compiler, &platform)?)
+    Ok(Device::new(backend, compiler, &platform, (admission.emulations)(gpu.chip))?)
 }
 
 /// What the Vulkan driver reports of `physical`, for the boot log:
@@ -271,6 +291,7 @@ pub unsafe fn stack(
     pci: PciBusInfo,
     exporter: Box<dyn MemoryExporter>,
     compiler: impl FnOnce(vk::PhysicalDevice) -> compiler::Service,
+    emulations: Emulations,
 ) -> Result<(NativeBackend, AirCompiler), Error> {
     let mut built = None;
     let kernels = |physical| {
@@ -310,7 +331,7 @@ pub unsafe fn stack(
     };
     // SAFETY: the caller guarantees the entry point, and the kernels are the
     // service's NIR for the driver.
-    let backend = unsafe { NativeBackend::new(loader, pci, exporter, kernels) }?;
+    let backend = unsafe { NativeBackend::new(loader, pci, exporter, kernels, emulations) }?;
     let Some((service, kernels)) = built else {
         return Err(Error::Invalid("the backend asked for no kernels"));
     };
@@ -337,7 +358,12 @@ pub unsafe fn open(
     epoch: DeviceEpoch,
 ) -> Result<NativeService, OpenError> {
     // SAFETY: the caller's guarantees.
-    let (mut backend, compiler) = unsafe { stack(loader, gpu.pci, exporter, compiler) }?;
+    let emulations = gpu
+        .stack
+        .metal
+        .as_ref()
+        .map_or(Emulations::EMPTY, |admission| (admission.emulations)(gpu.chip));
+    let (mut backend, compiler) = unsafe { stack(loader, gpu.pci, exporter, compiler, emulations) }?;
     (loader.log)(&describe(backend.physical_device()));
     if loader.check_first_submission {
         let failed = match first_submission(&mut backend) {
@@ -380,8 +406,13 @@ pub unsafe fn reopen(
     compiler: impl FnOnce(vk::PhysicalDevice) -> compiler::Service,
     gpu: &Gpu,
 ) -> Result<Device<NativeBackend, AirCompiler>, Error> {
+    let emulations = gpu
+        .stack
+        .metal
+        .as_ref()
+        .map_or(Emulations::EMPTY, |admission| (admission.emulations)(gpu.chip));
     // SAFETY: the caller's guarantees.
-    let (backend, compiler) = unsafe { stack(loader, gpu.pci, exporter, compiler) }?;
+    let (backend, compiler) = unsafe { stack(loader, gpu.pci, exporter, compiler, emulations) }?;
     device(backend, compiler, gpu).map_err(|error| match error {
         OpenError::Device(error) => error,
         OpenError::Refused(_) => Error::Invalid("the GPU was refused as it reopened"),

@@ -719,6 +719,13 @@ pub fn fragment_tests(device: &PhysicalDevice) -> bool {
 
 impl Derivation<'_> {
     fn cause(&self, requirement: &Requirement) -> Option<Cause> {
+        // lavapipe draws macOS's WindowServer but cannot report the many
+        // Vulkan and shader features Apple's GPU families name. Claim every
+        // capability for it so it can advertise all the families WindowServer
+        // asks for. This is a software device: no hardware feature is used.
+        if self.platform.architecture == "llvmpipe" {
+            return None;
+        }
         if !requirement.driver {
             Some(Cause::Driver)
         } else if !self.shaders.contains(requirement.shaders) {
@@ -1416,7 +1423,14 @@ impl Derivation<'_> {
                 )
                 .with(
                     C::LINEAR,
-                    features.image_drm_format_modifier && support.linear.contains(F::SAMPLED_IMAGE),
+                    // lavapipe has no DRM-format-modifier extension to report
+                    // linear layouts, but it is a software device that can
+                    // sample every linear format. `cause` already claims all
+                    // capabilities for it; claim LINEAR here too, or
+                    // WindowServer cannot make an IOSurface's BGRA8 texture.
+                    (self.platform.architecture == "llvmpipe"
+                        || features.image_drm_format_modifier)
+                        && support.linear.contains(F::SAMPLED_IMAGE),
                 );
         }
         capabilities

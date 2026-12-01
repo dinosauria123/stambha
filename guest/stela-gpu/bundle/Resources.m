@@ -1151,9 +1151,12 @@ StelaGPUEvent *stela_event(StelaGPUDevice *device, id event)
 	StelaFailure failure;
 	uint64_t memory = [self importAddress:bytes length:page_aligned(length) failure:&failure];
 	if (memory == 0) {
-		stela_report([[NSString stringWithFormat:@"newBufferWithBytesNoCopy:%p length:%lu", bytes, length] UTF8String],
+		/* The guest kernel could not wire the client's pages. Fall back to
+		 * a private, CPU-reachable allocation and copy, which keeps the
+		 * caller running even though sharing is lost. */
+		stela_report([[NSString stringWithFormat:@"newBufferWithBytesNoCopy:%p length:%lu (copying)", bytes, length] UTF8String],
 			     &failure);
-		return nil;
+		return [self newBufferWithBytes:bytes length:length options:options];
 	}
 	StelaNewImportedBufferRequest request = {.memory = memory, .length = length, .options = options};
 	StelaBufferResponse response;

@@ -14,7 +14,7 @@ use super::{
     timing::{CallPhases, Recorder},
     vulkan::{
         BufferCreate, BufferUsage, MemoryProperties,
-        backend::{Backend, Descriptor, Object, requirements},
+        backend::{Backend, Descriptor, Emulations, Object, requirements},
         object::{Buffer, BufferInfo, Memory, MemoryRequest, Semaphore},
     },
 };
@@ -362,9 +362,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
 
     /// Opens the device, refusing Vulkan devices that lack a feature the
     /// binding ABI or command model relies on.
-    pub fn new(mut backend: B, compiler: C, platform: &Platform) -> Result<Self> {
+    pub fn new(
+        mut backend: B,
+        compiler: C,
+        platform: &Platform,
+        emulations: Emulations,
+    ) -> Result<Self> {
         let physical = backend.physical_device();
-        if let Some(missing) = requirements(&physical.features)
+        if let Some(missing) = requirements(&physical.features, emulations)
             .iter()
             .find(|requirement| !requirement.present)
         {

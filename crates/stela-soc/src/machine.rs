@@ -399,6 +399,10 @@ pub struct UsbCables {
     /// The keyboard also has a HID System Control interface, for the
     /// host's request that the guest sleep ([`AppleDevices::system_sleep`]).
     pub system_control: bool,
+    /// Leave the keyboard and pointer's hub port disconnected. macOS then
+    /// creates no `IOUSBHostInterface`s for the modeled HID function, whose
+    /// DriverKit match can hold the IORegistry root busy.
+    pub hide_input: bool,
     /// An emulated Magic Trackpad 2 fed the host's touch frames, on the
     /// hub's last port at full speed; refused by a build without
     /// stela-soc's `trackpad` feature.
@@ -436,6 +440,8 @@ impl UsbCables {
 /// it.
 struct Attachments {
     input: Peripheral,
+    /// Whether the keyboard and pointer's port is disconnected.
+    hide_input: bool,
     /// Only a build with the trackpad model has one to cable.
     #[cfg(any(feature = "trackpad", test))]
     trackpad: Option<Trackpad>,
@@ -471,6 +477,12 @@ impl Attachments {
 }
 
 impl hub::Ports for Attachments {
+    fn attached(&self, port: usize) -> bool {
+        // Port 1 is the keyboard and pointer. Leaving it disconnected keeps
+        // macOS from making the three HID `IOUSBHostInterface`s that a
+        // DriverKit driver can leave holding the registry root busy.
+        !(self.hide_input && port == 0)
+    }
     fn count(&self) -> usize {
         1 + usize::from(self.has_trackpad())
             + usize::from(self.network.is_some())

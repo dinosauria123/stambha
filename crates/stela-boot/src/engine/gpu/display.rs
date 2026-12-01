@@ -914,5 +914,8 @@ pub(in crate::engine) fn awaited(screen: Option<Framebuffer>) -> Option<Box<dyn 
     output::arguments(format_args!(
         "DISPLAY no GPU display yet: looking for one in {width}x{height} once a second\n"
     ));
+    // No GPU output shows a display, so the retired GOP frame is still the
+    // only panel. Keep Stela's text there for the guest's console.
+    crate::console::reclaim_after_retirement();
     Some(Box::new(scanout))
 }
