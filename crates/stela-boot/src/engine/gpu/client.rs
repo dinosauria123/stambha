@@ -1127,6 +1127,7 @@ fn request_code(operation: &Operation) -> u32 {
         Operation::Seek(..) => HostCall::Seek,
         Operation::BacklightInfo(_) => HostCall::BacklightInfo,
         Operation::BacklightSet(_) => HostCall::BacklightSet,
+        Operation::BacklightPower(_) => HostCall::BacklightPower,
     };
     call.code()
 }
