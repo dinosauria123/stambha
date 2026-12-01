@@ -10,6 +10,7 @@ pub use stela_contracts::Refusal;
 /// A refused request names the values that decided it.
 pub type Result<T, E = Refusal> = core::result::Result<T, E>;
 
+pub mod acpi_hardware;
 pub mod amd_discovery;
 pub mod aperture;
 #[cfg(target_arch = "x86_64")]
@@ -64,10 +65,12 @@ pub mod guest_bluetooth;
 pub mod guest_screen;
 pub mod guest_session;
 pub mod guest_timeouts;
+pub mod guest_watch;
 pub mod handoff_records;
 pub mod heap;
 #[cfg(target_arch = "x86_64")]
 pub mod host_clock;
+pub mod host_core;
 pub mod host_identity;
 pub mod host_memory;
 #[cfg(target_arch = "x86_64")]
@@ -77,9 +80,11 @@ pub mod host_resources;
 pub mod host_samples;
 pub mod host_speed;
 pub mod hpet;
+pub mod input_pace;
 pub mod install_caution;
 pub mod install_mode;
 pub mod install_progress;
+pub mod intel_guc;
 pub mod interrupt_image;
 pub mod ioapic;
 pub mod irq_context;
@@ -106,6 +111,7 @@ pub mod opregion;
 pub mod options;
 pub mod page_window;
 pub mod paging_controls;
+pub mod panel_backlight;
 pub mod panic_region;
 pub mod parking;
 pub mod passthrough;
@@ -132,6 +138,7 @@ pub mod running_record;
 pub mod screen;
 pub mod service_watch;
 pub mod shadow_fills;
+pub mod shadow_leaf;
 pub mod shutdown;
 pub mod smi;
 pub mod source_health;
@@ -155,6 +162,7 @@ pub mod video_bios;
 pub mod vtd;
 pub mod wifi_hardware;
 pub mod wifi_page;
+pub mod wifi_prompt;
 pub mod wifi_saved;
 pub mod work_status;
 pub mod worker_bindings;

@@ -1020,8 +1020,12 @@ pub fn store_usb_log() {
 pub fn flush_due() {
     let hz = TSC_HZ.load(Ordering::Relaxed);
     let now = rdtsc();
+    let soon = STORE_SOON.swap(false, Ordering::Relaxed);
     flush_where(
         |sink| {
+            if soon {
+                return true;
+            }
             let seconds = match sink.kind {
                 Log::Usb => USB_FLUSH_SECONDS,
                 _ => MACHINE_FLUSH_SECONDS,
@@ -1031,6 +1035,17 @@ pub fn flush_due() {
         false,
     );
 }
+
+/// Make every open log's store due at the next [`flush_due`], whatever its
+/// interval: the service's next look at the logs, within a second, stores
+/// them through the path it always does, never this caller's processor.
+/// For a guest panic, whose lines should reach the stick before the stop.
+pub fn store_soon() {
+    STORE_SOON.store(true, Ordering::Relaxed);
+}
+
+/// [`store_soon`] asked for a store.
+static STORE_SOON: AtomicBool = AtomicBool::new(false);
 
 /// Move the log stores in progress on; nothing to do while none runs.
 pub fn advance_logs() {
@@ -1410,8 +1425,9 @@ fn stopped(message: &str, next: &dyn Fn() -> &'static str) {
 /// What a stopped boot tells the user to do next: where its log is, and how
 /// to read it on any computer with stela.
 pub const STOPPED: &str = "Stambha stopped. Its log is on this USB: on any computer with stambha, \
-    plug in this USB and run `stambha log`, which saves it to log.txt; include that file in a \
-    report. Turn the PC off to try again; Ctrl+Alt+Delete on a laptop's own keyboard restarts it.";
+    plug in this USB and run `stambha log`, which saves it to log.txt, or open the file \
+    \\EFI\\stela\\boot.log on the USB; include it in a report. Turn the PC off to try again; \
+    Ctrl+Alt+Delete on a laptop's own keyboard restarts it.";
 
 /// What a stop whose last lines the USB's log does not hold, as one before
 /// the engine writes the log again, tells the user once the PC's firmware
@@ -1420,7 +1436,8 @@ pub const STOPPED: &str = "Stambha stopped. Its log is on this USB: on any compu
 pub const STOPPED_RECORDED: &str = "Stambha stopped before it could write this part of its log \
     to the USB. This PC keeps its last lines: start Stambha on this PC once more, which copies them \
     into the log on this USB. Then, on any computer with stambha, plug in this USB and run `stambha \
-    log`, which saves it to log.txt; include that file in a report. Turn the PC off to try again; \
+    log`, which saves it to log.txt, or open the file \\EFI\\stela\\boot.log on the USB; include it \
+    in a report. Turn the PC off to try again; \
     Ctrl+Alt+Delete on a laptop's own keyboard restarts it.";
 
 /// What such a stop tells the user when the firmware did not take the

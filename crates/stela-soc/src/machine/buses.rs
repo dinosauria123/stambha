@@ -174,10 +174,18 @@ impl AppleDevices {
                     .as_deref()
                     .ok_or(refuse!("HPM names no firmware"))?,
             );
+            // Not a warning: the keyboard, pointer, USB network, Bluetooth
+            // and USB disks reach macOS through the USB-C connector whose
+            // attach this die reports, so a macOS started without it could
+            // not be used. The stop says how to write the image again.
             let image = firmware(&name).ok_or_else(|| {
                 refuse!(
-                    "board firmware {name} is in neither the boot bundle nor the board's flash, \
-                     which an install fills",
+                    "board firmware {name}, which the Mac's USB-C port controller runs, is in \
+                     neither the boot bundle nor the board's flash in the machine-state area at \
+                     the end of macOS's partition, which a copied disk or a reset of that area \
+                     lacks; without it macOS would start with no keyboard, pointer, USB network \
+                     or Bluetooth, which all reach it through that port. To write it again, boot \
+                     the stick and choose Install macOS, which erases that disk",
                     name
                 )
             })?;

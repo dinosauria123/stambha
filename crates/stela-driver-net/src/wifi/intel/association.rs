@@ -125,6 +125,12 @@ const COEX_HIGH_PRIORITY: u32 = 1 << 5;
 const PROTECTED_TWT_SUPPORTED: u32 = 1 << 3;
 /// `LINK_CONTEXT_MODIFY_ALL` without `LINK_CONTEXT_MODIFY_ACTIVE`.
 const MODIFY_ALL_BUT_ACTIVE: u32 = 0xfe;
+/// `LINK_CONTEXT_MODIFY_HE_PARAMS`.
+const MODIFY_HE_PARAMS: u32 = 1 << 5;
+/// `LINK_CONTEXT_MODIFY_BSS_COLOR_DISABLE`.
+const MODIFY_BSS_COLOR_DISABLE: u32 = 1 << 6;
+/// `LINK_CONTEXT_MODIFY_EHT_PARAMS` (covers `puncture_mask`, only valid with EHT on v1/v2).
+const MODIFY_EHT_PARAMS: u32 = 1 << 7;
 /// `iwl_mvm_protect_assoc`'s 900 ms in `MSEC_TO_TU` time units.
 const ASSOCIATION_PROTECTION_TU: u32 = 900 * 1000 / 1024;
 /// `POWER_KEEP_ALIVE_PERIOD_SEC`.
@@ -452,6 +458,37 @@ pub fn add_link(link: StationLink, seat: u8) -> Vec<u8> {
 pub fn activation(mut configuration: Vec<u8>, active: bool) -> Vec<u8> {
     word(&mut configuration, 24, 1);
     word(&mut configuration, 28, u32::from(active));
+    configuration
+}
+
+/// [`link_config`]'s flags on PR #48's CNVi bring-up: no
+/// `LINK_CONTEXT_MODIFY_EHT_PARAMS`, and without HE neither the HE parameters
+/// nor BSS color.
+pub fn cnvi_link_flags(mut configuration: Vec<u8>, he: bool) -> Vec<u8> {
+    let mut modify = MODIFY_ALL_BUT_ACTIVE & !MODIFY_EHT_PARAMS;
+    if !he {
+        modify &= !(MODIFY_HE_PARAMS | MODIFY_BSS_COLOR_DISABLE);
+    }
+    word(&mut configuration, 24, modify);
+    configuration
+}
+
+/// `iwl_mvm_link_changed` before association: clear `LINK_CONTEXT_MODIFY_HE_PARAMS`
+/// and skip HE flags while `vif->cfg.assoc` is still false.
+pub fn without_he(mut configuration: Vec<u8>) -> Vec<u8> {
+    let modify = u32::from_le_bytes(configuration[24..28].try_into().unwrap())
+        & !(MODIFY_HE_PARAMS | MODIFY_BSS_COLOR_DISABLE);
+    word(&mut configuration, 24, modify);
+    word(&mut configuration, 148, 0);
+    word(&mut configuration, 152, 0);
+    configuration
+}
+
+/// `iwl_mvm_mld_link_info_changed_station` after `BSS_CHANGED_ASSOC`: apply
+/// `LINK_CONTEXT_MODIFY_HE_PARAMS` once the MAC is associated without
+/// repeating `LINK_CONTEXT_MODIFY_BEACON_TIMING`.
+pub fn he_only(mut configuration: Vec<u8>) -> Vec<u8> {
+    word(&mut configuration, 24, MODIFY_HE_PARAMS);
     configuration
 }
 
@@ -1587,5 +1624,82 @@ mod tests {
         assert_eq!(bytes[165], 3);
         assert_eq!(bytes[167], 1);
         assert_eq!(bytes[146..148], 1023u16.to_le_bytes());
+    }
+
+    #[test]
+    fn link_config_omits_eht_and_defers_he_until_associated() {
+        let edca = [AccessCategory {
+            aci: 0,
+            admission_control: false,
+            aifsn: 2,
+            ecw_min: 4,
+            ecw_max: 10,
+            txop_32us: 0,
+        }; 4];
+        let base = LinkState {
+            seat: 0,
+            link: StationLink {
+                address: Mac([2; 6]),
+                id: 0,
+            },
+            band: Band::Ghz5,
+            basic_rates: 1,
+            short_preamble: false,
+            short_slot: true,
+            protection: Protection {
+                erp: false,
+                ht_mode: 0,
+            },
+            width: Width::Mhz20,
+            qos: true,
+            edca: &edca,
+            beacon_interval: 100,
+            dtim_period: 1,
+            nontransmitted: None,
+            he: None,
+        };
+        let legacy = link_config(2, base);
+        // Every other device's flags stay as they were.
+        assert_eq!(u32::from_le_bytes(legacy[24..28].try_into().unwrap()), 0xfe);
+        let legacy = cnvi_link_flags(legacy, false);
+        assert_eq!(u32::from_le_bytes(legacy[24..28].try_into().unwrap()), 0x1e);
+
+        let with_he = link_config(
+            2,
+            LinkState {
+                he: Some(LinkHe {
+                    packet_extension: 0,
+                    uora: None,
+                    mu_edca: None,
+                    color: 3,
+                    color_enabled: false,
+                    rts_threshold: 1023,
+                    uplink_data_disabled: true,
+                }),
+                ..base
+            },
+        );
+        assert_eq!(
+            u32::from_le_bytes(with_he[24..28].try_into().unwrap()),
+            0xfe
+        );
+        let with_he = cnvi_link_flags(with_he, true);
+        assert_eq!(
+            u32::from_le_bytes(with_he[24..28].try_into().unwrap()),
+            0x7e
+        );
+
+        let pre_assoc = without_he(with_he.clone());
+        assert_eq!(
+            u32::from_le_bytes(pre_assoc[24..28].try_into().unwrap()),
+            0x1e
+        );
+        assert_eq!(pre_assoc[148..156], [0; 8]);
+
+        let post_assoc = he_only(with_he);
+        assert_eq!(
+            u32::from_le_bytes(post_assoc[24..28].try_into().unwrap()),
+            0x20
+        );
     }
 }

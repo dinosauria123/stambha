@@ -76,12 +76,16 @@ pub(crate) struct Emitted {
 }
 
 impl Emitted {
+    /// Position independent code ([`asm::Code::is_position_independent`])
+    /// has no fields to relocate: `relocations` is `None`, as it moves to
+    /// another address as it is.
     pub(crate) fn into_native(self) -> crate::NativeBlock {
+        let independent = self.x86_64_code.is_position_independent();
         let (x86_64_code, relocations) = self.x86_64_code.into_parts();
         crate::NativeBlock {
             x86_64_code,
             source_map: self.source_map,
-            relocations: Some(relocations),
+            relocations: (!independent).then_some(relocations),
         }
     }
 }
@@ -103,6 +107,8 @@ pub mod flag_word;
 mod flags;
 mod fp_register;
 mod guest_range;
+// fingerprint: not a translation input: HLE composites are never stored
+pub mod hle;
 mod integer_math;
 mod integer_minmax;
 mod integer_unary;
@@ -218,6 +224,15 @@ pub struct NativeSystem {
     /// itself jump there (`block::region`).
     #[serde(default)]
     pub regions: bool,
+    /// Tier 2: a region forms wherever the scan runs past a branch, with a
+    /// loop or without one (`block::region`). A hot block then becomes a
+    /// superblock: its direct branches into itself jump there, the others
+    /// leave by side exits, NZCV is captured only where some path reads it,
+    /// and one run's locals stay in their hosts across it. The engine
+    /// compiles with it only for blocks it found hot, and never stores what
+    /// it compiles (`--tier2`). Without [`Self::regions`] it does nothing.
+    #[serde(default)]
+    pub traces: bool,
 }
 
 impl NativeSystem {
@@ -232,6 +247,7 @@ impl NativeSystem {
         self_loops: false,
         loop_counts: false,
         regions: false,
+        traces: false,
     };
 }
 

@@ -203,6 +203,7 @@ pub(super) fn read_memory<C: Csr, const N: usize>(
         io,
         family,
         bisr: false,
+        cnvi: false,
     };
     nic.grab()?;
     nic.write(MEM_RADDR, address)?;
@@ -219,6 +220,9 @@ struct Nic<C: Csr> {
     io: C,
     family: Family,
     bisr: bool,
+    /// PR #48's CNVi bring-up (`identity::cnvi_bring_up`), which sets the
+    /// APM link bits without reading them back.
+    cnvi: bool,
 }
 
 impl<C: Csr> Nic<C> {
@@ -266,7 +270,14 @@ impl<C: Csr> Nic<C> {
             Err(Error::Timeout { .. }) => {}
             Err(e) => return Err(e),
         }
-        self.set_checked(LINK_PWR, 1 << 31)?;
+        // Linux `iwl_pcie_prepare_card_hw` uses `iwl_trans_set_bit` without
+        // readback; integrated CNVi silicon may not latch link-PM bits. Only
+        // the CNVi bring-up (`identity::cnvi_bring_up`) skips the read back.
+        if self.cnvi {
+            self.set(LINK_PWR, 1 << 31)?;
+        } else {
+            self.set_checked(LINK_PWR, 1 << 31)?;
+        }
         self.io.delay_us(1000)?;
         for _ in 0..10 {
             self.set(HW_IF, WAKE_ME)?;
@@ -421,9 +432,15 @@ pub fn read_silicon<C: Csr>(
     io: &mut C,
     family: Family,
     bisr: bool,
+    cnvi: bool,
     management: ManagementSession,
 ) -> Result<Silicon, Error> {
-    let mut nic = Nic { io, family, bisr };
+    let mut nic = Nic {
+        io,
+        family,
+        bisr,
+        cnvi,
+    };
     nic.ownership(management)?;
     nic.activate()?;
     nic.grab()?;
@@ -445,6 +462,7 @@ impl<C: Csr> Power<C> {
                 io,
                 family: profile.family(),
                 bisr: profile.bisr_workaround(),
+                cnvi: profile.cnvi_bring_up(),
             },
             profile,
             state: State::Cold,
@@ -505,10 +523,23 @@ impl<C: Csr> Power<C> {
         if self.profile.platform().integrated && self.profile.family() == Family::Ax200 {
             self.force_power_gating(management)?;
         }
-        self.nic.set_checked(CHICKEN, 0x00800000)?;
-        self.nic.set_checked(HPET, 0xffff0000)?;
-        self.nic.set_checked(HW_IF, 0x00080000)?;
-        self.nic.set_checked(GIO, 2)?;
+        // Linux `iwl_pcie_apm_init` / `iwl_pcie_apm_config` call `iwl_trans_set_bit`
+        // without readback; integrated CNVi parts (e.g. AX211 8086:51f1) may
+        // ignore legacy PCIe-link workaround bits such as CSR_GIO_CHICKEN_BITS.
+        // `self.nic.activate()` still verifies GP and polls MAC_CLOCK/MAC_STATUS.
+        // Every other device reads each back, as before.
+        for (register, mask) in [
+            (CHICKEN, 0x00800000),
+            (HPET, 0xffff0000),
+            (HW_IF, 0x00080000),
+            (GIO, 2),
+        ] {
+            if self.nic.cnvi {
+                self.nic.set(register, mask)?;
+            } else {
+                self.nic.set_checked(register, mask)?;
+            }
+        }
         self.nic.activate()?;
         Ok(Awake {
             family: self.profile.family(),

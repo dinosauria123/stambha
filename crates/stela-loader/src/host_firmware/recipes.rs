@@ -252,6 +252,7 @@ enum Consumer {
         versions: &'static [u16],
     },
     IntelRsa,
+    IntelTlv,
     Wifi,
     Nouveau,
     #[cfg(any(feature = "xe-port", feature = "i915-port"))]
@@ -586,6 +587,40 @@ pub const INTEL_RSA: &[Recipe] = &[
     },
 ];
 
+/// At [`WIFI_FIRMWARE_REVISION`], Intel's license file lives under `LICENSES/`
+/// (same 2040-byte text and SHA-256 as [`INTEL_LICENSE`]).
+const INTEL_TLV_LICENSE: Artifact = Artifact {
+    source: LINUX_FIRMWARE,
+    revision: WIFI_FIRMWARE_REVISION,
+    member: "LICENSES/LICENCE.ibt_firmware",
+    length: 2040,
+    sha256: "5181b0b51efc79d5acb2c9bb92042878fdbad97a92114d4ab5e32e2b5b52fce4",
+};
+pub const INTEL_TLV: &[Recipe] = &[
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-0040-0041.sfi",
+            length: 721052,
+            sha256: "f14d059858623283f9e1bca3c9f5c5edc272cf538959d8f194327e3a9af5a75a",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+    Recipe {
+        image: Artifact {
+            source: LINUX_FIRMWARE,
+            revision: WIFI_FIRMWARE_REVISION,
+            member: "intel/ibt-0040-0041.ddc",
+            length: 9,
+            sha256: "fe272982577efdc289cfe3e8bedafca607c0b7d6c9df1aab1880e22ef930d077",
+        },
+        license: &INTEL_TLV_LICENSE,
+        consumer: Consumer::IntelTlv,
+    },
+];
+
 const WIFI_FIRMWARE_LICENSE: Artifact = Artifact {
     source: LINUX_FIRMWARE,
     revision: WIFI_FIRMWARE_REVISION,
@@ -804,6 +839,12 @@ pub const REALTEK_WIFI: &[Recipe] = &[
         "rtw89/rtw8852c_fw-2.bin",
         2644326,
         "916e87d1470bce5400712f53d419ae68a0f44d858670c57e118d4f0b1d89c5b4",
+        &REALTEK_WIFI_LICENSE,
+    ),
+    wifi(
+        "rtw88/rtw8821c_fw.bin",
+        139472,
+        "2ef409bc418549fcf294061dd0cae1fc22fd9da79b60524950b25de18732f3f0",
         &REALTEK_WIFI_LICENSE,
     ),
 ];
@@ -1340,7 +1381,7 @@ pub fn require_wifi(inventory: &mut Inventory, vendor: u16, device: u16) -> Resu
                 "mediatek/WIFI_RAM_CODE_MT7961_1.bin",
             ],
         ),
-        (0x14c3, 0x7922 | 0x0616) => (
+        (0x14c3, 0x7922 | 0x0616) | (0x0b48, 0x7922) => (
             "wifi-mt792x",
             "pci:14c3:7922",
             &[
@@ -1358,6 +1399,8 @@ pub fn require_wifi(inventory: &mut Inventory, vendor: u16, device: u16) -> Resu
         ),
         // `rtw_8822ce_id_table`.
         (0x10ec, 0xc822 | 0xc82f) => ("realtek-wifi", "pci:10ec:c822", &["rtw88/rtw8822c_fw.bin"]),
+        // `rtw_8821ce_id_table`.
+        (0x10ec, 0xb821 | 0xc821) => ("realtek-wifi", "pci:10ec:c821", &["rtw88/rtw8821c_fw.bin"]),
         (0x8086, _) if !intel_wifi_images(device).is_empty() => {
             intel = format!("pci:8086:{device:04x}");
             ("wifi-intel", &intel, intel_wifi_images(device))
@@ -1569,6 +1612,12 @@ fn select_realtek_wifi(request: &Request) -> Option<&'static Recipe> {
             recipe.image.member == request.name && request.name == "rtw89/rtw8852c_fw-2.bin"
         });
     }
+    // The RTL8821C chip's binding, likewise.
+    if request.target.hardware == "pci:10ec:c821" && request.target.revision == "linux-firmware" {
+        return REALTEK_WIFI.iter().find(|recipe| {
+            recipe.image.member == request.name && request.name == "rtw88/rtw8821c_fw.bin"
+        });
+    }
     let pci: Vec<_> = request.target.hardware.split(':').collect();
     if pci.len() != 8
         || pci[0] != "pci"
@@ -1605,6 +1654,7 @@ fn select_realtek_wifi(request: &Request) -> Option<&'static Recipe> {
                     "rtw88/rtw8822c_fw.bin" | "rtw88/rtw8822c_wow_fw.bin"
                 )
         }
+        "b821" | "c821" => syscfg & (1 << 23) == 0 && request.name == "rtw88/rtw8821c_fw.bin",
         "b852" | "b85b" => {
             // Return the exact requested container at every observed cut.
             // Original rtw89 owns suit selection and its failure semantics;
@@ -1722,6 +1772,28 @@ fn select_intel_rsa(request: &Request) -> Option<&'static Recipe> {
     })
 }
 
+fn select_intel_tlv(request: &Request) -> Option<&'static Recipe> {
+    let usb: Vec<_> = request.target.hardware.split(':').collect();
+    if usb.len() != 4
+        || usb[0] != "usb"
+        || usb[1] != "8087"
+        || !matches!(
+            usb[2],
+            "0032" | "0033" | "0035" | "0036" | "0037" | "0038" | "0039" | "0040"
+        )
+        || !hex_field(usb[3], 4)
+    {
+        return None;
+    }
+    let digest = request.target.revision.strip_prefix("tlv-v1:sha256:")?;
+    if !hex_field(digest, 64) {
+        return None;
+    }
+    INTEL_TLV.iter().find(|recipe| {
+        recipe.image.member == request.name && matches!(recipe.consumer, Consumer::IntelTlv)
+    })
+}
+
 /// The pinned recipe for `request`'s exact name and target, if any.
 /// Board-specific requests and resources boot reads itself have none.
 pub fn recipe(request: &Request) -> Option<&'static Recipe> {
@@ -1732,6 +1804,7 @@ pub fn recipe(request: &Request) -> Option<&'static Recipe> {
         "realtek" => select_realtek(request),
         "usb-rtl815x" => select_realtek_usb(request),
         "intel-bluetooth-usb-rsa" => select_intel_rsa(request),
+        "intel-bluetooth-usb-tlv" => select_intel_tlv(request),
         "wifi-regulatory" => select_regulatory(request),
         "wifi-intel" => select_intel_wifi(request),
         "wifi-mt792x" => select_mediatek_wifi(request),
@@ -2620,6 +2693,37 @@ mod tests {
             other.selections()[0].request.target.revision,
             revision.replace("dev-0005", "dev-0006")
         );
+    }
+
+    #[test]
+    fn intel_tlv_recipes_select_ibt_0040_0041_for_listed_usb_pid_and_tlv_digest() {
+        let revision =
+            "tlv-v1:sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let value = serde_json::json!({"schema":1,"complete":true,"requirements":[
+            {"name":"intel/ibt-0040-0041.sfi","target":{"driver":"intel-bluetooth-usb-tlv","hardware":"usb:8087:0033:0000","revision":revision,"board":null},"minimum_bytes":965},
+            {"name":"intel/ibt-0040-0041.ddc","target":{"driver":"intel-bluetooth-usb-tlv","hardware":"usb:8087:0033:0000","revision":revision,"board":null},"minimum_bytes":3}
+        ]});
+        let observed = Inventory::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let plan = Plan::select(&observed).unwrap();
+        assert_eq!(plan.selections().len(), 2);
+        assert_eq!(plan.selections()[0].recipe.image.length, 721052);
+        assert_eq!(plan.selections()[1].recipe.image.length, 9);
+        assert_eq!(
+            plan.selections()[0].recipe.image.revision,
+            WIFI_FIRMWARE_REVISION
+        );
+        for (pointer, changed) in [
+            ("/requirements/0/name", "intel/ibt-0040-0042.sfi"),
+            ("/requirements/0/target/hardware", "usb:8086:0033:0000"),
+            ("/requirements/0/target/hardware", "usb:8087:0029:0000"),
+            ("/requirements/0/target/revision", "tlv-v1:sha256:deadbeef"),
+            ("/requirements/0/target/board", "some-board"),
+        ] {
+            let mut changed_value = value.clone();
+            *changed_value.pointer_mut(pointer).unwrap() = serde_json::json!(changed);
+            let changed = Inventory::parse(&serde_json::to_vec(&changed_value).unwrap()).unwrap();
+            assert!(Plan::select(&changed).is_err());
+        }
     }
 
     #[cfg(feature = "std")]

@@ -1721,6 +1721,25 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             .and_then(|mut turn| turn.device().capabilities().family_shortfall())
     }
 
+    /// What the device claims of Apple4 to Apple6 without multisampled
+    /// storage images, and the first of them it is out of, for the boot log
+    /// ([`crate::metal::capabilities::Capabilities::family_note`]); `None`
+    /// for a device that needs no word on them, or while a call holds the
+    /// service.
+    pub fn family_note(&self) -> Option<alloc::string::String> {
+        self.try_turn()
+            .and_then(|mut turn| turn.device().capabilities().family_note())
+    }
+
+    /// Why the boot leaves the device unused, in no Apple GPU family
+    /// ([`crate::metal::capabilities::Capabilities::no_apple_family`]);
+    /// `None` for a device in Apple3, or while a call holds the service,
+    /// which no call does as the boot opens it.
+    pub fn no_apple_family(&self) -> Option<alloc::string::String> {
+        self.try_turn()
+            .and_then(|mut turn| turn.device().capabilities().no_apple_family())
+    }
+
     /// Where retired command buffers' time went since the last call, unless
     /// a call holds the service now; it is then counted for the next.
     pub fn gpu_times(&self) -> Option<crate::metal::device::gpu_times::GpuTimes> {

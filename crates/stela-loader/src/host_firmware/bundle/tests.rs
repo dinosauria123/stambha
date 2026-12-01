@@ -1,8 +1,9 @@
 use super::*;
 
-/// The bundle without the ports: 92 files, 179.7 MiB (upstream's 88 files
-/// and 177.0 MiB, and the fork's Realtek Bluetooth files).
-const BASE: (usize, usize) = (92, 188_455_525);
+/// The bundle without the ports: 95 files, 180.5 MiB (upstream's 88 files
+/// and 177.0 MiB, the fork's Realtek Bluetooth files, rtw88's RTL8821C
+/// firmware, and Intel TLV AX211 ibt-0040-0041 firmware/DDC).
+const BASE: (usize, usize) = (95, 189_316_058);
 /// What each port adds to the bundle, as files and bytes, and how many of
 /// its recipes hold another's bytes. amdgpu: 349 files, 60.6 MiB; `mec2`
 /// and `mec` of most families and a revision's files that did not change
@@ -110,7 +111,9 @@ fn members(selection: &Selection) -> Vec<&'static str> {
 }
 
 /// The USB Bluetooth and Ethernet files every boot reads, sorted.
-const USB: [&str; 15] = [
+const USB: [&str; 17] = [
+    "intel/ibt-0040-0041.ddc",
+    "intel/ibt-0040-0041.sfi",
     "intel/ibt-20-1-3.ddc",
     "intel/ibt-20-1-3.sfi",
     "mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin",
@@ -902,15 +905,21 @@ fn late_files_are_read_whole_by_family_within_the_handoffs_room() {
 
 #[test]
 fn the_engine_learns_what_became_of_each_bundle_file_before_the_exit() {
-    let files: Vec<_> = complete().into_iter().take(4).collect();
+    let files: Vec<_> = complete().into_iter().take(5).collect();
     let bytes = manifest(&files).unwrap();
     let bundle = Bundle::parse(&bytes).unwrap();
     let digests: Vec<&str> = files.iter().map(|(object, _)| object.sha256).collect();
-    let states = [Held::Read, Held::Failed, Held::NoRoom, Held::Unread];
+    let states = [
+        Held::Read,
+        Held::Missing,
+        Held::Failed,
+        Held::NoRoom,
+        Held::Unread,
+    ];
     let record = held_record(&bundle, |sha256| {
         states[digests.iter().position(|seen| *seen == sha256).unwrap()]
     });
-    assert_eq!(record.len(), 4 * 67);
+    assert_eq!(record.len(), 5 * 67);
     for (digest, state) in digests.iter().zip(states) {
         assert_eq!(held(Some(&record), digest), state);
     }
@@ -931,6 +940,12 @@ fn a_gpu_lacking_files_is_told_why_in_the_order_a_user_can_act_on() {
     // Any file the USB lacks: `stela repair` is the answer.
     assert_eq!(Absent::of([Unread, Lacks, Failed]), Absent::NotOnUsb);
     assert_eq!(Absent::of([NoBundle]), Absent::NotOnUsb);
+    // Named by the manifest and absent from its volume: the USB lacks it
+    // too, not a read of a file it holds. A Dell laptop's stick had every
+    // GSP-RM file listed and none on the volume, and the screen said the
+    // USB held the firmware and reading it failed.
+    assert_eq!(Absent::of([Missing; 4]), Absent::NotOnUsb);
+    assert_eq!(Absent::of([Read, Failed, Missing]), Absent::NotOnUsb);
     // On the USB, and a read failed.
     assert_eq!(Absent::of([Unread, Failed]), Absent::ReadFailed);
     // On the USB and not read: the GPU answered after the firmware's exit.

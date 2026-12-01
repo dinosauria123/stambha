@@ -103,7 +103,7 @@ impl InputDevice {
             }
             Self::Ps2(controller) => {
                 let mut controller = controller.borrow_mut();
-                match controller.poll() {
+                match controller.poll_host() {
                     Ok(polled) => {
                         inputs.extend(polled);
                         Ok(())
@@ -127,6 +127,20 @@ impl InputDevice {
         match self {
             Self::I2cHid(device) => device.set_touch_frames(on),
             _ => false,
+        }
+    }
+
+    /// What the device did on its own since the last call, for the log: an
+    /// I²C-HID device's dropped reset response, its touchpad mode restored
+    /// after a reset, or its touchpad read as a mouse.
+    pub fn take_notices(&mut self) -> Vec<String> {
+        match self {
+            Self::I2cHid(device) => device
+                .take_notices()
+                .into_iter()
+                .map(|notice| format!("{notice}"))
+                .collect(),
+            _ => Vec::new(),
         }
     }
 

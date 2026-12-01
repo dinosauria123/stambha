@@ -102,6 +102,15 @@ impl Request {
     pub fn counts(&self) -> [u8; 3] {
         self.counts
     }
+    /// The rows `build` wrote for band index `band` (2.4, 5, 6 GHz), each a
+    /// hardware value, two pad bytes and the raw flags, after this chip's
+    /// header.
+    pub fn rows(&self, band: usize) -> &[[u8; 8]] {
+        let header = if self.chip == Chip::Mt7925 { 16 } else { 12 };
+        let first: usize = self.counts[..band].iter().map(|&n| usize::from(n)).sum();
+        let rows = self.body[header..].as_chunks::<8>().0;
+        &rows[first..first + usize::from(self.counts[band])]
+    }
     pub fn expects_response(&self) -> bool {
         self.chip == Chip::Mt7925
     }
@@ -133,7 +142,7 @@ impl Encoder {
         let length = header + request.body.len();
         let mut bytes = vec![0; length];
         bytes[..4].copy_from_slice(&(length as u32 | (2 << 23) | (0x20 << 25)).to_le_bytes());
-        bytes[4..8].copy_from_slice(&(1u32 << 16 | if c3 { 0 } else { 1 << 31 }).to_le_bytes());
+        bytes[4..8].copy_from_slice(&super::mcu_txd1(request.chip).to_le_bytes());
         bytes[32..34].copy_from_slice(&((length - 32) as u16).to_le_bytes());
         bytes[37] = 0xa0;
         bytes[39] = sequence;

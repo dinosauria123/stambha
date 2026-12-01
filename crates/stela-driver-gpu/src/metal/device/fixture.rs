@@ -160,6 +160,9 @@ pub(crate) struct MockBackend {
     /// The next submission is refused with this failure while the device
     /// is kept: its signals are still made, as NVK's refusal makes them.
     pub(crate) refuse_next: Option<Error>,
+    /// The next submission fails outright, like ANV's execbuf OOM: none of
+    /// its signals are made and Stela must settle the command buffer.
+    pub(crate) submit_error: Option<Error>,
     /// Submissions the driver refused, by each value they signaled, as
     /// `submit_failure` takes them.
     pub(crate) refused: Vec<(Semaphore, u64, Error)>,
@@ -196,6 +199,11 @@ pub(crate) struct MockBackend {
     /// The bytes of memory the driver has: an allocation past them fails
     /// as out of memory until memory is destroyed.
     pub(crate) memory_limit: Option<u64>,
+    /// A wait on a semaphore lets the GPU finish everything submitted
+    /// first ([`Self::finish`]), as a GPU still running does while the
+    /// caller waits; the waits made, by semaphore, value and timeout.
+    pub(crate) finish_on_wait: bool,
+    pub(crate) waits: Vec<(Semaphore, u64, u64)>,
     /// The bytes of each live allocation, by memory.
     pub(crate) live_memory: BTreeMap<u64, u64>,
     /// How often the device asked for the driver's heaps.
@@ -239,6 +247,10 @@ pub(crate) struct MockBackend {
     /// behind it included, until a signal arrives.
     pub(crate) unpromised: Vec<(Semaphore, u64)>,
     pub(crate) queries_ready: bool,
+    /// How many of a pool's first queries [`Backend::query_progress`]
+    /// finds written, on a lost device too; `None` answers as a driver
+    /// that reads no results without waiting.
+    pub(crate) queries_written: Option<u32>,
     pub(crate) query_pool_error: Option<Error>,
     pub(crate) query_pools: Vec<(QueryPool, QueryPoolInfo)>,
     pub(crate) query_resets: Vec<(QueryPool, u32, u32)>,
@@ -691,6 +703,20 @@ impl Backend for MockBackend {
             .for_each(|(index, result)| *result = index as u64 * 10);
         Ok(self.queries_ready)
     }
+    fn query_progress(
+        &mut self,
+        _: QueryPool,
+        first: u32,
+        results: &mut [Option<u64>],
+    ) -> Result<()> {
+        let written = self
+            .queries_written
+            .ok_or(Error::Unsupported("query results without waiting"))?;
+        for (index, result) in (first..).zip(results.iter_mut()) {
+            *result = (index < written).then_some(u64::from(index) * 10);
+        }
+        Ok(())
+    }
     fn submit_failure(&mut self, semaphore: Semaphore, value: u64) -> Option<Error> {
         let index = self
             .refused
@@ -725,10 +751,20 @@ impl Backend for MockBackend {
         self.semaphores.insert(semaphore.0, value);
         Ok(())
     }
-    fn wait_semaphore(&mut self, semaphore: Semaphore, value: u64, _: u64) -> Result<bool> {
+    fn wait_semaphore(&mut self, semaphore: Semaphore, value: u64, timeout: u64) -> Result<bool> {
+        self.waits.push((semaphore, value, timeout));
+        if self.finish_on_wait {
+            self.finish();
+        }
         Ok(self.semaphores[&semaphore.0] >= value)
     }
     fn submit(&mut self, segments: &[Segment]) -> Result<()> {
+        // ANV's execbuf failure makes no signal at all. Check it before
+        // promising any, or `finish()` would hide the missing signal Stela
+        // has to make when the already-submitted part completes.
+        if let Some(error) = self.submit_error.take() {
+            return Err(error);
+        }
         for segment in segments {
             for &(semaphore, value) in &segment.waits {
                 let reached = self.semaphores.get(&semaphore.0).copied().unwrap_or(0);

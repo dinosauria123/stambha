@@ -66,8 +66,8 @@ pub fn rtl8852ce(function: &crate::bus::pci::Identity) -> bool {
 /// and so may set Bus Master once its chip is proven quiescent:
 /// - an RTL8852CE ([`rtl8852ce`]), quiesced through its own registers;
 /// - an Intel radio `iwl_pci_probe` identifies (with `native-acpi`, which
-///   its platform configuration needs), an MT7925, or an RTL8822CE, each
-///   quiesced by a reset (`native::wifi_claim`, experimental: no such chip
+///   its platform configuration needs), an MT7921, MT7922 or MT7925, or an
+///   RTL8822CE or RTL8821CE, each quiesced by a reset (`native::wifi_claim`, experimental: no such chip
 ///   has run here yet). On a PC where no reset reaches the chip, its claim
 ///   keeps it sealed and the boot log says why.
 ///
@@ -78,10 +78,23 @@ pub fn wifi_starts(function: &crate::bus::pci::Identity) -> bool {
     let intel = cfg!(feature = "native-acpi")
         && function.vendor == 0x8086
         && crate::net::wifi::intel::identity::device(function.device).is_some();
-    let mt7925 = function.vendor == 0x14c3 && matches!(function.device, 0x7925 | 0x0717);
-    let rtl8822c = function.vendor == 0x10ec
-        && crate::net::wifi::realtek::identity::RTL8822C_DEVICES.contains(&function.device);
-    rtl8852ce(function) || (wireless && (intel || mt7925 || rtl8822c))
+    // MT7921, MT7922 (ITTIM's 0b48:7922 among them) and MT7925; an MT7920
+    // has no chip there.
+    let mt792x = crate::net::wifi::mediatek::identity::PciIdentity {
+        vendor: function.vendor,
+        device: function.device,
+        subsystem_vendor: 0,
+        subsystem_device: 0,
+        revision: 0,
+    }
+    .chip()
+    .is_some();
+    let rtw88 = function.vendor == 0x10ec
+        && (crate::net::wifi::realtek::identity::RTL8822C_DEVICES.contains(&function.device)
+            || crate::net::wifi::realtek::chip::RTL8821C
+                .devices
+                .contains(&function.device));
+    rtl8852ce(function) || (wireless && (intel || mt792x || rtw88))
 }
 
 /// A controller refusal keeps its original typed details for boot diagnostics.
@@ -234,6 +247,13 @@ pub enum PlatformError {
         bytes: u64,
         error: ServiceError,
     },
+    /// A memory BAR the firmware left at zero that was not placed, or
+    /// whose placement did not take, and why.
+    Unplaced {
+        index: u8,
+        bytes: u64,
+        why: String,
+    },
     I2c(crate::bus::i2c::Error),
     Lpss(crate::bus::lpss::Error),
     LpssAttach(crate::bus::lpss::AttachError),
@@ -276,8 +296,8 @@ impl fmt::Display for PlatformError {
             Self::Refused(why) => f.write_str(why),
             Self::Ps2(error) => error.fmt(f),
             Self::Native(error) => error.fmt(f),
-            // Stela assigns no PCI BARs: one the firmware left at 0 stays
-            // unmapped where Linux would assign it.
+            // Only an input controller's driver has a BAR the firmware left
+            // at 0 placed (`Unplaced`); any other stays unmapped.
             Self::PciBar {
                 index,
                 base: 0,
@@ -285,8 +305,7 @@ impl fmt::Display for PlatformError {
                 error,
             } => write!(
                 f,
-                "BAR{index} ({bytes:#x} bytes) left unassigned by the firmware, and Stela assigns \
-                 none yet: {error}"
+                "BAR{index} ({bytes:#x} bytes) left unassigned by the firmware: {error}"
             ),
             Self::PciBar {
                 index,
@@ -294,6 +313,11 @@ impl fmt::Display for PlatformError {
                 bytes,
                 error,
             } => write!(f, "BAR{index} at {base:#x} ({bytes:#x} bytes): {error}"),
+            Self::Unplaced { index, bytes, why } => write!(
+                f,
+                "BAR{index} ({bytes:#x} bytes) left unassigned by the firmware and not placed: \
+                 {why}"
+            ),
             Self::I2c(error) => write!(f, "I2C controller: {error:?}"),
             Self::Lpss(error) => write!(f, "LPSS: {error:?}"),
             Self::LpssAttach(error) => write!(f, "LPSS I2C attach: {error:?}"),
@@ -408,7 +432,7 @@ impl Adapter {
             Self::Aqtion(_) => "atlantic",
             #[cfg(feature = "native-acpi")]
             Self::IntelWifi(_) => "iwlwifi",
-            Self::MediatekWifi(_) => "mt7925e",
+            Self::MediatekWifi(_) => "mt792x",
             Self::RealtekWifi(_) => "rtw88_8822ce",
             Self::Rtw89Wifi(_) => "rtw89",
             Self::UsbVendor(device) => device.driver(),
@@ -451,12 +475,46 @@ impl Adapter {
 
 impl Link for Adapter {
     /// The driver's own state line, where it keeps one: the RTL8168
-    /// family's registers, and an RTL8852CE station's progress (M3 spec
-    /// S14.6), which names no address.
+    /// family's registers, an Intel PCH MAC's PHY, MAC, ring and frame
+    /// counts, and an RTL8852CE station's progress (M3 spec S14.6), none
+    /// naming an address. The PCH line was written but never reached here,
+    /// so an I219 whose DHCP went unanswered logged no state at all.
     fn diagnostic(&mut self) -> Option<String> {
         match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.diagnostic(),
             Self::Realtek(device) => device.diagnostic(),
+            Self::Pch(device) => device.diagnostic(),
+            Self::UsbVendor(device) => device.diagnostic(),
             Self::Rtw89Wifi(device) => device.diagnostic(),
+            _ => None,
+        }
+    }
+    /// The wired adapters whose drivers write their station address: the
+    /// RTL8168 family's and the AX88179/178A's.
+    fn adopts_station(&self) -> bool {
+        match self {
+            Self::Realtek(device) => device.adopts_station(),
+            Self::UsbVendor(device) => device.adopts_station(),
+            _ => false,
+        }
+    }
+    fn adopt_station(&mut self, mac: Mac) -> bool {
+        match self {
+            Self::Realtek(device) => device.adopt_station(mac),
+            Self::UsbVendor(device) => device.adopt_station(mac),
+            _ => false,
+        }
+    }
+    /// A Wi-Fi radio's connection keeper's slowest step, for a host
+    /// service turn that ran long.
+    fn slowest_step(&mut self) -> Option<(&'static str, u64)> {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.slowest_step(),
+            Self::MediatekWifi(device) => device.slowest_step(),
+            Self::RealtekWifi(device) => device.slowest_step(),
+            Self::Rtw89Wifi(device) => device.slowest_step(),
             _ => None,
         }
     }
@@ -557,6 +615,25 @@ impl Link for Adapter {
             Self::MediatekWifi(device) => device.due_us(),
             Self::RealtekWifi(device) => device.due_us(),
             Self::Rtw89Wifi(device) => device.due_us(),
+            _ => None,
+        }
+    }
+    fn take_diagnostic(&mut self) -> Option<String> {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.take_diagnostic(),
+            Self::MediatekWifi(device) => device.take_diagnostic(),
+            Self::RealtekWifi(device) => device.take_diagnostic(),
+            _ => None,
+        }
+    }
+    fn take_join(&mut self) -> Option<crate::net::Join> {
+        match self {
+            #[cfg(feature = "native-acpi")]
+            Self::IntelWifi(device) => device.take_join(),
+            Self::MediatekWifi(device) => device.take_join(),
+            Self::RealtekWifi(device) => device.take_join(),
+            Self::Rtw89Wifi(device) => device.take_join(),
             _ => None,
         }
     }
@@ -1073,7 +1150,8 @@ const XHCI_DIED_AGAIN: &str = "xHCI: the controller stopped answering again afte
                                its devices are out of reach for this boot";
 
 /// Why a Wi-Fi adapter is left alone.
-const NO_WIFI_NETWORK: &str = "Wi-Fi adapter stays off: no --wifi network";
+const NO_WIFI_NETWORK: &str =
+    "Wi-Fi adapter stays off: no network is chosen (press W at the boot menu to choose one)";
 
 /// Said when an RTL8852CE's MAC was found powered on.
 const RTW89_WAS_ON: &str =
@@ -1339,6 +1417,8 @@ impl Devices {
         self.audio.extend(found.audio);
         self.bluetooth_bootloaders.extend(found.bootloaders);
         for mut device in found.bluetooth {
+            // Named, so its firmware load is not the last device's time.
+            crate::working("USB Bluetooth firmware");
             // The kept result owns its evidence/errors;
             // no catalog borrow or firmware bytes escape.
             let _ = device
@@ -1583,6 +1663,7 @@ struct WifiInputs<'a> {
 unsafe fn intel_wifi(
     services: &dyn NativeServices,
     address: Address,
+    device: u16,
     completion: Option<crate::bus::irq::MsiMessage>,
     wifi: &WifiInputs<'_>,
     regulatory: &Option<
@@ -1615,6 +1696,7 @@ unsafe fn intel_wifi(
                 companion,
                 firmware,
                 observations,
+                net::wifi::intel::identity::cnvi_bring_up(device),
             )
         };
         let inputs = net::wifi::intel::link::Inputs {
@@ -1638,6 +1720,7 @@ unsafe fn intel_wifi(
         let _ = (
             services,
             address,
+            device,
             completion,
             clock,
             observations,
@@ -2693,14 +2776,18 @@ pub unsafe fn probe_observed(
     // After every USB host left firmware, as Linux's i8042 probe runs after
     // its PCI fixups.
     #[cfg(feature = "native-acpi")]
-    attach_platform(
-        services,
-        smbus_functions,
-        &bridges,
-        firmware,
-        handoff,
-        &mut devices,
-    );
+    {
+        // Named, so its time is not the last controller's.
+        crate::working("ACPI platform devices");
+        attach_platform(
+            services,
+            smbus_functions,
+            &bridges,
+            firmware,
+            handoff,
+            &mut devices,
+        );
+    }
     devices.settle_usb(dma);
     devices
 }
@@ -2961,6 +3048,7 @@ unsafe fn attach_native(
                 intel_wifi(
                     services,
                     address,
+                    function.device,
                     inputs.handoff.completion,
                     wifi,
                     &devices.regulatory,
@@ -4473,6 +4561,7 @@ mod tests {
             intel_wifi(
                 &services,
                 address,
+                0x2723,
                 None,
                 &WifiInputs {
                     clock: handoff.clock,
@@ -5088,9 +5177,19 @@ mod tests {
             format!("{}", bar(0x40_1700_0000)),
             "BAR0 at 0x4017000000 (0x1000 bytes): outside"
         );
-        assert!(
-            format!("{}", bar(0))
-                .starts_with("BAR0 (0x1000 bytes) left unassigned by the firmware")
+        assert_eq!(
+            format!("{}", bar(0)),
+            "BAR0 (0x1000 bytes) left unassigned by the firmware: outside"
+        );
+        let unplaced = PlatformError::Unplaced {
+            index: 0,
+            bytes: 0x1000,
+            why: String::from("no free 0x1000-byte span is left"),
+        };
+        assert_eq!(
+            format!("{unplaced}"),
+            "BAR0 (0x1000 bytes) left unassigned by the firmware and not placed: no free \
+             0x1000-byte span is left"
         );
     }
 }

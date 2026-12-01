@@ -5079,6 +5079,70 @@
   },
   {
     "package": "stela-engine",
+    "test": "tlbi_keep_cost",
+    "source": "crates/stela-engine/src/machine/engine/tests/tlbi_keep_cost.rs",
+    "kind": "manual",
+    "inputs": [],
+    "reason": "host timing of kept TLBI contexts against whole TLBIs; run by hand in release; run on request"
+  },
+  {
+    "package": "stela-engine",
+    "test": "fetch_path_cost",
+    "source": "crates/stela-engine/src/machine/engine/tests/tlbi_keep_cost.rs",
+    "kind": "manual",
+    "inputs": [],
+    "reason": "host timing of a fetch's path through the variant memo and recent contexts; run by hand in release; run on request"
+  },
+  {
+    "package": "stela-engine",
+    "test": "finder_window_replay_by_parts_and_nursery",
+    "source": "crates/stela-engine/src/machine/engine/board/replay.rs",
+    "kind": "manual",
+    "inputs": [],
+    "reason": "prints the Finder window replay's pools under ring part counts and nursery shares; run on request"
+  },
+  {
+    "package": "stela-engine",
+    "test": "two_slides_replay_apart_and_shared",
+    "source": "crates/stela-engine/src/machine/engine/board/replay.rs",
+    "kind": "manual",
+    "inputs": [],
+    "reason": "prints the Finder window replay at two slides, installed apart or shared; run on request"
+  },
+  {
+    "package": "stela-engine",
+    "test": "kept_forms_replay_of_the_finder_window",
+    "source": "crates/stela-engine/src/machine/engine/rebase/replay.rs",
+    "kind": "manual",
+    "inputs": [],
+    "reason": "prints the kept-forms replay of the Finder window under both policies; run on request"
+  },
+  {
+    "package": "stela-engine",
+    "test": "tier2_against_tier1_in_ticks_per_instruction",
+    "source": "crates/stela-engine/tests/tier2_bench.rs",
+    "kind": "manual",
+    "inputs": [],
+    "reason": "host benchmark of tier 2 against tier 1 in ticks per instruction; run in release on request"
+  },
+  {
+    "package": "stela-loader",
+    "test": "original_mac_mini_m2_admission_is_unchanged_by_the_t602x_rows",
+    "source": "crates/stela-loader/src/devices/tests.rs",
+    "kind": "oracle",
+    "inputs": ["STELA_TEST_M2_DT_DIR"],
+    "reason": "requires original Mac mini M2 and T602x DeviceTrees in STELA_TEST_M2_DT_DIR"
+  },
+  {
+    "package": "stela-loader",
+    "test": "original_t602x_boards_keep_their_external_pipe_and_memory_cache",
+    "source": "crates/stela-loader/src/devices/tests.rs",
+    "kind": "oracle",
+    "inputs": ["STELA_TEST_M2_DT_DIR"],
+    "reason": "requires original T602x DeviceTrees in STELA_TEST_M2_DT_DIR"
+  },
+  {
+    "package": "stela-engine",
     "test": "shared_path_scaling",
     "source": "crates/stela-engine/src/machine/engine/tests/sharing.rs",
     "kind": "manual",
@@ -5366,5 +5430,25 @@
       "STELA_SYMBOLIZE_DSC"
     ],
     "reason": "requires the guest's own dyld shared cache (its main file or directory, with its subcaches and .symbols) in STELA_SYMBOLIZE_DSC; checks that its page keys and symbols name its functions back"
+  },
+  {
+    "package": "stela-engine",
+    "test": "real_platform_functions_match_their_natives",
+    "source": "crates/stela-engine/tests/hle_real.rs",
+    "kind": "oracle",
+    "inputs": [
+      "STELA_HLE_FUNCTIONS"
+    ],
+    "reason": "requires the macOS platform functions cargo xtask hle-signatures --extract wrote (private, outside the repository) in STELA_HLE_FUNCTIONS; runs each eligible one against its HLE native over the differential cases"
+  },
+  {
+    "package": "stela-engine",
+    "test": "real_platform_functions_time_by_size",
+    "source": "crates/stela-engine/tests/hle_real.rs",
+    "kind": "manual",
+    "inputs": [
+      "STELA_HLE_FUNCTIONS"
+    ],
+    "reason": "times each extracted platform function's calls by size, translated and through its native; report only, run on request in a release build"
   }
 ]

@@ -34,6 +34,9 @@
 #include <stela/host.h>
 #include "host.h"
 
+/* The Metal service's switch of NVK to system memory (libc.c). */
+void stela_nvk_place_in_system_memory(void);
+
 static int failures;
 
 #define CHECK(condition)                                                                          \
@@ -571,6 +574,17 @@ static void test_time(void)
 		(long)((UINT64_MAX - 1) % 1000000000)};
 	CHECK(clock_nanosleep(CLOCK_MONOTONIC, 0, &too_late, NULL) == EOVERFLOW);
 	CHECK(!getenv("HOME"));
+	/* NVK places memory as the driver chose until the Metal service asks
+	 * for system memory, and from then on for the boot. */
+	CHECK(!getenv("NVK_DEBUG"));
+	stela_nvk_place_in_system_memory();
+	CHECK(getenv("NVK_DEBUG") && !strcmp(getenv("NVK_DEBUG"), "gart"));
+	CHECK(!strcmp(getenv("RADV_DEBUG"), "nodcc"));
+	CHECK(!getenv("HOME"));
+	/* ANV's heap is all of the share i915 reports. */
+	CHECK(!strcmp(getenv("ANV_SYS_MEM_LIMIT"), "100"));
+	/* ANV runs with CCS off unless the boot keeps it. */
+	CHECK(!strcmp(getenv("INTEL_DEBUG"), "noccs"));
 }
 
 static _Thread_local int per_thread = 5;

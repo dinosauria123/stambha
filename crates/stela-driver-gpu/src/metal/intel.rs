@@ -247,6 +247,7 @@ pub const DRIVER: super::native::Driver = {
         // its queues and contexts, and the memory goes when its last fence
         // signals.
         keep_lost: false,
+        system_memory: None,
         // A GPU xe or i915 left with engines that do not run, or that hangs
         // again after their recovery, is found in 2 s rather than by their
         // job timeout and heartbeat, as every client's work waits on it.

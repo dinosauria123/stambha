@@ -221,6 +221,22 @@ impl RootLink {
         Some(self.state(state))
     }
 
+    /// The Wi-Fi link's join outcome (`Link::take_join`) for a service
+    /// turn, as [`Self::transmit_now`].
+    fn join_now(&mut self) -> Option<Option<stela_drivers::net::Join>> {
+        // SAFETY: as in `carrier`.
+        let _root = unsafe { RestoreRoot::try_enter(self.root) }?;
+        Some(self.device.take_join())
+    }
+
+    /// [`Link::adopt_station`] for a service turn, as
+    /// [`Self::transmit_now`].
+    fn adopt_now(&mut self, mac: Mac) -> Option<bool> {
+        // SAFETY: as in `carrier`.
+        let _root = unsafe { RestoreRoot::try_enter(self.root) }?;
+        Some(self.device.adopt_station(mac))
+    }
+
     /// [`Link::receive`] for a service turn, as [`Self::transmit_now`].
     fn receive_now(&mut self) -> Option<Result<Option<Vec<u8>>, LinkError>> {
         // SAFETY: as in `carrier`.
@@ -424,6 +440,11 @@ impl HostNetwork {
                         "NETWORK adapter={location} addresses={:?} dns={:?}\n",
                         config.addresses, config.dns
                     ));
+                    // Taken on IPv6 alone: what DHCPv4 did meanwhile, and
+                    // which resolvers lookups ask without a network's.
+                    for note in stack.admission_notes() {
+                        output::arguments(format_args!("NETWORK adapter {location} {note}\n"));
+                    }
                     let addresses: Vec<String> = config
                         .addresses
                         .iter()
@@ -608,6 +629,14 @@ impl HostNetwork {
 
     pub fn close(&mut self, transfer: Transfer) {
         self.stack.close(transfer);
+    }
+
+    /// The frames the adapter sent and received since it opened, for a
+    /// wait that hears nothing: a receive path that stopped is told apart
+    /// from a server that is silent.
+    pub fn frames(&mut self) -> (u64, u64) {
+        let frames = &self.stack.link_mut().frames;
+        (frames.sent.get(), frames.received.get())
     }
 
     /// The adapter's own state line (`Link::diagnostic`), where its driver
@@ -797,12 +826,40 @@ impl stela_runtime::restore::tss::Transport for Offline {
     }
 }
 
+/// A started wired adapter macOS's network may move to ([`GuestNetwork`]).
+struct Spare {
+    link: RootLink,
+    /// Since when its carrier has been up, in ms from the guest network's
+    /// opening; none while down.
+    up_since: Option<u64>,
+    /// Whether it refused the guest's station address: it is not tried
+    /// again.
+    refused: bool,
+}
+
 /// The guest's USB Ethernet adapter bridged to a host adapter of its own
 /// (`--guest-network`). The adapter keeps the host adapter's station
 /// address, so the guest is that adapter on the host's network and the
 /// adapter needs no promiscuous mode. Frames move between engine slices.
+///
+/// The other started wired adapters whose drivers can take another station
+/// address stay started as spares: while the host adapter has no carrier
+/// and one of them has a link that held, macOS moves to it, which takes the
+/// guest's address (`network_link::guest_switch`). A 0.6.0 boot kept the
+/// adapter chosen at the start, with or without a link, for the whole boot.
 pub struct GuestNetwork {
     link: RootLink,
+    /// The guest's station address: the first host adapter's, which a
+    /// spare takes when macOS moves to it.
+    guest_mac: Mac,
+    spares: Vec<Spare>,
+    /// Since when the host adapter's carrier has been down, and up, in ms
+    /// from [`Self::opened`]; it counts as down from the opening.
+    down_since: Option<u64>,
+    up_since: Option<u64>,
+    /// Whether this link's wired network was recorded for the next boot's
+    /// menu, once it held (`network_link::WIRED_STEADY_MS`).
+    wired_recorded: bool,
     up: Option<bool>,
     /// The guest adapter's counters at the last status, for [`Self::report`].
     counters: stela_soc::machine::UsbNetworkCounters,
@@ -826,6 +883,9 @@ pub struct GuestNetwork {
     carrier: Option<bool>,
     /// When the carrier was last looked at (`output::now`).
     carrier_checked: u64,
+    /// The host adapter's longest step of its own since the last carrier
+    /// change ([`Self::slowest_step`]).
+    longest_step: Option<(&'static str, u64)>,
     /// Counts of the guest's lookups, HTTPS and TLS traffic and clock,
     /// for Apple's services apart ([`Self::report`]).
     facts: stela_runtime::net::facts::Facts,
@@ -892,6 +952,54 @@ pub(super) fn report_absent() {
 /// How often the host adapter's carrier is looked at for the guest's link.
 const CARRIER_MILLIS: u64 = 100;
 
+/// Where each network this boot may join is set, by name: the `--wifi` one
+/// and each usable saved one (`wifi_prompt::Which`), so the boot's record
+/// of a join names the network by that alone. Set once before any adapter
+/// starts; the names never reach the log.
+static NETWORKS: output::Global<Vec<(Vec<u8>, stela_boot_core::wifi_prompt::Which)>> =
+    output::Global(core::cell::RefCell::new(Vec::new()));
+
+/// Keep where `configured` (`--wifi`) and each of `saved`, in the file's
+/// order, are set; a saved network that repeats an earlier name is that one.
+pub(super) fn remember_networks<'a>(
+    configured: Option<&[u8]>,
+    saved: impl Iterator<Item = &'a [u8]>,
+) {
+    use stela_boot_core::wifi_prompt::Which;
+    let Ok(mut networks) = NETWORKS.0.try_borrow_mut() else {
+        return;
+    };
+    networks.clear();
+    if let Some(ssid) = configured {
+        networks.push((ssid.to_vec(), Which::Configured));
+    }
+    for (index, ssid) in saved.enumerate() {
+        if !networks.iter().any(|(known, _)| known == ssid) {
+            networks.push((ssid.to_vec(), Which::Saved(index + 1)));
+        }
+    }
+}
+
+/// The boot's record of `join`, naming the network only by where it is set;
+/// none for a network not set here.
+fn record(join: &stela_drivers::net::Join) -> Option<stela_boot_core::wifi_prompt::Record> {
+    use stela_boot_core::wifi_prompt::{Cause, Record};
+    use stela_drivers::net::Join;
+    let ssid = match join {
+        Join::Joined { ssid } | Join::WrongPassword { ssid } | Join::NotInRange { ssid } => ssid,
+    };
+    let networks = NETWORKS.0.try_borrow().ok()?;
+    let which = networks
+        .iter()
+        .find(|(known, _)| known == ssid)
+        .map(|(_, which)| *which)?;
+    Some(match join {
+        Join::Joined { .. } => Record::Joined(which),
+        Join::WrongPassword { .. } => Record::Failed(which, Cause::Password),
+        Join::NotInRange { .. } => Record::Failed(which, Cause::Range),
+    })
+}
+
 /// The APIC ID of the core the guest network's receive signal goes to once
 /// the guest's link is up ([`set_receive_core`]); none past 254.
 static RECEIVE_CORE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
@@ -908,14 +1016,55 @@ pub(super) fn set_receive_core(apic: u64) {
 /// the devices' lock: the rest wait in the adapter's ring.
 const RECEIVE_BURST: usize = 256;
 
+/// How long a Wi-Fi chip chosen for the guest network may take to name its
+/// station address: Intel's reads it from its NVM once its firmware is
+/// alive (2 s at most), which polling its link drives.
+const STATION_WAIT_MILLIS: u64 = 10_000;
+
+/// Whether `link` has a usable unicast station address for the guest's USB
+/// Ethernet adapter, a Wi-Fi chip's link being driven up to
+/// [`STATION_WAIT_MILLIS`] for one. On a laptop with no cable and a Wi-Fi
+/// network configured, 0.6.1 gave macOS an Intel AX200's all-zero address,
+/// read before its firmware ran, and stopped at "Setting up the Mac's
+/// hardware" ("the USB Ethernet address must be a unicast address").
+fn station_address(link: &mut RootLink) -> bool {
+    if link.mac().is_valid() {
+        return true;
+    }
+    let start = output::now();
+    if link.device.wireless() {
+        while output::millis_since(start) < STATION_WAIT_MILLIS {
+            let _ = link.carrier_now();
+            if link.mac().is_valid() {
+                output::arguments(format_args!(
+                    "GUEST NETWORK adapter {} named its station address after {} ms\n",
+                    link.device.location(),
+                    output::millis_since(start)
+                ));
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    output::arguments(format_args!(
+        "GUEST NETWORK adapter {} has no usable station address after {} ms: not given to macOS\n",
+        link.device.location(),
+        output::millis_since(start)
+    ));
+    false
+}
+
 impl GuestNetwork {
     /// The first adapter left in `links` with carrier now; else, with a
-    /// Wi-Fi network configured, the first Wi-Fi adapter; else the first one
-    /// left (`network_link::guest_adapter`). The mount's own client, when it
+    /// Wi-Fi network configured or saved, the first Wi-Fi adapter; else the
+    /// first one left (`network_link::usable_guest_adapter`), among those
+    /// with a usable station address ([`station_address`]). The mount's own client, when it
     /// runs, has taken its adapter first ([`HostNetwork::open`]), so the
     /// guest never takes the only adapter with a cable from an install.
     /// `ssid` is the configured Wi-Fi network's name, hidden in what a Wi-Fi
-    /// adapter's link says.
+    /// adapter's link says. The wired adapters left that can take the
+    /// guest's station address are taken from `links` as spares
+    /// ([`Self::carrier`]); the rest stay there, to be stopped.
     pub fn open(links: &mut Links, ssid: Option<&str>) -> Result<Self> {
         if links.devices.is_empty() {
             return Err(refuse!(
@@ -928,19 +1077,70 @@ impl GuestNetwork {
             .iter()
             .map(|device| device.wireless())
             .collect();
-        let index = network_link::guest_adapter(&carriers, &wireless, ssid.is_some());
-        let device = links.devices.remove(index);
+        // A saved network counts as configured too: with no cable, macOS's
+        // network goes to the Wi-Fi chip that joins it, where 0.6.1 gave it
+        // the first adapter, an Ethernet port with no link.
+        let wifi_configured = ssid.is_some()
+            || NETWORKS
+                .0
+                .try_borrow()
+                .is_ok_and(|networks| !networks.is_empty());
+        // The guest's USB Ethernet adapter takes the host adapter's station
+        // address, so an adapter without a usable one is put back and the
+        // next is chosen; with none left, macOS starts without a network.
+        let mut usable = alloc::vec![true; links.devices.len()];
+        let link = loop {
+            let Some(index) =
+                network_link::usable_guest_adapter(&carriers, &wireless, &usable, wifi_configured)
+            else {
+                return Err(refuse!(
+                    "the guest network needs a host network adapter with a station address; \
+                     none left has one"
+                ));
+            };
+            let mut link = RootLink::new(links.devices.remove(index), links.root, ssid);
+            if station_address(&mut link) {
+                break link;
+            }
+            links.devices.insert(index, link.into_device());
+            usable[index] = false;
+        };
         output::arguments(format_args!(
             "GUEST NETWORK adapter {} mac={}\n",
-            device.location(),
-            stela_contracts::masked::Mac(&device.mac().0)
+            link.device.location(),
+            stela_contracts::masked::Mac(&link.mac().0)
         ));
         super::ident::set(
             super::ident::Kind::Network,
-            format_args!("{}", device.location()),
+            format_args!("{}", link.device.location()),
         );
+        let guest_mac = link.mac();
+        let mut spares = Vec::new();
+        let mut at = 0;
+        while at < links.devices.len() {
+            let candidate = &links.devices[at];
+            if candidate.wireless() || !candidate.adopts_station() {
+                at += 1;
+                continue;
+            }
+            let spare = links.devices.remove(at);
+            output::arguments(format_args!(
+                "GUEST NETWORK spare adapter {} kept started: macOS moves to it while its own has no link\n",
+                spare.location()
+            ));
+            spares.push(Spare {
+                link: RootLink::new(spare, links.root, None),
+                up_since: None,
+                refused: false,
+            });
+        }
         Ok(Self {
-            link: RootLink::new(device, links.root, ssid),
+            link,
+            guest_mac,
+            spares,
+            down_since: Some(0),
+            up_since: None,
+            wired_recorded: false,
             up: None,
             counters: Default::default(),
             refused: false,
@@ -950,6 +1150,7 @@ impl GuestNetwork {
             silent_reports: 0,
             carrier: None,
             carrier_checked: 0,
+            longest_step: None,
             facts: Default::default(),
             facts_reports: 0,
             dhcp: Default::default(),
@@ -958,7 +1159,7 @@ impl GuestNetwork {
     }
 
     pub fn mac(&self) -> Mac {
-        self.link.mac()
+        self.guest_mac
     }
 
     /// The host adapter's carrier, looked at once per [`CARRIER_MILLIS`],
@@ -966,22 +1167,128 @@ impl GuestNetwork {
     /// macOS sees a host link without carrier as an unplugged cable, and
     /// asks for an address again when it comes up. Each change is logged,
     /// so a log tells a host link that never came up from one whose frames
-    /// went missing. `None` between looks, or while another processor is
-    /// inside the host drivers.
+    /// went missing. While it has none, the spares are looked at too, and
+    /// macOS moves to one whose link held ([`Self::move_to_spare`]). `None`
+    /// between looks, or while another processor is inside the host
+    /// drivers.
     pub fn carrier(&mut self) -> Option<bool> {
         if self.carrier.is_some() && output::millis_since(self.carrier_checked) < CARRIER_MILLIS {
             return None;
         }
         let carrier = self.link.carrier_now()?;
         self.carrier_checked = output::now();
+        let now = output::millis_since(self.opened);
         if self.carrier.replace(carrier) != Some(carrier) {
+            if carrier {
+                self.up_since = Some(now);
+                self.down_since = None;
+            } else {
+                self.up_since = None;
+                self.down_since.get_or_insert(now);
+            }
+            // What the adapter's own work took at most on the way to the
+            // change: a Wi-Fi keeper's association, which held PE 0 for
+            // 101 ms in boot 23, now waits across turns.
+            let longest = self
+                .longest_step
+                .take()
+                .map_or(String::from("-"), |(step, us)| {
+                    format!("{}:{us}us", step.replace(' ', "_"))
+                });
             output::arguments(format_args!(
-                "GUEST NETWORK host adapter {} link {}\n",
+                "GUEST NETWORK host adapter {} link {} keeper_longest={longest}\n",
                 self.link.device.location(),
                 if carrier { "up" } else { "down" }
             ));
         }
+        // The next boot's menu leaves its Wi-Fi page closed after a boot
+        // whose wired network was up (`wifi_prompt`): once its link held,
+        // so a port that blinks up for a moment does not close it.
+        if carrier
+            && !self.wired_recorded
+            && !self.link.device.wireless()
+            && network_link::steady(self.up_since, now, network_link::WIRED_STEADY_MS)
+        {
+            self.wired_recorded = true;
+            let line = stela_boot_core::wifi_prompt::Record::Wired.line();
+            output::arguments(format_args!("{line}"));
+        }
+        // What a Wi-Fi join came to, for the next boot's menu.
+        if let Some(Some(join)) = self.link.join_now()
+            && let Some(record) = record(&join)
+        {
+            output::arguments(format_args!("{}", record.line()));
+        }
+        if !carrier && self.move_to_spare(now) {
+            // The new adapter's carrier is looked at, and logged, next.
+            return Some(false);
+        }
         Some(carrier)
+    }
+
+    /// While the host adapter has no carrier, each spare's, and macOS moved
+    /// to the first whose link held once the adapter's has been down long
+    /// enough (`network_link::guest_switch`): the spare takes the guest's
+    /// station address and the adapter becomes a spare. Whether it moved.
+    fn move_to_spare(&mut self, now: u64) -> bool {
+        for spare in self.spares.iter_mut().filter(|spare| !spare.refused) {
+            let Some(up) = spare.link.carrier_now() else {
+                return false;
+            };
+            spare.up_since = match up {
+                true => spare.up_since.or(Some(now)),
+                false => None,
+            };
+        }
+        let since: Vec<Option<u64>> = self
+            .spares
+            .iter()
+            .map(|spare| spare.up_since.filter(|_| !spare.refused))
+            .collect();
+        let Some(index) = network_link::guest_switch(now, self.down_since, &since) else {
+            return false;
+        };
+        let spare = &mut self.spares[index];
+        match spare.link.adopt_now(self.guest_mac) {
+            Some(true) => {}
+            Some(false) => {
+                spare.refused = true;
+                spare.up_since = None;
+                output::arguments(format_args!(
+                    "GUEST NETWORK spare adapter {} refused the guest's station address; macOS stays\n",
+                    spare.link.device.location()
+                ));
+                return false;
+            }
+            None => return false,
+        }
+        let held = since[index].map_or(0, |up| now.saturating_sub(up));
+        let down = self.down_since.map_or(0, |down| now.saturating_sub(down));
+        let spare = self.spares.remove(index);
+        let old = core::mem::replace(&mut self.link, spare.link);
+        output::arguments(format_args!(
+            "GUEST NETWORK moved to host adapter {} from {}: no link there for {down} ms, a link here for {held} ms\n",
+            self.link.device.location(),
+            old.device.location()
+        ));
+        super::ident::set(
+            super::ident::Kind::Network,
+            format_args!("{}", self.link.device.location()),
+        );
+        self.spares.push(Spare {
+            link: old,
+            up_since: None,
+            refused: false,
+        });
+        // The new adapter's carrier is looked at at once, its change logged
+        // and its receive signal pointed as the first link's was.
+        self.carrier = None;
+        self.down_since = Some(now);
+        self.up_since = None;
+        self.wired_recorded = false;
+        self.longest_step = None;
+        self.retargeted = false;
+        true
     }
 
     /// Report the guest's link state as `status` gives it.
@@ -994,16 +1301,18 @@ impl GuestNetwork {
             self.retargeted = true;
             let apic = RECEIVE_CORE.load(core::sync::atomic::Ordering::Relaxed);
             if let Some(message) = super::host::network_signal(apic) {
-                let moved = self.link.retarget(message);
-                output::arguments(format_args!(
-                    "GUEST NETWORK receive signal {} processor apic={apic:#x} vector={:#x}\n",
-                    if moved {
-                        "moved to"
-                    } else {
-                        "stays: no MSI-X entry for"
-                    },
-                    super::interrupts::NETWORK_VECTOR
-                ));
+                // Only an adapter that signals is asked to move its signal;
+                // a polled one says so rather than naming a missing entry.
+                let signals = self.link.signals();
+                let link = &mut self.link;
+                let signal = network_link::receive_signal(signals, || link.retarget(message));
+                let line = network_link::receive_signal_line(
+                    signal,
+                    self.link.device.location(),
+                    apic,
+                    super::interrupts::NETWORK_VECTOR,
+                );
+                output::arguments(format_args!("{line}"));
             }
         }
         if self.up != Some(up) {
@@ -1044,6 +1353,15 @@ impl GuestNetwork {
             .overdue(output::millis_since(self.opened), self.carrier)
         {
             output::arguments(format_args!("GUEST NETWORK dhcp {line}\n"));
+            // The host adapter's own registers and rings then: a receive
+            // ring the chip and driver disagree on, a fetch mode left or
+            // frames that missed their buffers show here, where boot 1 of
+            // 0.6.0 had frames flowing and so never logged them.
+            if let Some(Some(state)) = self.link.diagnostic_now() {
+                output::arguments(format_args!(
+                    "GUEST NETWORK host adapter while dhcp went unanswered: {state}\n"
+                ));
+            }
         }
         let counters = self.counters;
         output::arguments(format_args!(
@@ -1092,12 +1410,15 @@ impl GuestNetwork {
     /// While another processor is inside the host drivers the frames wait
     /// in the adapter's ring for the next turn: a turn does not wait for
     /// the drivers' lock, which can be held for longer than a PE's exit
-    /// may take.
-    pub fn receive(&mut self, room: bool) {
+    /// may take. Each frame is read only while `more` allows it (the
+    /// part's own time, `service_watch::Budget`): a Wi-Fi adapter's read
+    /// also polls its connection keeper, so a burst of reads is cut short
+    /// and the rest waits in the ring. The frames read.
+    pub fn receive(&mut self, room: bool, more: &mut dyn FnMut() -> bool) -> usize {
         if !room || !self.received.is_empty() {
-            return;
+            return 0;
         }
-        while self.received.len() < RECEIVE_BURST {
+        while self.received.len() < RECEIVE_BURST && more() {
             let Some(received) = self.link.receive_now() else {
                 break;
             };
@@ -1114,6 +1435,7 @@ impl GuestNetwork {
                 }
             }
         }
+        self.received.len()
     }
 
     /// Give the guest the frames read so far while its receive queue has
@@ -1145,8 +1467,14 @@ impl GuestNetwork {
     /// does another processor inside the host drivers, whose lock a turn
     /// does not wait for. A frame sent while the host link has no carrier
     /// is dropped, as a NIC without a cable drops it: the guest sees the
-    /// link down ([`Self::carrier`]), and that is no refusal.
-    pub fn transmit(&mut self, frames: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    /// link down ([`Self::carrier`]), and that is no refusal. Each frame is
+    /// sent only while `more` allows it (the part's own time): the rest
+    /// wait as a full ring's do.
+    pub fn transmit(
+        &mut self,
+        frames: Vec<Vec<u8>>,
+        more: &mut dyn FnMut() -> bool,
+    ) -> Option<Vec<u8>> {
         let now = output::millis_since(self.opened);
         for frame in &frames {
             self.facts.outbound(frame);
@@ -1155,6 +1483,9 @@ impl GuestNetwork {
         self.unsent.extend(frames);
         let mut reusable = None;
         while let Some(frame) = self.unsent.front() {
+            if !more() {
+                break;
+            }
             match self.link.transmit_now(frame) {
                 Some(Ok(())) => {}
                 None | Some(Err(LinkError::Busy)) => break,
@@ -1164,6 +1495,21 @@ impl GuestNetwork {
             reusable = self.unsent.pop_front();
         }
         reusable
+    }
+
+    /// The host adapter's slowest step of its own since the last call
+    /// (`Link::slowest_step`): a Wi-Fi adapter's connection keeper names
+    /// its scan, join, configuration or keys. Memory only, no register. The
+    /// longest since the last carrier change goes on that change's line
+    /// ([`Self::carrier`]).
+    pub fn slowest_step(&mut self) -> Option<(&'static str, u64)> {
+        let slowest = self.link.device.slowest_step();
+        if let Some((_, us)) = slowest
+            && self.longest_step.is_none_or(|(_, longest)| us > longest)
+        {
+            self.longest_step = slowest;
+        }
+        slowest
     }
 
     fn refuse(&mut self, error: NetError) {

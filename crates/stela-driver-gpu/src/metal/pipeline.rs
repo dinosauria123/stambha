@@ -565,14 +565,70 @@ fn stage_in(function: &Interface, declared: &[Attribute]) -> Result<()> {
 pub fn link_varyings(producer: &Interface, consumer: Option<&Interface>) -> Result<Vec<Varying>> {
     for input in consumer.iter().flat_map(|consumer| &consumer.varyings) {
         ensure(
-            producer.varyings.iter().any(|output| {
-                (&output.identifier, output.scalar, output.components)
-                    == (&input.identifier, input.scalar, input.components)
-            }),
-            "fragment input without a matching vertex or mesh output",
+            producer.varyings.iter().any(|output| links(output, input)),
+            UNLINKED_VARYING,
         )?;
     }
     Ok(producer.varyings.clone())
+}
+
+/// Why [`link_varyings`] refuses a fragment function's inputs.
+pub const UNLINKED_VARYING: &str = "fragment input without a matching vertex or mesh output";
+
+/// Whether the fragment input `input` reads the vertex or mesh output
+/// `output`: the same identifier, scalar type and component count.
+fn links(output: &Varying, input: &Varying) -> bool {
+    (&output.identifier, output.scalar, output.components)
+        == (&input.identifier, input.scalar, input.components)
+}
+
+/// What keeps `consumer`'s inputs from `producer`'s outputs, for the
+/// platform's log: each input no output links to, then every output, as
+/// `identifier:type xcomponents`, with an output of an unlinked input's
+/// identifier named beside it; `None` when every input links.
+pub fn varying_mismatch(
+    producer: &Interface,
+    consumer: &Interface,
+) -> Option<alloc::string::String> {
+    use alloc::{format, string::String};
+    let describe = |varying: &Varying| {
+        format!(
+            "{}:{:?}x{}{}",
+            varying.identifier,
+            varying.scalar,
+            varying.components,
+            if varying.per_primitive {
+                " per-primitive"
+            } else {
+                ""
+            }
+        )
+    };
+    let unlinked: Vec<String> = consumer
+        .varyings
+        .iter()
+        .filter(|input| !producer.varyings.iter().any(|output| links(output, input)))
+        .map(|input| {
+            let named = producer
+                .varyings
+                .iter()
+                .find(|output| output.identifier == input.identifier)
+                .map_or(String::from(" (no output of its identifier)"), |output| {
+                    format!(" (the output of its identifier is {})", describe(output))
+                });
+            format!("{}{named}", describe(input))
+        })
+        .collect();
+    if unlinked.is_empty() {
+        return None;
+    }
+    let outputs: Vec<String> = producer.varyings.iter().map(describe).collect();
+    Some(format!(
+        "VARYINGS unlinked fragment inputs [{}] of {} inputs; vertex or mesh outputs [{}]",
+        unlinked.join(", "),
+        consumer.varyings.len(),
+        outputs.join(", ")
+    ))
 }
 
 pub fn mesh_render_pipeline(
@@ -710,6 +766,13 @@ pub fn storage_attachments(
     if fragment.attachment_reads != 0 {
         require(capabilities.framebuffer_reads, "framebuffer reads")?;
     }
+    // A multisampled attachment is accessed through multisampled storage
+    // views, which a device whose reads reach single-sample attachments
+    // alone does not have.
+    require(
+        targets.raster_sample_count <= 1 || !capabilities.single_sample_storage,
+        "framebuffer reads of multisampled attachments",
+    )?;
     require(
         tests_first(fragment, targets) || capabilities.fragment_tests,
         "attachments accessed as storage by a function that writes depth, stencil or coverage",
@@ -747,13 +810,17 @@ pub fn storage_attachments(
 /// code within the codes' range, as Apple GPUs do, where the blend unit
 /// would keep values past them. A device without framebuffer reads, or a
 /// function that cannot let the pipeline test fragments first, leaves
-/// them to the blend unit, a known hardware precision difference.
+/// them to the blend unit, a known hardware precision difference; so does
+/// a multisampled pipeline on a device whose reads reach single-sample
+/// attachments alone.
 fn blended_extended_range(
     capabilities: &Capabilities,
     fragment: &Interface,
     targets: &RenderTargets,
 ) -> u32 {
-    if !capabilities.framebuffer_reads || !tests_first(fragment, targets) {
+    if !capabilities.framebuffer_reads_at(targets.raster_sample_count)
+        || !tests_first(fragment, targets)
+    {
         return 0;
     }
     targets
@@ -912,6 +979,12 @@ fn targets(
             outputs.writes_stencil && !capabilities.stencil_export
                 || outputs.storage_attachments != 0 && !tests_first(outputs, targets)
         });
+    // The tests run on storage copies of the attachments' samples, which a
+    // device without multisampled storage images makes single-sample alone.
+    require(
+        !tests_fragments || !multisampled || !capabilities.single_sample_storage,
+        "fragment tests of multisampled attachments",
+    )?;
 
     let mut dynamic_states = BASE_DYNAMIC_STATES.to_vec();
     if capabilities.programmable_sample_positions {
@@ -1257,6 +1330,11 @@ pub fn tile_target(
 ) -> Result<TileTarget> {
     require(capabilities.framebuffer_reads, "tile functions")?;
     let samples = samples.max(1);
+    // A multisampled pass's imageblock is multisampled storage.
+    require(
+        capabilities.framebuffer_reads_at(samples),
+        "tile functions of multisampled passes",
+    )?;
     require(
         capabilities.supports_texture_sample_count(samples),
         "tile pipeline sample count",

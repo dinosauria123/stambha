@@ -102,6 +102,7 @@ const ALL: &[(&str, &[Recipe], Port)] = &[
         Port::Always,
     ),
     ("Intel Bluetooth", recipes::INTEL_RSA, Port::Always),
+    ("Intel TLV Bluetooth", recipes::INTEL_TLV, Port::Always),
     (
         "Realtek Bluetooth",
         recipes::REALTEK_BLUETOOTH,
@@ -653,6 +654,7 @@ fn usb() -> Selection {
     selection.members(recipes::REALTEK_USB, &[], "usb ethernet");
     selection.members(recipes::MEDIATEK_BLUETOOTH, &[], "usb bluetooth");
     selection.members(recipes::INTEL_RSA, &[], "usb bluetooth");
+    selection.members(recipes::INTEL_TLV, &[], "usb bluetooth");
     selection.members(recipes::REALTEK_BLUETOOTH, &[], "usb bluetooth");
     selection
 }
@@ -730,6 +732,10 @@ pub fn select_for(functions: &[Pci], ports: Ports) -> Selection {
                 );
                 true
             }
+            (0x10ec, 0xb821 | 0xc821) => {
+                selection.members(recipes::REALTEK_WIFI, &["rtw88/rtw8821c_fw.bin"], &why);
+                true
+            }
             (0x10ec, 0xb852 | 0xb85b) => {
                 selection.members(recipes::REALTEK_WIFI, &["rtw89/rtw8852b_fw-2.bin"], &why);
                 true
@@ -771,6 +777,10 @@ pub enum Held {
     Lacks,
     /// Read, and handed to the engine.
     Read,
+    /// The bundle's manifest names it and its volume has no such file: the
+    /// USB lacks it as much as one the manifest leaves out, and `stela
+    /// repair` writes it again.
+    Missing,
     /// Reading it failed.
     Failed,
     /// Selected for a GPU that may answer late, and left out for want of
@@ -781,8 +791,9 @@ pub enum Held {
 }
 
 impl Held {
-    const STATES: [(Self, u8); 4] = [
+    const STATES: [(Self, u8); 5] = [
         (Self::Read, b'r'),
+        (Self::Missing, b'm'),
         (Self::Failed, b'f'),
         (Self::NoRoom, b'b'),
         (Self::Unread, b'n'),
@@ -848,7 +859,7 @@ impl Absent {
         let mut absent = Self::AnsweredLate;
         for state in states {
             match state {
-                Held::NoBundle | Held::Lacks => return Self::NotOnUsb,
+                Held::NoBundle | Held::Lacks | Held::Missing => return Self::NotOnUsb,
                 Held::Failed | Held::Read => absent = Self::ReadFailed,
                 Held::NoRoom | Held::Unread => {}
             }

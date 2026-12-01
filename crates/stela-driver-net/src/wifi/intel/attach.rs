@@ -10,12 +10,13 @@ use super::{
     boot::{self, BootIo, ProductResetPolicy, RomBoot},
     firmware::{self, Family},
     identity::{self, IdentityError, Observed, Profile, StageError},
-    link::{Inputs, Station, Wifi},
+    link::{Inputs, Phase, Station, Wifi},
     platform::{self, Observations},
     power::{self, ManagementSession, Power},
     radio::bios::service::{BiosIo, DmiIdentity},
 };
 use crate::{
+    Clock, Mac,
     bus::dma::{mapping::DmaDomain, memory::PageSource},
     firmware::{ErrorKind, Provider},
 };
@@ -68,6 +69,7 @@ pub enum AttachError {
     },
     Step(String),
     Boot(boot::Error),
+    BringUp(String),
 }
 
 impl fmt::Display for AttachError {
@@ -78,6 +80,39 @@ impl fmt::Display for AttachError {
             }
             error => write!(f, "{error:?}"),
         }
+    }
+}
+
+/// Maximum time spent waiting during `attach()` for ROM boot (ALIVE 2s), PNVM
+/// (250ms), and `NVM_GET_INFO` so `Link::mac()` already returns the station's
+/// hardware unicast MAC address when `GuestNetwork::open` builds USB ECM.
+const ADDRESS_TIMEOUT_US: u64 = 5_000_000;
+
+fn wait_for_address(
+    clock: Clock,
+    timeout_us: u64,
+    mut step: impl FnMut() -> (Mac, Phase, Option<String>),
+) -> Result<Mac, AttachError> {
+    let deadline = clock.deadline(timeout_us);
+    loop {
+        let (address, phase, error) = step();
+        if let Some(error) = error {
+            return Err(AttachError::BringUp(error));
+        }
+        if address.0 != [0; 6] {
+            return Ok(address);
+        }
+        if phase == Phase::Failed {
+            return Err(AttachError::BringUp(
+                "bring-up failed before NVM address".into(),
+            ));
+        }
+        if deadline.passed() {
+            return Err(AttachError::BringUp(
+                "timed out waiting for NVM MAC address".into(),
+            ));
+        }
+        core::hint::spin_loop();
     }
 }
 
@@ -112,6 +147,7 @@ pub unsafe fn attach<Q: BootIo, B: BiosIo>(
         &mut io,
         family,
         identity::bisr_workaround(pci.device),
+        identity::cnvi_bring_up(pci.device),
         ManagementSession::NotConnected,
     )
     .map_err(AttachError::Power)?;
@@ -135,6 +171,7 @@ pub unsafe fn attach<Q: BootIo, B: BiosIo>(
     {
         profile = profile.with_system_vendor(&vendor);
     }
+    let cnvi = profile.cnvi_bring_up();
     // SAFETY: the caller's contract is RomBoot's.
     let boot = unsafe {
         start(
@@ -148,8 +185,25 @@ pub unsafe fn attach<Q: BootIo, B: BiosIo>(
             inputs.pages,
         )
     }?;
+    // On the CNVi bring-up alone, wait until ALIVE + PNVM + NVM_GET_INFO
+    // complete so `Link::mac()` returns the real station MAC address
+    // immediately after `attach()`; every other device starts as before.
+    let clock = inputs.clock;
     // SAFETY: forwarded from the caller.
-    Ok(unsafe { Wifi::new(boot, inputs) })
+    let mut station = unsafe { Wifi::new(boot, inputs) };
+    if !cnvi {
+        return Ok(station);
+    }
+    wait_for_address(clock, ADDRESS_TIMEOUT_US, || {
+        let wifi = station.radio_mut();
+        let phase = wifi.poll();
+        (
+            wifi.address(),
+            phase,
+            wifi.error().map(|error| format!("{error:?}")),
+        )
+    })?;
+    Ok(station)
 }
 
 /// Stage `profile`'s firmware, wake the function and ROM-boot it.
@@ -212,4 +266,70 @@ pub(super) unsafe fn start<Q: BootIo>(
         }
     }
     .map_err(AttachError::Boot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attach_waits_for_non_zero_nvm_mac_address_across_boot_polls() {
+        let clock = Clock {
+            ticks_per_microsecond: 1,
+        };
+        let mut polls = 0;
+        let mac = wait_for_address(clock, 1_000_000, || {
+            polls += 1;
+            if polls < 4 {
+                (Mac([0; 6]), Phase::Booting, None)
+            } else {
+                (
+                    Mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
+                    Phase::Booting,
+                    None,
+                )
+            }
+        })
+        .unwrap();
+        assert_eq!(polls, 4);
+        assert_eq!(mac, Mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]));
+    }
+
+    #[test]
+    fn attach_returns_bring_up_error_if_firmware_fails_before_nvm_address() {
+        let clock = Clock {
+            ticks_per_microsecond: 1,
+        };
+        let mut polls = 0;
+        let result = wait_for_address(clock, 1_000_000, || {
+            polls += 1;
+            if polls == 1 {
+                (Mac([0; 6]), Phase::Booting, None)
+            } else {
+                (
+                    Mac([0; 6]),
+                    Phase::Failed,
+                    Some("Timeout(\"ALIVE\")".into()),
+                )
+            }
+        });
+        assert_eq!(
+            result,
+            Err(AttachError::BringUp("Timeout(\"ALIVE\")".into()))
+        );
+    }
+
+    #[test]
+    fn attach_times_out_if_nvm_mac_address_never_arrives() {
+        let clock = Clock {
+            ticks_per_microsecond: 1,
+        };
+        let result = wait_for_address(clock, 0, || (Mac([0; 6]), Phase::Booting, None));
+        assert_eq!(
+            result,
+            Err(AttachError::BringUp(
+                "timed out waiting for NVM MAC address".into()
+            ))
+        );
+    }
 }

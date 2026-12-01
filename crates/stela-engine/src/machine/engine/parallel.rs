@@ -723,6 +723,14 @@ pub struct Counts {
     pub whole_tlbi_sites: super::WholeTlbiSites,
     /// ([`super::Statistics::whole_tlbi_times`]).
     pub whole_tlbi_times: [u64; 3],
+    /// ([`super::Statistics::whole_tlbi_trigger`]).
+    pub whole_tlbi_trigger: super::WholeTlbiTrigger,
+    /// ([`super::Statistics::tlbi_keep`]).
+    pub tlbi_keep: super::TlbiKeepCounts,
+    /// ([`super::Statistics::share_aliases`]).
+    pub share_aliases: super::ShareAliasCounts,
+    /// What tier 2 did ([`super::Statistics::tier2`]).
+    pub tier2: super::tier2::Tier2Counts,
     /// Its stamped transfers ([`chain::StampCount`]'s order), the exits it
     /// gave a stamped tail, how many exits had one when it last looked, then
     /// the PAC branch exits it gave a predicted tail and its probe
@@ -2875,6 +2883,10 @@ impl<H: Host, D: Devices> Machine<H, D> {
             itlb_sources: statistics.itlb_sources,
             whole_tlbi_sites: statistics.whole_tlbi_sites,
             whole_tlbi_times: statistics.whole_tlbi_times,
+            whole_tlbi_trigger: statistics.whole_tlbi_trigger,
+            tlbi_keep: statistics.tlbi_keep,
+            share_aliases: statistics.share_aliases,
+            tier2: statistics.tier2,
             transitions: [
                 statistics.native_transitions[stela_compiler::x86_64::transition::GUARDED_ENTER],
                 statistics.engine_transitions[stela_compiler::x86_64::transition::GUARDED_ENTER],

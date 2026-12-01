@@ -1,106 +1,101 @@
-<h1 align="center">
-  <img src="assets/stela-icon.png" alt="" width="96"><br>
-  Stela
-</h1>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/canvas-night.svg"><img src="assets/readme/canvas-dawn.svg" width="100%" alt="Stambha: Apple-silicon macOS, on the PC you already have. It runs the real, unmodified Apple-silicon macOS on an ordinary Intel or AMD PC, translating it as it runs. Status: NVIDIA works; AMD experimental; Intel in testing; Wi-Fi works on RTL8852CE; laptops partly; sound and Bluetooth coming. Speed: Stambha 0.6.1 is about 1.5x Stela 0.5.0; more speed is in progress."></picture></p>
+<p align="center"><a href="https://github.com/garvitsurana271/stambha/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/btn-download-night.svg"><img src="assets/readme/btn-download-dawn.svg" width="32%" alt="Download Stambha 0.6.1"></picture></a>&nbsp;<a href="https://discord.gg/M66z9fPJy5"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/btn-discord-night.svg"><img src="assets/readme/btn-discord-dawn.svg" width="32%" alt="Join the Discord"></picture></a>&nbsp;<a href="https://garvitsurana271.github.io/stambha/"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/btn-website-night.svg"><img src="assets/readme/btn-website-dawn.svg" width="32%" alt="Website"></picture></a></p>
+<p align="center"><sub>Stambha runs the real, unmodified Apple-silicon macOS on ordinary Intel and AMD PCs, desktops and laptops, from a USB stick. Free and open source.</sub></p>
 
-A translation-based Apple Silicon layer for x86-64 PCs. It is a UEFI boot
-program with an arm64-to-x86-64 translator, a Metal driver for NVIDIA GPUs and
-a model of Apple silicon hardware. Stela currently presents itself as an M2 Mac mini.
+<!-- SCREENSHOTS: add community showcase shots here once their owners say yes, each with "by @name" under it -->
+
+## The details
+
+| | What it means |
+|---|---|
+| 🖥️ **macOS on your PC** | Apple-silicon macOS boots, with NVIDIA GPU acceleration (GTX 16, RTX 20/30/40/50) |
+| ⚡ **About 1.5x faster than Stela 0.5.0** | Hundreds of translator and engine improvements, and Apple's matrix engine (AMX) running natively on your CPU |
+| 🛡️ **Steady** | No Wi-Fi freezes, laptop touchpads stay working, and a macOS crash stops cleanly with the log saved |
+| 📶 **Wi-Fi** | Install over Wi-Fi and network inside macOS with a Realtek RTL8852CE; more chips experimental |
+| 🎮 **AMD & Intel graphics** | Experimental: Radeon RX 6000 and RX 7000 cards boot macOS, and Intel built-in graphics now reach the macOS desktop in test builds (RX 9000 in testing; early builds on Discord) |
+
+## Safe for the system you already have
+
+Installing macOS next to Windows or Linux should never risk them. Stambha's installer:
+
+- uses **only unallocated space**: it never resizes, moves or deletes a partition;
+- checks the partition table it's about to write against **both** GPT copies, and refuses an unexpected layout;
+- **reads back every write** before making the next one;
+- offers **Check only**: a full dry run of the install plan that writes nothing at all.
 
 > [!WARNING]
-Stela is still in development. It is slow and still may not boot on supported hardware. Fixes are on the way, please submit a GitHub Issue with your boot logs if you encounter an error!
+> Experimental. It may not boot on your hardware, and it's slower than a real Mac. Back up anything you care about.
 
-## Translator
+## Get started
 
-An ahead-of-time and just-in-time compiler translates arm64e code to x86-64.
-It covers more than 3,000 AArch64 instruction encodings, maps guest registers
-to host registers and caches translated code.
+1. **[Download Stambha](https://github.com/garvitsurana271/stambha/releases/latest)** for Windows or Linux. AMD or Intel
+   graphics? Grab the [experimental build](https://github.com/garvitsurana271/stambha/releases/tag/v0.6.1-gpu-experimental),
+   or the latest test build on Discord.
+2. **Make the USB stick:** run `stambha create` and pick your stick. Already on Stela? `stambha update` keeps your macOS.
+3. **Boot from the stick** and choose **Install macOS**. It installs into empty space next to your other systems.
 
-## NVIDIA driver
+Stuck? **[Join the Discord](https://discord.gg/M66z9fPJy5)**: help, hardware reports and early builds live there.
 
-The Metal driver compiles AIR, Metal's shader IR, directly to NIR, Mesa's IR,
-and supports the Metal3 and Apple7 GPU families.
-
-## Hardware requirements
+<details>
+<summary><b>Requirements</b></summary>
+<br>
 
 | Part | Requirement |
 |---|---|
-| CPU | Intel or AMD x86-64-v2 (Intel Nehalem, AMD Bulldozer or newer). AVX2 and AVX-512 are used when present. |
-| Memory | 8 GB or more. |
-| Firmware | 64-bit UEFI with Secure Boot off. |
-| GPU | NVIDIA GeForce GTX 16 or RTX 20, 30, 40 or 50 series. |
-| Disk | NVMe, or SATA in AHCI mode. 60 GB or more for macOS: a GPT partition or a whole disk to erase. |
-| USB stick | 8 GB for the Online installer, 32 GB for the Offline installer. |
-| Ethernet | Intel I225, I226, I210, I211, I350, 82574L, 82575, 82576, 82579, 82580, I217, I218, I219.<br>Realtek RTL8111, RTL8168, RTL8169, RTL8411, RTL8125, RTL8126, Killer E2600, E3000.<br>Broadcom BCM5720, BCM5761, BCM5762.<br>Aquantia AQC100, AQC107, AQC108, AQC109, AQC111, AQC112, AQC113, AQC114, AQC115C, AQC116C.<br>Qualcomm Atheros AR8131, AR8132, AR8151, AR8152, AR8161, AR8162, AR8171, AR8172, Killer E2200, E2400, E2500.<br>USB: Realtek RTL8152, RTL8153, RTL8156, ASIX AX88179, AX88178A, AX88772, CDC ECM and NCM. |
-| Wi-Fi | None currently supported. |
-| Bluetooth | None currently supported. |
-| Audio | None currently supported. |
-| USB | xHCI (USB 3) and EHCI controllers, hubs, USB disks. |
-| Input | USB keyboards and mice. PS/2 keyboards, mice and Synaptics or Elantech touchpads. |
+| CPU | Intel or AMD x86-64-v2 or newer (Intel Nehalem, AMD Bulldozer). AVX2 and AVX-512 are used when present. |
+| Memory | 8 GB or more with a graphics card (16 GB recommended). Built-in graphics borrow part of the RAM, so use 12 GB or more |
+| Firmware | 64-bit UEFI with Secure Boot off |
+| GPU | NVIDIA GeForce GTX 16 or RTX 20/30/40/50 series. Laptops with a MUX switch: use dGPU-only mode. AMD and Intel: experimental |
+| Disk | NVMe, or SATA in AHCI mode, with **60 GB or more of unallocated space** (shrink a partition, leave the space empty) |
+| Network | Ethernet (Intel, Realtek, Broadcom, Aquantia, Qualcomm Atheros, common USB adapters) or Realtek RTL8852CE Wi-Fi |
+| USB stick | 8 GB or more |
 
-## Install
+</details>
 
-1. Download `stambha` from the
-   [releases page](https://github.com/tylertms/Stela/releases).
-2. Run `sudo ./stambha` (Linux, macOS) or double-click `stambha.exe`
-   (Windows).
-3. Choose the USB stick and the installer, then confirm. This erases the USB
-   stick.
-4. Boot the PC from the USB stick.
-
-## Update
-
-Download the new `stambha`, plug the USB stick in and run:
+<details>
+<summary><b>Build from source</b></summary>
+<br>
 
 ```sh
-sudo ./stambha update
-```
-
-On Windows, open Terminal with Run as administrator and run:
-
-```
-.\stambha.exe update
-```
-
-## Logs
-
-If Stela does not work, plug the USB stick into any computer with `stambha` and
-save the boot log. Include `log.txt` in your GitHub Issue. Save it before you
-start Stela again many times: the log keeps the start of each of the last
-eight boots, but only the latest part of a long run.
-
-```sh
-sudo ./stambha log --output log.txt
-```
-
-On Windows, open Terminal with Run as administrator and run:
-
-```
-.\stambha.exe log --output log.txt
-```
-
-## Build
-
-You need [Rust](https://rustup.rs), git, Python 3.10 or newer, and LLVM 21,
-22 or 23 with Clang, LLD and libclang. On macOS, Xcode's Apple clang 21 or
-newer also works.
-
-```sh
-git clone https://github.com/tylertms/Stela
-cd Stela
+git clone https://github.com/garvitsurana271/stambha
+cd stambha
 cargo xtask dist
 ```
 
-This writes `target/release/stambha`. The first build fetches and compiles
-Linux, Mesa and LLVM sources and takes a long time.
+You need [Rust](https://rustup.rs), git, Python 3.10 or newer, and LLVM 21-23 with Clang, LLD and libclang. The first
+build fetches and compiles Linux, Mesa and LLVM sources and takes a long time. It writes `target/release/stela`: the
+command keeps its original name until the rename to `stambha` lands.
+</details>
+
+## What's next
+
+- **0.6.2:** Intel graphics, safer installs over flaky networks, many fixes from your logs
+- **0.6.5:** sound and Bluetooth
+- **The next big release:** big speed work, real Wi-Fi inside macOS, AMD and Intel graphics in the main build, laptop battery, brightness and sleep, and an installer app with a hardware check
+
+## Contributing
+
+Pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Testing on your hardware and posting a hardware
+report helps just as much. Questions: the **#faq** channel on [Discord](https://discord.gg/M66z9fPJy5). Bugs:
+[open an issue](https://github.com/garvitsurana271/stambha/issues/new/choose).
+
+<a href="https://github.com/garvitsurana271/stambha/graphs/contributors"><img src="https://contrib.rocks/image?repo=garvitsurana271/stambha" alt="Contributors"></a>
+
+## Credits
+
+- Stambha is built on [Stela](https://github.com/tylertms/Stela) by **Tyler Smith** (tylertms): the translator, the
+  Metal driver and the Apple-silicon hardware model come from his work. Thank you, Tyler.
+- The Wi-Fi driver is a Rust port of Linux's `rtw89` by Realtek and the Linux wireless developers.
+- Mesa, Linux and LLVM: see [NOTICE](NOTICE).
+- Everyone who contributes code, tests and reports.
+
+Maintained by **Garvit Surana** ([@garvitsurana271](https://github.com/garvitsurana271)).
 
 ## Legal
 
-Stela contains no Apple software. You are responsible for following Apple's
-software license agreement and terms of use.
+Stambha contains no Apple software. You are responsible for following Apple's software license agreement and terms of
+use. Stambha's code is GPL-2.0-or-later; files whose SPDX line says otherwise keep their own terms. The boot program
+contains Linux code and is distributed as a whole under GPL-2.0-only; [NOTICE](NOTICE) gives the terms for each program.
+See [LICENSE](LICENSE).
 
-Stela's code is GPL-2.0-or-later. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
-
-## Community
-
-[Discord Server](https://discord.gg/aSkwrJEMYc)
+<p align="center"><sub>स्तम्भ (stambha): "pillar", as in the Ashoka pillars.</sub></p>

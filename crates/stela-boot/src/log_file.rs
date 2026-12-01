@@ -110,6 +110,27 @@ fn boot_note() -> String {
 /// since (`device_starts`), as [`open`] read them from the log.
 static DEVICE_SKIPS: output::Global<Skips> = output::Global(core::cell::RefCell::new(Skips::EMPTY));
 
+/// The earlier boot, as the bytes [`open`] read for the skips tell it
+/// (`wifi_prompt::earlier`): none when the log was not opened or read.
+static EARLIER: output::Global<Option<stela_boot_core::wifi_prompt::Earlier>> =
+    output::Global(core::cell::RefCell::new(None));
+
+/// The earlier boot's newest Intel GuC record (`intel_guc::earlier`), as
+/// [`open`] read it: none when it holds none or the log was not read.
+static EARLIER_GUC: output::Global<Option<stela_boot_core::intel_guc::Record>> =
+    output::Global(core::cell::RefCell::new(None));
+
+/// The earlier boot's Intel GuC record [`open`] read, which the engine
+/// takes from the handoff (`Handoff::intel_guc_earlier`).
+pub fn earlier_guc() -> Option<stela_boot_core::intel_guc::Record> {
+    EARLIER_GUC.0.try_borrow().ok().and_then(|record| *record)
+}
+
+/// The earlier boot [`open`] read, for the startup menu's Wi-Fi page.
+pub fn earlier() -> Option<stela_boot_core::wifi_prompt::Earlier> {
+    EARLIER.0.try_borrow().ok().and_then(|earlier| *earlier)
+}
+
 /// The skips [`open`] read: none when the log was not opened.
 pub fn device_skips() -> Skips {
     DEVICE_SKIPS
@@ -131,6 +152,24 @@ fn read_device_skips(device: &mut dyn BlockDevice) {
         ));
         return;
     };
+    // The newest boot is in these bytes whole, this boot's marker not yet.
+    if let Ok(mut earlier) = EARLIER.0.try_borrow_mut() {
+        *earlier = Some(stela_boot_core::wifi_prompt::earlier(&newest));
+    }
+    let guc = stela_boot_core::intel_guc::earlier(&newest);
+    if let Ok(mut record) = EARLIER_GUC.0.try_borrow_mut() {
+        *record = guc;
+    }
+    // In words that are no record themselves, so the boot after this one
+    // does not take this line for this boot's own record.
+    if let Some(record) = guc {
+        let line = record.line();
+        output::arguments(format_args!(
+            "INTEL GUC EARLIER boot of this build left: {}",
+            line.strip_prefix(stela_boot_core::intel_guc::RECORD)
+                .unwrap_or(&line)
+        ));
+    }
     let skips = device_starts::read(&newest);
     for function in skips.iter() {
         output::arguments(format_args!(

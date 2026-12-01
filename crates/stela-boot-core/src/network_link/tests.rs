@@ -257,3 +257,145 @@ fn the_guest_takes_the_configured_wifi_over_an_empty_ethernet_port() {
     // Wi-Fi alone: itself.
     assert_eq!(guest_adapter(&[false], &[true], true), 0);
 }
+
+/// macOS's network leaves a host adapter without carrier for a spare that
+/// has one, once the first has been down for a while and the spare's link
+/// has held: a cable in a USB adapter whose PHY was still negotiating when
+/// the guest chose the empty built-in port is followed.
+#[test]
+fn the_guest_moves_to_a_spare_whose_link_held_once_its_own_is_gone() {
+    // Its own link up: no move, whatever the spares say.
+    assert_eq!(guest_switch(10_000, None, &[Some(0)]), None);
+    // Down for less than the wait: no move yet.
+    assert_eq!(
+        guest_switch(10_000, Some(10_000 - SWITCH_AFTER_MS + 1), &[Some(0)]),
+        None
+    );
+    // Down for the wait, the spare up long enough: the spare.
+    assert_eq!(
+        guest_switch(10_000, Some(10_000 - SWITCH_AFTER_MS), &[Some(0)]),
+        Some(0)
+    );
+    // A spare that only just came up (a blinking port) is passed over for a
+    // later one whose link held.
+    assert_eq!(
+        guest_switch(10_000, Some(0), &[Some(9_900), None, Some(8_000)]),
+        Some(2)
+    );
+    // No spare with a held link: none.
+    assert_eq!(guest_switch(10_000, Some(0), &[None, Some(9_999)]), None);
+    assert_eq!(guest_switch(10_000, Some(0), &[]), None);
+}
+
+/// A wired link is recorded for the next boot's menu only once it held: the
+/// 107 ms and 410 ms links of a 0.6.0 IdeaPad log are not a wired network.
+#[test]
+fn a_wired_link_counts_once_it_held() {
+    assert!(!steady(None, 50_000, WIRED_STEADY_MS));
+    assert!(!steady(Some(1_000), 1_107, WIRED_STEADY_MS));
+    assert!(!steady(Some(1_000), 1_410, WIRED_STEADY_MS));
+    assert!(steady(
+        Some(1_000),
+        1_000 + WIRED_STEADY_MS,
+        WIRED_STEADY_MS
+    ));
+    // A clock read before the start counts as no time held.
+    assert!(!steady(Some(5_000), 1_000, 1));
+}
+
+/// An adapter without a usable station address is passed over, keeping the
+/// order the guest's choice follows; none at all when no adapter has one.
+#[test]
+fn the_guest_adapter_is_one_with_a_usable_station_address() {
+    // A laptop's I219 with no cable and an AX200 whose firmware has not
+    // named its address: the I219, where 0.6.1 took the AX200 and stopped.
+    let (carriers, wireless) = ([false, false], [false, true]);
+    assert_eq!(guest_adapter(&carriers, &wireless, true), 1);
+    assert_eq!(
+        usable_guest_adapter(&carriers, &wireless, &[true, false], true),
+        Some(0)
+    );
+    // With its address the Wi-Fi chip is taken, as before.
+    assert_eq!(
+        usable_guest_adapter(&carriers, &wireless, &[true, true], true),
+        Some(1)
+    );
+    assert_eq!(
+        usable_guest_adapter(&carriers, &wireless, &[true, true], false),
+        Some(0)
+    );
+    // A carrier still comes first among the usable, and the indices are
+    // the adapters' own.
+    assert_eq!(
+        usable_guest_adapter(
+            &[true, false, true],
+            &[false; 3],
+            &[false, true, true],
+            false
+        ),
+        Some(2)
+    );
+    assert_eq!(
+        usable_guest_adapter(
+            &[false, false, false],
+            &[false, true, true],
+            &[true, false, true],
+            true
+        ),
+        Some(2)
+    );
+    assert_eq!(
+        usable_guest_adapter(&carriers, &wireless, &[false, false], true),
+        None
+    );
+    assert_eq!(usable_guest_adapter(&[], &[], &[], true), None);
+}
+
+/// An adapter that raises no receive signal (the I219 of a 0.6.1 log whose
+/// line read "stays: no MSI-X entry for processor apic=0xe" while 0xe ran
+/// one of the boot's PEs) is polled: its driver is never asked to move a
+/// signal, and the line says it polls rather than naming a missing entry.
+#[test]
+fn an_adapter_without_a_receive_signal_is_polled_and_never_retargeted() {
+    let asked = Cell::new(false);
+    let signal = receive_signal(false, || {
+        asked.set(true);
+        true
+    });
+    assert_eq!(signal, ReceiveSignal::Polled);
+    assert!(!asked.get());
+    let line = receive_signal_line(signal, "0000:00:1f.6 Intel I219", 0xe, 0x63);
+    assert_eq!(
+        line,
+        "GUEST NETWORK receive polled: host adapter 0000:00:1f.6 Intel I219 raises no receive \
+         signal, its frames are read at each host service turn\n"
+    );
+    assert!(!line.contains("MSI-X"));
+    assert!(!line.contains("apic"));
+}
+
+/// An adapter that signals is asked to move its signal once: moved, the
+/// line keeps 0.6.1's wording; refused, it names the driver, not an entry.
+#[test]
+fn a_signalling_adapter_is_moved_or_kept_as_its_driver_answers() {
+    let asked = Cell::new(0);
+    let moved = receive_signal(true, || {
+        asked.set(asked.get() + 1);
+        true
+    });
+    assert_eq!((moved, asked.get()), (ReceiveSignal::Moved, 1));
+    assert_eq!(
+        receive_signal_line(moved, "0000:00:03.0", 0x2, 0x63),
+        "GUEST NETWORK receive signal moved to processor apic=0x2 vector=0x63\n"
+    );
+    let kept = receive_signal(true, || {
+        asked.set(asked.get() + 1);
+        false
+    });
+    assert_eq!((kept, asked.get()), (ReceiveSignal::Kept, 2));
+    assert_eq!(
+        receive_signal_line(kept, "0000:02:00.0 RTL8168H/RTL8111H XID 541", 0xc, 0x63),
+        "GUEST NETWORK receive signal stays where host adapter 0000:02:00.0 RTL8168H/RTL8111H \
+         XID 541's driver set it: the driver cannot move it to processor apic=0xc vector=0x63\n"
+    );
+}

@@ -260,6 +260,7 @@ pub fn run(library: &Path, linux: &Path, corpus: &[PathBuf]) -> Result<()> {
         submit_thread: None,
         refusals: None,
         keep_lost: false,
+        system_memory: None,
         check_first_submission: false,
         relax,
         software: false,

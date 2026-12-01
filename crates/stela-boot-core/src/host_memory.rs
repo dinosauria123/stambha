@@ -122,9 +122,20 @@ const PACK_MARGIN: u64 = 16 * MIB;
 /// Windows let such a GPU map up to half of RAM, and macOS on Apple silicon
 /// about two thirds, but those are limits on memory the system takes back
 /// under pressure; here the share is held from the guest for the boot, so
-/// it is a sixth: 2.6 GiB on a 16 GB PC, 5.2 GiB on a 32 GB PC, and the
-/// floor's 2.5 GiB below about 15 GiB free.
-const GPU_SHARE: u64 = 6;
+/// it is a quarter: 3.6 to 3.9 GiB on a 16 GB PC, 7.3 to 7.8 GiB on a 32 GB
+/// PC, and the floor's 2.5 GiB below 10 GiB free.
+///
+/// A sixth left a 16 GB PC with a 512 MiB carve-out (14 842 MiB free) on
+/// the floor, and its Metal device told the guest 1534 MiB: Setup's Liquid
+/// Glass UI, blurring full-screen RGBA16F targets, ran it out of that at
+/// 1527 MiB held, and WindowServer died with the refused commit. A 32 GB PC
+/// got through Setup and the desktop at a 2.9 GiB peak. A quarter tells the
+/// 16 GB PC 2.4 GiB and a 16 GiB one 2.6 GiB; what it takes comes from the
+/// heap's growth past its floor while the guest keeps [`GUEST_ROOM`] (3.4
+/// GiB of heap where the heap's own peak beside the share was 2.0 to 2.4
+/// GiB, [`HEAP_OWN`]), so a 16 GB PC's guest keeps 6 GiB, and a 12 GB PC's
+/// share grows by 150 to 400 MiB.
+const GPU_SHARE: u64 = 4;
 /// The share a macOS desktop needs. A 16 GiB VM's AMD integrated GPU (512
 /// MiB carve-out, 3272 MiB of GTT) held 2058 MiB of RADV's heaps after a
 /// sign-in and seven app launches, the guest holding 1326 MiB (`driver
@@ -447,6 +458,37 @@ impl GpuMemory {
     }
 }
 
+/// The PCI device IDs of NVIDIA's Turing GPUs begin here (TU102's block),
+/// and every NVIDIA GPU since has an ID past it. Every NVIDIA GPU before it
+/// (Maxwell, Pascal and Volta, as the GeForce MX330, `10de:1d16`) has a
+/// chipset nouveau runs without GSP-RM: Stela's claim refuses it ("the GPU's
+/// PMC chipset is unsupported") and no recipe of the firmware catalog pins
+/// its files.
+pub const NVIDIA_TURING_FIRST: u16 = 0x1e00;
+
+/// Why the display controller `vendor:device`, which a stack of this image
+/// drives, cannot start, where that is known before the memory plan, from
+/// its PCI IDs and whether the firmware catalog names its chip
+/// (`catalog_chip`, the bundle's NO RECIPE line where it does not); `None`
+/// where only its claim can tell. The plan leaves such a GPU out
+/// (`selection::memory`), so an integrated GPU beside it, which draws in its
+/// place, is planned as the GPU that draws, with its full share of RAM
+/// ([`GpuMemory::Shared`]), where it was budgeted to what the heap holds
+/// past its own needs as the discrete GPU's fallback ([`page_bound`]): on an
+/// i5-1035G1 laptop with a GeForce MX330, 2248M, of which Metal had 1605M,
+/// too little to draw 1080p, and WindowServer died.
+///
+/// A newer NVIDIA GPU whose device ID the catalog does not name still
+/// counts: the claim reads its chip from the GPU itself, and its files are
+/// read with every NVIDIA chip's.
+pub fn cannot_start(vendor: u16, device: u16, catalog_chip: bool) -> Option<&'static str> {
+    const NVIDIA: u16 = 0x10de;
+    (vendor == NVIDIA && !catalog_chip && device < NVIDIA_TURING_FIRST).then_some(
+        "an NVIDIA GPU older than Turing, whose firmware no recipe pins and whose chipset the \
+         claim refuses",
+    )
+}
+
 impl GpuPlan {
     /// The rule for the plan's line, for `sizes`.
     pub fn describe(&self, sizes: &Sizes) -> alloc::string::String {
@@ -529,6 +571,59 @@ impl GpuPlan {
             mib(sizes.aperture)
         )
     }
+}
+
+/// The share (a fraction's denominator) of the room a pack read on demand
+/// leaves of its budget ([`sizes_with_room`]) that the loader fills with
+/// the pack's first records before the guest starts, at most
+/// [`PRELOAD_MOST`] and for at most [`PRELOAD_MILLIS`]: the rest of the
+/// room still grows the code window and the guest. A merge lays a pack's
+/// records out in the order a boot first used them, so its first bytes are
+/// what the next boot needs first, while every PE is busy and none reads
+/// the stick for it; the reader goes on in that order on PEs whose guest
+/// waits.
+pub const PRELOAD_SHARE: u64 = 4;
+pub const PRELOAD_MOST: u64 = 256 * MIB;
+/// The longest the loader reads ahead. Reading a whole 498 MB pack would
+/// hold the boot 14 s on a USB 2 stick (35 MB/s) and 5 s on a USB 3 one
+/// (100 MB/s); two seconds reads its first 70 or 200 MB, the boot's start.
+pub const PRELOAD_MILLIS: u64 = 2000;
+/// Below this bound the loader reads nothing ahead.
+pub const PRELOAD_FLOOR: u64 = 4 * MIB;
+
+/// The bytes of a pack read on demand the loader may read ahead into
+/// memory when its indexes leave `room` of its budget: a
+/// 1/[`PRELOAD_SHARE`] of it, at most [`PRELOAD_MOST`], in whole
+/// [`ALIGNMENT`]s; none below [`PRELOAD_FLOOR`].
+pub fn preload_bound(room: u64) -> u64 {
+    let bound = (room / PRELOAD_SHARE).min(PRELOAD_MOST) / ALIGNMENT * ALIGNMENT;
+    if bound < PRELOAD_FLOOR { 0 } else { bound }
+}
+
+/// The most of a pack read on demand its background preload holds
+/// (`stela_runtime::translation_bulk`), whatever the room.
+pub const BULK_MOST: u64 = GIB;
+
+/// The memory the background preload of a pack read on demand sets aside,
+/// when the pack's indexes and what the loader read ahead leave `room` of
+/// its budget ([`pack_budget`]) and `left` bytes of its segments lie only in
+/// the file: all of them, as a pack read whole holds its bytes, within the
+/// room and [`BULK_MOST`]; none below [`PRELOAD_FLOOR`]. A room larger than
+/// the pack still grows the code window and the guest by what is left
+/// ([`sizes_with_room`]); a smaller one holds the records its boot used
+/// first, and the others are read on demand.
+pub fn bulk_bound(room: u64, left: u64) -> u64 {
+    let bound = left.min(room).min(BULK_MOST);
+    if bound < PRELOAD_FLOOR { 0 } else { bound }
+}
+
+/// What a preload within `bound` reads from a medium that reads
+/// `bytes_per_second`, and the milliseconds it holds the boot: the model of
+/// the stick [`PRELOAD_MILLIS`] was chosen with.
+pub fn preload_reads(bound: u64, bytes_per_second: u64) -> (u64, u64) {
+    let in_time = bytes_per_second.saturating_mul(PRELOAD_MILLIS) / 1000;
+    let bytes = bound.min(in_time);
+    (bytes, bytes.saturating_mul(1000) / bytes_per_second.max(1))
 }
 
 /// The engine heap's share (a fraction's denominator) that held compiled

@@ -17,7 +17,8 @@ use reports::*;
 pub use reports::{
     DeviceRegister, Discard, Event, ExitWordsWalk, Footprint, FootprintWalk, MAIL_WAITS, MailWait,
     Occupancy, PeState, Requirement, RequirementKind, Reset, Statistics, Stop, Surveyed,
-    Suspension, TRACE_HITS, TraceHit, WATCH_HITS, WatchHit, WholeTlbiSites,
+    Suspension, TLBI_KEEP_SAMPLES, TRACE_HITS, TlbiKeepCounts, TraceHit, WATCH_HITS,
+    WHOLE_TLBI_SAMPLE_EVERY, WHOLE_TLBI_SAMPLES, WatchHit, WholeTlbiSites, WholeTlbiTrigger,
 };
 mod amx;
 pub use amx::{AmxCell, AmxCounts, AmxForms, FORMS};
@@ -43,6 +44,7 @@ mod fetch;
 #[cfg(all(feature = "std", feature = "native-profile"))]
 pub mod floating_profile;
 mod guarded;
+mod hle;
 mod install_census;
 pub mod installed_code;
 mod interrupts;
@@ -58,9 +60,11 @@ mod pc_sampling;
 mod pointer_authentication;
 mod regime_state;
 mod scheduler;
+mod share_aliases;
 mod system_access;
 mod table_switches;
 mod timing;
+mod tlbi_keep;
 mod transitions;
 pub use board::{CodeReport, LockCounts, LockSite, SiteCounts};
 pub use churn::ChurnCounts;
@@ -73,6 +77,7 @@ pub use parallel::{
     SourceObservation, SourcePhase,
 };
 pub use rebase::RebaseCounts;
+pub use share_aliases::ShareAliasCounts;
 /// The reasons [`Statistics::switch_misses`] counts.
 pub const SWITCH_MISS_REASONS: usize = table_switches::miss::REASONS;
 pub use stela_contracts::dma::{DmaError, TransferFault};
@@ -96,6 +101,8 @@ pub mod step_timing;
 mod stored;
 mod system;
 mod tags;
+pub mod tier2;
+mod tier2_check;
 mod unprivileged;
 mod watch;
 pub use budget::RunBudget;
@@ -476,8 +483,14 @@ struct Block {
     part: u8,
     /// A device site's stub ([`Machine::install_device_stub`]): its System
     /// exit is the site's access, on whichever PE runs it, whether or not
-    /// that PE learnt the site.
-    device_stub: bool,
+    /// that PE learnt the site. Or the owner of position independent code,
+    /// or an alias of one's ([`share_aliases`]).
+    marks: share_aliases::Marks,
+    /// An HLE composite's mark ([`hle::Mark`]): where its native fast path
+    /// ends, which a fault inside it is taken back from.
+    hle: Option<hle::Mark>,
+    /// A tier-2 block ([`tier2`]), installed in its tier-1 block's place.
+    tier2: bool,
 }
 
 // The board keeps one per block, millions in all.
@@ -602,7 +615,7 @@ impl Successor {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct FetchEntry {
     page: u64,
     physical: u64,
@@ -618,13 +631,34 @@ struct FetchEntry {
 
 /// A walk no instruction asked for ([`Machine::quiet_fetch_physical`]):
 /// the page's frame, its leaf's guarded and global bits, and the bytes the
-/// leaf maps over both stages.
+/// leaf maps over both stages; with `--tlbi-keep on`, what the walk read
+/// ([`tlbi_keep::WalkRecord`]).
 #[derive(Clone, Copy)]
 struct QuietFetch {
     physical: u64,
     guarded: bool,
     global: bool,
     size: u64,
+    record: Option<tlbi_keep::WalkRecord>,
+}
+
+/// One batch of walks no instruction asked for ([`Machine::refill_pages`]):
+/// the controls and requester the fetch runs under, which no walk of the
+/// batch changes, and the table the last walk read ([`mmu::WalkMemo`]).
+struct QuietWalk {
+    controls: mmu::Controls,
+    requester: mmu::Requester,
+    memo: mmu::WalkMemo,
+}
+
+impl QuietWalk {
+    fn new(cpu: &Cpu) -> Self {
+        Self {
+            controls: cpu.controls(cpu.regime()),
+            requester: cpu.requester(),
+            memo: mmu::WalkMemo::default(),
+        }
+    }
 }
 
 /// What a half's cached fetches and lookup contexts last as long as: the
@@ -643,14 +677,40 @@ struct JumpEntry {
     incarnation: u32,
 }
 
-/// A half's recent context number, with the EL, variant and fetch epoch it
-/// was found for.
+/// A half's recent context number, with the EL, variant (by its number,
+/// which names one variant for good) and fetch epoch it was found for.
 #[derive(Debug, Clone, Copy)]
 struct Recent {
     el: u8,
-    variant: Variant,
+    variant: VariantId,
     epoch: FetchEpoch,
     number: u64,
+}
+
+/// The variants a PE numbered last ([`Machine::variant_memo`]): the fetch's
+/// own, the guarded page's beside it, and a translated or tagged page's.
+const VARIANT_MEMO: usize = 4;
+
+/// [`Machine::variant_memo`]: variants with their numbers in the registry
+/// at `registry`, the oldest at `next`.
+/// What a fetch's variant derives from besides the memory checks and the
+/// native System features, which `version` (`Machine::derived_version`)
+/// stands for, and the registry its number is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FetchInputs {
+    version: u64,
+    registry: usize,
+    fp: bool,
+    single: bool,
+    scalable: Option<bool>,
+    timing: bool,
+}
+
+#[derive(Default)]
+struct VariantMemo {
+    entries: [core::cell::Cell<Option<(Variant, VariantId)>>; VARIANT_MEMO],
+    registry: core::cell::Cell<usize>,
+    next: core::cell::Cell<usize>,
 }
 
 /// `T` on cache lines of its own: a shared word that PEs read on every
@@ -742,6 +802,8 @@ pub struct Machine<H: Host, D: Devices> {
     pub devices: D,
     pub profile: CpuProfile,
     pub statistics: Statistics,
+    /// The native routines it replaces signed functions with (`hle`).
+    hle: hle::State,
     /// `--profile`'s phase timing, while it is on.
     step_timing: Option<step_timing::StepTiming>,
     /// Exits to the engine from compiled code (System, FP, PAC and AMX), by
@@ -914,6 +976,13 @@ pub struct Machine<H: Host, D: Devices> {
     context_frames: Vec<(mmu::Controls, u64)>,
     /// Each half's recent contexts, most recent first.
     recent: [[Option<Recent>; RECENT]; 2],
+    /// The variants this PE numbered last: a fetch and each page it takes
+    /// number their variant ([`Machine::known_variant`],
+    /// [`Machine::variant_id`]), which [`Self::variants`] finds only by
+    /// comparing it with every variant before its own, each a few hundred
+    /// bytes. A registry's number names its variant for good, so an entry
+    /// goes stale only with the registry, whose address the memo keeps.
+    variant_memo: VariantMemo,
     /// The leaf sizes a fetch of each half translated through since its
     /// contexts were last forgotten, a bit per power of two, and whether one
     /// was non-global: what a TLBI by VA or ASID reaches of its lookup entries.
@@ -964,6 +1033,16 @@ pub struct Machine<H: Host, D: Devices> {
     /// in a ring ([`Self::refill_after`]), and the next place.
     fill_log: Vec<(u64, u64)>,
     fill_next: usize,
+    /// TTBR0_EL1 at this PE's last TLBI of everything, and how many it
+    /// issued ([`WholeTlbiTrigger`]).
+    whole_tlbi_ttbr0: u64,
+    whole_tlbis: u64,
+    /// Keeping the lookup contexts across a TLBI of everything, and
+    /// verifying them before use (`--tlbi-keep on`, [`tlbi_keep`]).
+    tlbi_keep: tlbi_keep::TlbiKeep,
+    /// One translation for every alias of physical code
+    /// (`--share-aliases on`, [`share_aliases`]).
+    share: share_aliases::Share,
     /// The pages forgotten contexts had taken last, by half and key: a
     /// context made anew for the key walks them again at once
     /// ([`Self::refill_pages`]).
@@ -996,6 +1075,12 @@ pub struct Machine<H: Host, D: Devices> {
     memory_checks: Option<MemoryChecks>,
     /// [`Variant::system`] for the current EL, while valid.
     native_system: Option<NativeSystem>,
+    /// How many times `memory_checks` and `native_system` were derived
+    /// anew, which every change of either follows.
+    derived_version: u64,
+    /// A fetch's variant and its number, with what they were derived from
+    /// ([`Machine::fetch_variant`]).
+    fetch_variant: Option<(FetchInputs, Variant, VariantId)>,
     /// Whether blocks that branch back to their own start run their
     /// iterations inside themselves (`NativeSystem::self_loops`): on, but
     /// for tests that compare both forms.
@@ -1173,6 +1258,13 @@ pub struct Machine<H: Host, D: Devices> {
     known_sites: Box<[Option<device_access::KnownSite>; device_access::KNOWN_SITES]>,
     /// The block being installed is a device site's stub.
     installing_stub: bool,
+    /// The block being installed is a tier-2 block ([`tier2`]), which takes
+    /// its tier-1 block's place.
+    installing_tier2: bool,
+    /// Tier 2 (`--tier2`), when it runs.
+    tier2: Option<Box<tier2::Tier2>>,
+    /// A `--tier2-check` replay runs: no run in it starts another check.
+    tier2_checking: bool,
     /// A System exit at a word that is not System was reported
     /// ([`Self::report_exit_mismatch`]).
     exit_mismatch_reported: bool,
@@ -1378,6 +1470,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             devices,
             profile,
             statistics: Statistics::default(),
+            hle: Default::default(),
             step_timing: None,
             exit_words: BTreeMap::new(),
             exit_pending: [PendingExits::default(); PENDING_EXITS],
@@ -1449,6 +1542,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             ],
             context_frames: Vec::new(),
             recent: [[None; RECENT]; 2],
+            variant_memo: Default::default(),
             fetched_sizes: [0; 2],
             private_fetches: [false; 2],
             lower_globals: NO_GLOBALS,
@@ -1466,6 +1560,10 @@ impl<H: Host, D: Devices> Machine<H, D> {
             itlb_seen_bits: 0,
             fill_log: Vec::new(),
             fill_next: 0,
+            whole_tlbi_ttbr0: 0,
+            whole_tlbis: 0,
+            tlbi_keep: tlbi_keep::TlbiKeep::default(),
+            share: share_aliases::Share::default(),
             pending_refills: BTreeMap::new(),
             refills: Vec::new(),
             dropped_refills: BTreeMap::new(),
@@ -1478,6 +1576,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
             floating_point: None,
             memory_checks: None,
             native_system: None,
+            derived_version: 0,
+            fetch_variant: None,
             self_loops: true,
             regions: true,
             event_sample: None,
@@ -1542,6 +1642,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
             device_sites: BTreeMap::new(),
             known_sites: Box::new([const { None }; device_access::KNOWN_SITES]),
             installing_stub: false,
+            installing_tier2: false,
+            tier2: None,
+            tier2_checking: false,
             exit_mismatch_reported: false,
             first_translated: None,
             survey: None,

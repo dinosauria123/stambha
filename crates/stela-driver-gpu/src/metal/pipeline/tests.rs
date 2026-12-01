@@ -728,3 +728,101 @@ fn varyings_link_by_identifier_and_type() {
         assert!(link_varyings(&vertex, Some(&fragment)).is_err());
     }
 }
+
+/// The log line of a fragment function whose inputs do not link names
+/// each unlinked input, the output of its identifier when there is one,
+/// and every output.
+#[test]
+fn an_unlinked_fragment_input_is_named_with_the_outputs() {
+    let mut vertex = interface(Stage::Vertex);
+    vertex.varyings = alloc::vec![
+        varying("user(color)", Scalar::Half, 4),
+        varying("user(uv)", Scalar::Float, 2),
+    ];
+    let mut fragment = interface(Stage::Fragment);
+    fragment.varyings = alloc::vec![varying("user(uv)", Scalar::Float, 2)];
+    assert_eq!(super::varying_mismatch(&vertex, &fragment), None);
+    fragment.varyings = alloc::vec![
+        varying("user(uv)", Scalar::Float, 2),
+        varying("user(color)", Scalar::Float, 4),
+        varying("user(coverage)", Scalar::Float, 1),
+    ];
+    assert_eq!(
+        super::varying_mismatch(&vertex, &fragment).unwrap(),
+        "VARYINGS unlinked fragment inputs [user(color):Floatx4 (the output of its identifier \
+         is user(color):Halfx4), user(coverage):Floatx1 (no output of its identifier)] of 3 \
+         inputs; vertex or mesh outputs [user(color):Halfx4, user(uv):Floatx2]"
+    );
+}
+
+/// ANV has no multisampled storage images: its framebuffer reads reach
+/// single-sample attachments, and a multisampled pipeline that would
+/// access an attachment as storage, or tile pipeline, is refused, where
+/// NVK's runs.
+#[test]
+fn framebuffer_reads_of_multisampled_attachments_take_multisampled_storage() {
+    let anv = crate::metal::capabilities::tests::anv_gen12();
+    let nvk = capabilities();
+    let mut fragment = interface(Stage::Fragment);
+    fragment.attachment_reads = 1;
+    let mut targets = RenderTargets::default();
+    targets.color_attachments[0] = color(PixelFormat::Bgra8Unorm);
+    let attachments = storage_attachments(&anv, &fragment, &targets).unwrap();
+    assert!(attachments[0].is_some());
+
+    targets.raster_sample_count = 4;
+    assert_eq!(
+        storage_attachments(&anv, &fragment, &targets).unwrap_err(),
+        Error::Unsupported("framebuffer reads of multisampled attachments")
+    );
+    assert!(storage_attachments(&nvk, &fragment, &targets).unwrap()[0].is_some());
+
+    // A multisampled extended-range blend falls back to the blend unit.
+    let fragment = interface(Stage::Fragment);
+    targets.color_attachments[0] = ColorAttachmentDescriptor {
+        blending_enabled: true,
+        ..color(PixelFormat::Bgra10Xr)
+    };
+    let attachments = storage_attachments(&anv, &fragment, &targets).unwrap();
+    assert!(attachments.iter().all(Option::is_none));
+    assert!(storage_attachments(&nvk, &fragment, &targets).unwrap()[0].is_some());
+    targets.raster_sample_count = 1;
+    assert!(storage_attachments(&anv, &fragment, &targets).unwrap()[0].is_some());
+
+    let mut formats = [None; MAX_COLOR_ATTACHMENTS];
+    formats[0] = Some(PixelFormat::Bgra8Unorm);
+    assert!(tile_target(&anv, &formats, 1, false).is_ok());
+    assert_eq!(
+        tile_target(&anv, &formats, 4, false).unwrap_err(),
+        Error::Unsupported("tile functions of multisampled passes")
+    );
+    assert!(tile_target(&nvk, &formats, 4, false).is_ok());
+}
+
+/// RenderBox's `accumulator_coverage_fragment_depth` reads its color
+/// attachment and writes depth, so its pipeline cannot test fragments before
+/// it runs and the function tests them itself, on storage copies of the
+/// depth attachment. ANV makes those copies single-sample alone: the
+/// pipeline is made for a single-sample pass, where dev64's Iris Xe refused
+/// it in every boot before test 5 and the Dock's icons stayed grey, and
+/// refused for a multisampled one.
+#[test]
+fn a_framebuffer_reading_depth_writer_tests_single_sample_fragments_on_anv() {
+    let anv = crate::metal::capabilities::tests::anv_gen12();
+    assert!(anv.fragment_tests && anv.single_sample_storage);
+    let mut fragment = interface(Stage::Fragment);
+    fragment.attachment_reads = 1;
+    fragment.writes_depth = true;
+    let mut targets = RenderTargets::default();
+    targets.color_attachments[0] = color(PixelFormat::Rgba16Float);
+    targets.depth_attachment_pixel_format = Some(PixelFormat::Depth32Float);
+    assert!(!tests_first(&fragment, &targets));
+    let attachments = storage_attachments(&anv, &fragment, &targets).unwrap();
+    assert!(attachments[0].is_some());
+
+    targets.raster_sample_count = 4;
+    assert_eq!(
+        storage_attachments(&anv, &fragment, &targets).unwrap_err(),
+        Error::Unsupported("framebuffer reads of multisampled attachments")
+    );
+}

@@ -215,9 +215,15 @@ struct kmem_cache *__kmem_cache_create_args(const char *name, unsigned int objec
  * ordinary ready slot, then fail without backing growth or metadata allocation. */
 static bool request_supported(gfp_t flags)
 {
-	/* Growth already makes one fallible attempt and forwards NORETRY. */
+	/* Growth makes one fallible attempt, which meets both NORETRY and
+	 * RETRY_MAYFAIL ("may fail, no OOM killer"), and forwards either to the
+	 * page allocator, which accepts both, as kmalloc's policy does
+	 * (slab.c). shmem forwards RETRY_MAYFAIL to the xarray node it grows
+	 * (file.c), so i915's blocking retry of a shmem object's pages
+	 * (shmem_sg_alloc_table) needs it: refused, Raptor Lake P's GuC log
+	 * buffer failed with -ENOMEM. */
 	gfp_t allowed = GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN | __GFP_NOMEMALLOC |
-		__GFP_ACCOUNT | __GFP_NORETRY;
+		__GFP_ACCOUNT | __GFP_NORETRY | __GFP_RETRY_MAYFAIL;
 	if ((flags & (__GFP_HIGH | __GFP_RECLAIM)) == GFP_ATOMIC)
 		allowed |= __GFP_HIGH;
 	if ((flags & ~allowed) ||
@@ -322,6 +328,20 @@ bool stela_linux_cache_prime(struct kmem_cache *cache)
 	return grow_cache(cache, GFP_KERNEL | __GFP_NOWARN) != NULL;
 }
 
+/* An allocation that fails without a line of its own, said once for each
+ * cache and kind (the owner says each text once): a nonblocking request that
+ * finds no ready slot, which this slab never grows a cache for, or a growth
+ * that got no backing. i915's i915_active nodes, taken only with GFP_ATOMIC
+ * under GuC submission, failed this way with nothing in the log, and each of
+ * Mesa's submissions with them with -ENOMEM. */
+static void say_cache_failure(const struct kmem_cache *cache, const char *kind)
+{
+	char text[96];
+
+	snprintf(text, sizeof(text), "%s from cache %s", kind, cache->name);
+	stela_linux_unsupported(text);
+}
+
 void *kmem_cache_alloc_noprof(struct kmem_cache *cache, gfp_t flags)
 {
 	cache = require_cache(cache);
@@ -341,11 +361,15 @@ void *kmem_cache_alloc_noprof(struct kmem_cache *cache, gfp_t flags)
 	while (slab && !slab->free_count)
 		slab = slab->next;
 	if (!slab) {
-		if (!gfpflags_allow_blocking(flags))
+		if (!gfpflags_allow_blocking(flags)) {
+			say_cache_failure(cache, "nonblocking allocation with no ready slot");
 			return NULL;
+		}
 		slab = grow_cache(cache, flags);
-		if (!slab)
+		if (!slab) {
+			say_cache_failure(cache, "growth without backing");
 			return NULL;
+		}
 	}
 	/* A constructor may have performed recursive allocations. */
 	if (cache->live == SIZE_MAX)
@@ -1109,9 +1133,23 @@ static void policy_and_creation(void)
 	void *object = kmem_cache_alloc(cache, no_retry);
 	assert(object && page_attempts() == attempts + 2);
 	kmem_cache_free(cache, object);
+	/* RETRY_MAYFAIL grows with one fallible attempt, as NORETRY does, and
+	 * is no refusal. */
+	assert(!kmem_cache_shrink(cache) && !cache->slabs);
+	const gfp_t retry_may_fail = GFP_KERNEL | __GFP_RETRY_MAYFAIL;
+	attempts = page_attempts();
+	unsigned int refused_before = refusals();
+	stela_test_pages_refuse(true);
+	assert(!kmem_cache_alloc(cache, retry_may_fail));
+	assert(page_attempts() == attempts + 1 && !cache->slabs);
+	stela_test_pages_refuse(false);
+	object = kmem_cache_alloc(cache, retry_may_fail);
+	assert(object && page_attempts() == attempts + 2);
+	assert(refusals() == refused_before);
+	kmem_cache_free(cache, object);
 	const gfp_t unsupported_requests[] = {
 		GFP_KERNEL | __GFP_HIGH, GFP_KERNEL | __GFP_MEMALLOC,
-		GFP_KERNEL | __GFP_NOFAIL, GFP_KERNEL | __GFP_RETRY_MAYFAIL,
+		GFP_KERNEL | __GFP_NOFAIL,
 		GFP_KERNEL | __GFP_RECLAIMABLE,
 		GFP_KERNEL | __GFP_MOVABLE, GFP_KERNEL | __GFP_DMA,
 		GFP_KERNEL | __GFP_COMP,

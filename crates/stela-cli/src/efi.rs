@@ -677,6 +677,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let folder = temp.path().join(MOUNT);
         fs::create_dir_all(&folder).unwrap();
+        // The NVIDIA stick's loader, which the free room below leaves out:
+        // without it the larger loader has no room beside any log, and the
+        // file is kept before the stick is asked for a shorter one.
+        fs::create_dir_all(temp.path().join(LOADER_DIRECTORY)).unwrap();
+        fs::File::create(temp.path().join(LOADER))
+            .unwrap()
+            .set_len(NVIDIA_LOADER)
+            .unwrap();
         let path = temp.path().join(BOOT_LOG);
         let four = crate::boot_log::tests::region(&["boot 1\n", "boot 2\n"]);
         let old = boot_log::relayout(&four, boot_log::FILE_BYTES).unwrap();

@@ -480,6 +480,38 @@ fn the_host_copies_the_nor_image_only_when_a_nor_exists() {
     assert_eq!(AppleDevices::new().nor_image(), None);
 }
 
+/// An HPM die whose image neither the bundle nor the board's flash holds,
+/// as on a copied disk whose machine-state area was reset, stops the
+/// placement with what is lost without it and how to write it again.
+#[test]
+fn a_missing_usb_c_firmware_says_what_breaks_and_how_to_write_it_again() {
+    use stela_soc_data::board::{Device, HPM, I2cAddress, I2cController};
+    let mut d = AppleDevices::new();
+    let message = d
+        .add_i2c(
+            &I2cController {
+                device: Device {
+                    physical: 0x2_3501_0000,
+                    bytes: 0x1000,
+                    irq: 761,
+                },
+                targets: vec![I2cAddress {
+                    address: 0x38,
+                    compatible: HPM.into(),
+                    interrupt: Some(1),
+                    firmware: Some("HPM,47".into()),
+                    port: Some(1),
+                }],
+            },
+            &|_| None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("USB-C_HPM,47.bin"), "{message}");
+    assert!(message.contains("no keyboard, pointer"), "{message}");
+    assert!(message.contains("choose Install macOS"), "{message}");
+}
+
 /// The board's lock time of a call counts against the NOR's controller
 /// when the call handed on the controller's line changes, and only then: a
 /// NOR access that moved no line, or a call that handed on nothing, leaves

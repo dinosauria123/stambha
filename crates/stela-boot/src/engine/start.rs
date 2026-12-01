@@ -12,17 +12,19 @@ use stela_boot_core::guest_timeouts::DEBUG_ACK_SECONDS;
 /// leading space. They assume the modeled chip's cores; a slower host's
 /// translated holders get that many times longer, by the clock this core
 /// sustains as measured against its TSC at `tsc_hz` (`guest_timeouts`):
-/// about 4 ms, before any AP or guest instruction runs.
-pub(super) fn lock_timeout_arguments(tsc_hz: u64) -> String {
+/// about 4 ms, before any AP or guest instruction runs. `--profile`
+/// (`profile`) widens them further (`guest_timeouts::boot_lock_scale`).
+pub(super) fn lock_timeout_arguments(tsc_hz: u64, profile: bool) -> String {
     use stela_boot_core::guest_timeouts::{
-        MODELED_CORE_HZ, lock_scale, lock_scale_arguments, measure_core_hz,
+        MODELED_CORE_HZ, boot_lock_scale, lock_scale, lock_scale_arguments, measure_core_hz,
     };
     let core_hz = measure_core_hz(tsc_hz);
     super::speed::set_single_core_hz(core_hz);
-    let scale = lock_scale(core_hz);
+    let scale = boot_lock_scale(core_hz, profile);
     output::arguments(format_args!(
-        "GUEST TIMEOUTS lock_scale={scale} core_hz={core_hz} tsc_hz={tsc_hz} \
-         modeled_hz={MODELED_CORE_HZ}\n"
+        "GUEST TIMEOUTS lock_scale={scale} host_scale={} profile={profile} core_hz={core_hz} \
+         tsc_hz={tsc_hz} modeled_hz={MODELED_CORE_HZ}\n",
+        lock_scale(core_hz)
     ));
     lock_scale_arguments(scale)
 }
@@ -93,7 +95,9 @@ fn from_disk(
         property: "hidrm-enabled".into(),
         value: 0u32.to_le_bytes().to_vec(),
     });
-    defaults.boot_args.push_str(&lock_timeout_arguments(tsc_hz));
+    defaults
+        .boot_args
+        .push_str(&lock_timeout_arguments(tsc_hz, options.profile));
     // The automatic Metal plugin repair NVRAM asked for is the manual
     // remedy's boot: single-user, filesystem protection off.
     let maintenance_write = options.maintenance_write || options.bundle_repair;
@@ -186,6 +190,13 @@ pub extern "sysv64" fn entry(handoff: u64) -> ! {
         && !options.bundle_repair
         && let Some(reason) = gpu::no_metal_device()
     {
+        // An Intel GPU whose GuC failed starts without it next time.
+        #[cfg(feature = "intel")]
+        if let Some(stop) = gpu::intel_guc::second_start() {
+            output::fatal(format_args!(
+                "{stop}. macOS cannot run without a GPU: {reason}"
+            ));
+        }
         output::fatal(format_args!("macOS cannot run without a GPU: {reason}"));
     }
     let boot = Boot {
@@ -374,6 +385,22 @@ fn start(handoff: u64) -> Started {
         Ok(options) => options,
         Err(error) => output::fatal(error),
     };
+    // The boot processor asked for full speed before the options were
+    // read; under `--cpu-balanced` it asks again, and the APs, which ask
+    // when they are ready, take the balanced request from the start.
+    if options.cpu_balanced {
+        stela_boot_core::host_performance::INTEL_BALANCED
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: as the request above: CPL0 on the boot processor with
+        // interrupts off; nothing else writes its P-state registers yet.
+        unsafe {
+            stela_boot_core::host_performance::request_again(&mut host::pmu::PerformanceRegisters)
+        };
+    }
+    // The GPU's own Linux backlight takes the brightness keys only when asked.
+    if options.panel_backlight {
+        stela_boot_core::panel_backlight::NATIVE.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     // A profile names the code holding the heap's blocks past the size
     // classes, not only its largest.
     if options.profile {
@@ -841,12 +868,13 @@ fn start_processors(boot: Boot<'_>, host: &mut OpenedHost) -> Processors {
         ..
     } = *host;
     crate::status::begin("Starting the other host processors");
-    // The boot processor's counter is free for `--profile` from here on.
-    super::step_watchdog::retire();
+    // The boot processor no longer runs alone; its counter keeps watching
+    // its own work until the machine starts (`step_watchdog::retire`).
+    super::step_watchdog::others_started();
     // SAFETY: the physical inventory and loader-owned reservations
     // were validated before any SIPI; the BSP Host is installed, guest entry
     // is excluded, and APs remain parked until canonical worker publication.
-    let executors = unsafe {
+    let mut executors = unsafe {
         crate::native_smp::executor::start(
             handoff,
             native_processors.expect("validated native roster"),
@@ -874,6 +902,26 @@ fn start_processors(boot: Boot<'_>, host: &mut OpenedHost) -> Processors {
             ));
         }
         None => crate::status::done(""),
+    }
+    // `--host-core on`: the reservation's last processor runs no PE. Unless
+    // every reserved processor started, they all run PEs, as without it.
+    if handoff.native_resources.host_core == 1 {
+        let reserved = handoff.native_resources.cores as usize;
+        match executors.set_aside_host_core(reserved) {
+            Ok(()) => {
+                let host_core = executors.host_core().expect("set aside");
+                output::arguments(format_args!(
+                    "HOST CORE set aside: slot={} apic={:#x}; {} PEs on the others\n",
+                    host_core.slot(),
+                    host_core.apic_id(),
+                    executors.started(),
+                ));
+            }
+            Err(why) => output::arguments(format_args!(
+                "HOST CORE off: {why}; {} PEs, as without --host-core\n",
+                executors.started(),
+            )),
+        }
     }
     let sender = crate::apic::Apic::new(
         handoff.apic_base,
@@ -1093,6 +1141,16 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
                 }
             ));
         }
+    }
+    // Set in the boot's own tree, not the bundle's, so no bundle revision
+    // changes and a bundle already on a stick takes it too.
+    if let Some(assigned) = &mut assigned {
+        output::arguments(format_args!(
+            "{}",
+            stela_loader::devices::sleep_line(stela_loader::devices::disable_system_sleep(
+                &mut assigned.tree
+            ))
+        ));
     }
     hardware_step("canonical-ram");
     // SAFETY: all raw guest input copies have ended, AP executors are waiting
@@ -1442,6 +1500,12 @@ fn start_machine(boot: Boot<'_>, parts: MachineParts) -> ! {
         _published,
         io,
     } = parts;
+    // The boot processor's counter is free for `--profile` from here on,
+    // and the other processors watch its steps once they run the guest.
+    // Until here it watched what the boot processor did alone before the
+    // guest: the install image's reads (`prepare_restore`), where nothing
+    // looked at a wait that never returned.
+    super::step_watchdog::retire();
     let capture = native_processors.expect("validated native roster");
     let hub = stela_engine::machine::engine::Hub::new(
         profile.processors.len().max(1),
@@ -1471,6 +1535,10 @@ fn start_machine(boot: Boot<'_>, parts: MachineParts) -> ! {
         watches: options.watches.clone(),
         step_timing: options.profile,
         amx_model: options.amx_model().0,
+        tlbi_keep: options.tlbi_keep(),
+        share_aliases: options.share_aliases(),
+        hle: stela_engine::hle::Config::boot(options.hle, &options.hle_off),
+        tier2: super::tier2_options(options),
     };
     // The loader handle's last RAM copy preceded canonical registration; its
     // borrow has ended. It never executes a guest instruction.
@@ -1526,6 +1594,9 @@ fn start_machine(boot: Boot<'_>, parts: MachineParts) -> ! {
             &settings,
         )
         .unwrap_or_else(|error| output::fatal(error));
+        // `--host-core on`: its loop, and the ping it must answer before
+        // the guest starts, else PE 0 keeps everything.
+        host_core::start(&executors, &sender, handoff.tsc_hz, worker_bindings.len());
     }
     // The run's driver calls keep the engine's TLB entries; the serialized
     // workers' validations require PCIDE clear.
@@ -2480,6 +2551,18 @@ fn prepare_restore(
     let Boot {
         handoff, options, ..
     } = boot;
+    // A remote image's first reads stream from Apple's servers: they run
+    // under their own step, which the screen names and whose lines the
+    // logs keep, inside a step watchdog segment that its waits keep alive
+    // (`remote::Http::wait`).
+    let remote = source.remote_reader();
+    let opening = remote.as_ref().map(|_| {
+        static OPENING: &str = "opening the macOS install image from Apple's servers";
+        crate::status::begin("Opening the macOS install image from Apple");
+        super::step_watchdog::stage(&OPENING);
+        super::step_watchdog::enter();
+        output::now()
+    });
     let boot_ecid = tree
         .and_then(stela_contracts::adt::Node::root)
         .and_then(|root| root.child("chosen"))
@@ -2536,7 +2619,7 @@ fn prepare_restore(
         (None, _, false) => restore::Mode::Study,
         _ => unreachable!("validated restore-mode combination"),
     };
-    restore::Experiment::new(
+    let experiment = restore::Experiment::new(
         source,
         usb,
         handoff,
@@ -2553,7 +2636,35 @@ fn prepare_restore(
             signing_network: matches!(host_network, Some(Ok(_))),
         },
     )
-    .unwrap_or_else(|error| output::fatal(format_args!("restore preparation failed: {error}")))
+    .unwrap_or_else(|error| {
+        // Reads that gave up before the guest stop with their plain reason,
+        // the technical one in the log before it.
+        let gave_up = remote
+            .as_ref()
+            .and_then(|remote| remote.borrow().gave_up().cloned());
+        if let Some(gave_up) = gave_up {
+            output::arguments(format_args!(
+                "REMOTE IMAGE gave up before the guest: {error}\n"
+            ));
+            output::fatal(gave_up)
+        }
+        output::fatal(format_args!("restore preparation failed: {error}"))
+    });
+    if let (Some(remote), Some(opened)) = (remote, opening) {
+        super::step_watchdog::leave();
+        super::step_watchdog::clear_stage();
+        let received = remote.borrow().received();
+        output::arguments(format_args!(
+            "REMOTE IMAGE opened before the guest: received={received} ms={}\n",
+            output::millis_since(opened)
+        ));
+        crate::status::done(&format!(
+            "{} MB read, {} s",
+            received.div_ceil(1 << 20),
+            output::millis_since(opened).div_ceil(1000)
+        ));
+    }
+    experiment
 }
 
 /// The boot processor's installed host, with what the later phases need.
@@ -2966,6 +3077,7 @@ fn start_platform(
         native_mmio,
         handoff.tsc_hz,
         work.as_ref().ok().copied(),
+        options.acpi_hardware,
     );
     if let Some(acpi) = host_acpi {
         // As an operating system does before it looks for any device.
@@ -3117,6 +3229,9 @@ fn start_platform(
     };
     if let Some(acpi) = host_acpi {
         acpi.activate(prepared_sci);
+        // After hardware mode, where it runs, so an EC whose RAM is reached
+        // through its operation region is installed; it needs none.
+        acpi.set_asus_thermal_policy(options.asus_mode());
     }
     super::step_watchdog::clear_stage();
     super::step_watchdog::leave();
@@ -3131,12 +3246,16 @@ fn start_platform(
 
 /// The network `--wifi` names, with the secret of the key file the loader
 /// read, whose bytes are wiped here. A file it cannot use is reported once,
-/// without its contents, and no network is joined.
+/// without its contents, and no network is joined. With no `--wifi`, the
+/// saved networks, the newest first: the one the startup menu's Wi-Fi page
+/// saved last ([`saved_only`]).
 fn wifi_network(
     handoff: &Handoff,
     options: &Options,
 ) -> Option<stela_drivers::net::wifi::network::Network> {
-    let ssid = options.ssid.as_ref()?;
+    let Some(ssid) = options.ssid.as_ref() else {
+        return saved_only(handoff);
+    };
     let path = options
         .wifi_key
         .as_deref()
@@ -3174,11 +3293,16 @@ fn wifi_network(
         .wifi_country
         .as_deref()
         .and_then(|code| code.as_bytes().try_into().ok());
+    let alternates = saved_networks(handoff);
+    super::network::remember_networks(
+        Some(ssid.as_bytes()),
+        alternates.iter().map(|alternate| &alternate.ssid[..]),
+    );
     let mut network = stela_drivers::net::wifi::network::Network {
         ssid: ssid.as_bytes().to_vec(),
         secret,
         country,
-        alternates: saved_networks(handoff),
+        alternates,
     };
     // The startup menu's Wi-Fi choice for this boot, named in no line.
     if let Some(prefer) = options.wifi_prefer.as_deref() {
@@ -3192,6 +3316,24 @@ fn wifi_network(
         ));
     }
     Some(network)
+}
+
+/// The saved networks to join with no `--wifi`: the newest, the line the
+/// startup menu's Wi-Fi page wrote last, first, then the others; none when
+/// none is saved. With no `--wifi` there is no `--wifi-country`.
+fn saved_only(handoff: &Handoff) -> Option<stela_drivers::net::wifi::network::Network> {
+    let mut alternates = saved_networks(handoff);
+    super::network::remember_networks(None, alternates.iter().map(|alternate| &alternate.ssid[..]));
+    let newest = alternates.pop()?;
+    output::arguments(format_args!(
+        "HOST Wi-Fi no --wifi network: the saved networks are joined, the newest first\n"
+    ));
+    Some(stela_drivers::net::wifi::network::Network {
+        ssid: newest.ssid,
+        secret: newest.secret,
+        country: None,
+        alternates,
+    })
 }
 
 /// The other saved networks (`options::WIFI_SAVED`) the loader read, whose
@@ -3579,6 +3721,33 @@ fn start_devices(
                     crate::status::warn(&stela_boot_core::work_status::gpu_without_work(reason));
                 }
             });
+            #[cfg(feature = "nvk")]
+            gpu::display::set_hybrid_scanout(options.hybrid_scanout());
+            gpu::link::choose(options.gpu_aspm());
+            #[cfg(feature = "nvk")]
+            stela_drivers::gpu::metal::capabilities::set_strict_families(
+                options.gpu_strict_families,
+            );
+            if options.gpu_strict_families {
+                output::arguments(format_args!(
+                    "GPU FAMILIES strict ({}): a GPU without multisampled storage images stays \
+                     out of Apple4 to Apple6\n",
+                    stela_boot_core::options::GPU_STRICT_FAMILIES
+                ));
+            }
+            #[cfg(feature = "intel")]
+            {
+                gpu::intel_guc::set_setting(options.i915_guc());
+                gpu::intel_guc::set_earlier(handoff.intel_guc_earlier);
+            }
+            #[cfg(all(feature = "nvk", feature = "intel"))]
+            {
+                gpu::client::keep_intel_ccs(options.intel_ccs);
+                output::arguments(format_args!(
+                    "{}\n",
+                    stela_boot_core::options::intel_ccs_line(options.intel_ccs)
+                ));
+            }
             if options.boots_macos()
                 && let Ok(work) = work
                 && let Some(mut fallback) = open_gpus(
@@ -3670,7 +3839,9 @@ fn start_devices(
             // The guest's adapter is its own, one the mount's client left.
             // Without one the Mac boots with no network, which is reported
             // at once and then once a minute with what the host's adapters
-            // were. Adapters left over are stopped with `links`.
+            // were. The guest keeps the wired adapters left that can take
+            // its station address as spares; the rest are stopped with
+            // `links`.
             let mut adapters: Vec<String> = network_account
                 .iter()
                 .map(|line| network::adapter_account(line, "not started"))

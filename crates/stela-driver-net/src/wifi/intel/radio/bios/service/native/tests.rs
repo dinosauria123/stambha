@@ -8,7 +8,7 @@ static EMPTY: HandoffProvider<'static> = HandoffProvider::new(None);
 
 fn bios(observations: Observations) -> NativeBios {
     // SAFETY: no session, so nothing is evaluated.
-    unsafe { NativeBios::new(None, None, &EMPTY, observations) }
+    unsafe { NativeBios::new(None, None, &EMPTY, observations, false) }
 }
 
 #[test]
@@ -87,4 +87,73 @@ fn smbios_strings_lose_their_terminator() {
     );
     assert_eq!(text(Field::Absent), None);
     assert_eq!(text(Field::NotObserved), None);
+}
+
+#[test]
+fn prefetch_evaluates_named_methods_and_advertised_dsm_functions_once() {
+    let mut evaluated = Vec::new();
+    let dsm_mask = (1u64 << 0) | (1 << 1) | (1 << 4) | (1 << 5) | (1 << 11);
+    let cached = prefetch(|request| {
+        evaluated.push(request);
+        match request {
+            Request::Glai => Ok(Object::Integer(1)),
+            Request::Country => Err(IoError::Failed(0x1001)),
+            Request::Dsm(0) => Ok(Object::Integer(dsm_mask)),
+            Request::Dsm(1) => Ok(Object::Integer(0xaa)),
+            Request::Dsm(4) => Ok(Object::Buffer(alloc::vec![4, 0, 0, 0])),
+            Request::Dsm(11) => Ok(Object::Integer(0xbb)),
+            _ => Err(IoError::NotFound),
+        }
+    });
+
+    assert_eq!(
+        evaluated,
+        alloc::vec![
+            Request::Glai,
+            Request::WideBandwidth,
+            Request::ExternalClock,
+            Request::Country,
+            Request::PowerTable(Variable::Wrds),
+            Request::PowerTable(Variable::Ewrd),
+            Request::PowerTable(Variable::Wgds),
+            Request::PowerTable(Variable::Ppag),
+            Request::PowerTable(Variable::Wtas),
+            Request::Dsm(0),
+            Request::Dsm(1),
+            Request::Dsm(4),
+            Request::Dsm(11),
+        ]
+    );
+
+    let mut bios = NativeBios {
+        companion: None,
+        namespace: true,
+        cached: Some(cached),
+        firmware: &EMPTY,
+        observations: Observations::default(),
+    };
+    assert_eq!(bios.evaluate(Request::Glai), Ok(Object::Integer(1)));
+    assert_eq!(
+        bios.evaluate(Request::Country),
+        Err(IoError::Failed(0x1001))
+    );
+    assert_eq!(bios.evaluate(Request::Dsm(1)), Ok(Object::Integer(0xaa)));
+    assert_eq!(bios.evaluate(Request::Dsm(2)), Err(IoError::NotFound));
+    assert_eq!(
+        bios.evaluate(Request::PowerTable(Variable::Splc)),
+        Err(IoError::Unavailable)
+    );
+}
+
+#[test]
+fn missing_companion_with_available_namespace_returns_not_found() {
+    let mut bios = NativeBios {
+        companion: None,
+        namespace: true,
+        cached: None,
+        firmware: &EMPTY,
+        observations: Observations::default(),
+    };
+    assert_eq!(bios.evaluate(Request::Glai), Err(IoError::NotFound));
+    assert_eq!(bios.evaluate(Request::Dsm(0)), Err(IoError::NotFound));
 }

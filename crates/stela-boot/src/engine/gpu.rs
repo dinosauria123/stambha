@@ -26,6 +26,8 @@ pub(super) mod display;
 mod file;
 #[cfg(feature = "nvk")]
 pub(super) mod gate;
+#[cfg(feature = "intel")]
+pub(super) mod intel_guc;
 pub(super) mod link;
 /// `xtask guest`'s objects of the StelaGPU kext.
 #[cfg(feature = "nvk")]
@@ -113,10 +115,10 @@ const ENOSPC: Errno = -28;
 const EOPNOTSUPP: Errno = -95;
 
 const MSI_CAPABILITY: u8 = 5;
-#[cfg(feature = "nvk")]
+#[cfg(any(feature = "nvk", feature = "amdgpu"))]
 const PCIE_CAPABILITY: u8 = 0x10;
 /// `PCI_EXP_LNKSTA`, in the PCIe capability.
-#[cfg(feature = "nvk")]
+#[cfg(any(feature = "nvk", feature = "amdgpu"))]
 const LINK_STATUS: u16 = 0x12;
 #[cfg(feature = "nvk")]
 const REVISION: u16 = 0x08;
@@ -607,9 +609,12 @@ unsafe impl Idle for Events {
 }
 
 unsafe fn allocate_zeroed(layout: Layout) -> *mut u8 {
-    // SAFETY: the registration's contract, which this allocator's one attempt
-    // at its lock meets; the C side frees through the global allocator.
-    unsafe { crate::ALLOCATOR.try_allocate_zeroed(layout) }
+    // SAFETY: Linux's GFP_ATOMIC callers do not sleep or reclaim, and no
+    // native ISR, NMI or fault handler enters Linux. Waiting on cross-CPU heap
+    // lock contention avoids spurious -ENOMEM from amdgpu_dm_crtc_set_vblank's
+    // kzalloc_obj(..., GFP_ATOMIC); the C side frees through the global
+    // allocator.
+    unsafe { crate::ALLOCATOR.allocate_atomic_zeroed(layout) }
 }
 
 /// A function's configuration space, which its MSI source shares with Linux.
@@ -1180,6 +1185,8 @@ impl Platform for Host {
         super::step_watchdog::progress();
         let message = message.to_str().unwrap_or("(not UTF-8)").trim_end();
         self.report(format_args!("<{level}> {message}"));
+        #[cfg(feature = "intel")]
+        intel_guc::observe(level, message);
         #[cfg(feature = "nvk")]
         gate::driver_line(message);
         // KERN_ALERT to KERN_ERR; KERN_EMERG is a terminal stop's own report.
@@ -1323,7 +1330,16 @@ impl Platform for Host {
             return Err(unsafe { IrqEnableError::unexposed(EINVAL) });
         };
         if line.retired.is_some() {
-            return Err(IrqEnableError::retained(EOPNOTSUPP));
+            // A line its previous driver freed is never routed again: an
+            // i915 probe that failed after its IRQ, before xe's request on
+            // the same MSI line. Nothing of this request was published, and
+            // the retired owners stay with the line, so the refusal is
+            // certain and xe's probe fails cleanly, where "retained" stopped
+            // the boot. MSI has no fresh line past a retired one yet, as
+            // MSI-X has (`enable_msix`).
+            // SAFETY: refused before any route, event or source; the retired
+            // owners stay with the line.
+            return Err(unsafe { IrqEnableError::unexposed(EOPNOTSUPP) });
         }
         if let Some(registration) = &mut line.registration {
             return registration
@@ -1677,9 +1693,70 @@ pub(super) struct Claimed {
     drm: client::DrmDevice,
     #[cfg(feature = "nvk")]
     link: Option<PcieLink>,
+    /// Its own Link Status register, read at the claim, from which the
+    /// slot link its driver is given falls back ([`amd_link_parameters`]).
+    #[cfg(feature = "amdgpu")]
+    link_status: Option<u16>,
     /// The PCI Express port above it, read for the link's lines.
     #[cfg_attr(not(feature = "nvk"), allow(dead_code, reason = "read at a loss"))]
     port: Option<link::Port>,
+}
+
+/// For a discrete AMD GPU, the words of Linux's command line that give
+/// amdgpu its slot's link ([`gpu::amdgpu::link::slot`]): the trained link
+/// between its card's switch and the root port, from the port snapshots
+/// its placement holds, else its own. amdgpu then takes the link from them
+/// before it reads any (`amdgpu_device_get_pcie_info`), and never takes a
+/// width of 0, which the SMU refuses on an Intel host. Said in a line,
+/// with the masks. Only on an Intel host, where amdgpu turns PCIe DPM off
+/// and forces every link level to this link, read on Linux from the same
+/// trained links (`amdgpu_device_pcie_dynamic_switching_supported`); on
+/// another the SMU keeps its own levels below the slot's capabilities, so
+/// nothing is given. Nothing either for another GPU, an integrated one, or
+/// one whose link does not read: amdgpu then reads its own.
+#[cfg(feature = "amdgpu")]
+fn amd_link_parameters(claimed: &Claimed, adapter: &gpu::Adapter) -> Option<String> {
+    use gpu::amdgpu::link;
+    if claimed.stack.kernel.driver != "amdgpu"
+        || planned_census().and_then(|census| census.kind(adapter.address)) != Some(false)
+    {
+        return None;
+    }
+    let vendor = core::arch::x86_64::__cpuid(0);
+    // "GenuineIntel".
+    if (vendor.ebx, vendor.edx, vendor.ecx) != (0x756e_6547, 0x4965_6e69, 0x6c65_746e) {
+        output::arguments(format_args!(
+            "GPU {}: amdgpu reads its slot's PCIe link itself: this host's processor is not \
+             Intel's, so its PCIe DPM keeps the SMU's link levels\n",
+            claimed.name
+        ));
+        return None;
+    }
+    let ports: Vec<(u16, Option<u16>)> = claimed
+        .placement
+        .upstream
+        .iter()
+        .map(|port| (port.config[0] as u16, link::status(&port.config)))
+        .collect();
+    let Some(slot) = link::slot(claimed.link_status, &ports) else {
+        output::arguments(format_args!(
+            "GPU {}: no PCIe link read for it or its slot; amdgpu reads its own\n",
+            claimed.name
+        ));
+        return None;
+    };
+    let (gen_cap, lane_cap) = slot.masks();
+    output::arguments(format_args!(
+        "GPU {}: amdgpu is given its slot's PCIe link, gen {} x{} (pcie_gen_cap {gen_cap:#x}, \
+         pcie_lane_cap {lane_cap:#x}), from {} port(s) above it and its own link status \
+         {:#06x}\n",
+        claimed.name,
+        slot.generation,
+        slot.width,
+        ports.len(),
+        claimed.link_status.unwrap_or(0xffff)
+    ));
+    Some(slot.parameters())
 }
 
 fn claim(
@@ -1709,14 +1786,14 @@ fn claim(
         return Err(ServiceError::Refused("the GPU's original identity changed"));
     }
     let translated = services.dma_translated(address);
-    gpu::cold::check_candidate(
-        function,
-        timer.as_ref(),
-        translated,
-        bus_reset,
-        stack.kernel.resets_itself,
-    )
-    .map_err(|error| cold_refusal(address, error))?;
+    // Who takes it from the firmware: the claim's reset, or its driver's
+    // probe (`gpu::cold::Takeover`), by its stack and the device.
+    let takeover = (stack.kernel.takeover)(adapter);
+    // The function-local reset it offers, which a driver that takes it over
+    // whatever it offers leaves unused; read only, for the claim's line.
+    let offers = function.reset_method().ok().flatten();
+    gpu::cold::check_candidate(function, timer.as_ref(), translated, bus_reset, takeover)
+        .map_err(|error| cold_refusal(address, error))?;
     let owns_screen = match gop {
         ScreenOwner::Function(source) if source.address == address => {
             source.bar.words().try_for_each(|(offset, expected)| {
@@ -1851,7 +1928,7 @@ fn claim(
     // SAFETY: the cold owner of `address` its fabric promoted, in D0 since
     // `enable_decode`, Bus Master sealed by its preparation; the fabric
     // keeps every other configuration writer out.
-    unsafe { link::set_substates(address, function, port.as_ref()) };
+    unsafe { link::set_link_power(address, function, port.as_ref()) };
     let config = function
         .config()
         .retain_epoch()
@@ -1900,10 +1977,14 @@ fn claim(
         // its private domain is the one the cold attempt binds.
         cold = unsafe { cold.translated() };
     }
-    if stack.kernel.resets_itself {
+    if takeover != gpu::cold::Takeover::Claim {
         // SAFETY: this stack's driver takes the GPU from the firmware at its
-        // probe, resetting it where a previous driver left it running.
-        cold = unsafe { cold.driver_resets() };
+        // probe, resetting what a previous owner left running before any of
+        // it reaches memory: amdgpu checks and resets before bus mastering;
+        // i915 resets an Intel integrated GPU's engines before bus mastering
+        // (`sanitize_gpu`), and its firmware ran none, its display engine
+        // reading only the stolen memory the firmware reserved.
+        cold = unsafe { cold.taken_over(takeover) };
     } else {
         // The reset below ends the firmware's picture on this GPU. A driver
         // that resets the GPU itself keeps it until a step of its probe ends
@@ -1928,13 +2009,32 @@ fn claim(
     if reset {
         // It ended the firmware's picture too, also on a GPU whose driver
         // would have reset it at its probe: a function-local reset comes
-        // first wherever the GPU has one.
+        // first wherever the GPU has one, but on Intel's integrated GPU,
+        // which its driver takes as firmware left it (`Takeover::Driver`).
         screen.end(None);
     }
     match ready.reset() {
         None => output::arguments(format_args!(
             "GPU {address}: no function-local reset; started as firmware left it, DMA translated; {sizes}\n"
         )),
+        Some(gpu::cold::Reset::Driver) if takeover == gpu::cold::Takeover::Driver => {
+            output::arguments(format_args!(
+                "GPU {address}: not reset by the claim{}, left in D0 as the firmware left it: \
+                 {} takes Intel's integrated GPU from the firmware at its probe and resets its \
+                 engines itself, as on Linux, where a reset of the claim's leaves its registers \
+                 reading 0xFFFFFFFF; bus mastering stays off until then; kept {sizes}\n",
+                match offers {
+                    Some(stela_drivers::bus::pci::ResetMethod::FunctionLevel) => {
+                        " though it offers a Function Level Reset"
+                    }
+                    Some(stela_drivers::bus::pci::ResetMethod::PowerManagement) => {
+                        " though it offers a D3hot to D0 power state reset"
+                    }
+                    None => "",
+                },
+                offered(stack, adapter).join(" or "),
+            ))
+        }
         Some(gpu::cold::Reset::Driver) => output::arguments(format_args!(
             "GPU {address}: no function-local reset; its driver takes it from the firmware at its probe, with bus mastering off until then; kept {sizes}\n"
         )),
@@ -2026,6 +2126,17 @@ fn claim(
         })
         .transpose()
         .map_err(ServiceError::Config)?;
+    // A status that does not read gives no link: the slot's ports may.
+    #[cfg(feature = "amdgpu")]
+    let link_status = capabilities
+        .iter()
+        .find(|(_, id)| *id == PCIE_CAPABILITY)
+        .and_then(|(offset, _)| {
+            function
+                .config()
+                .read16(u16::from(*offset) + LINK_STATUS)
+                .ok()
+        });
     Ok(Claimed {
         shows_screen: owns_screen,
         screen,
@@ -2057,6 +2168,8 @@ fn claim(
         drm,
         #[cfg(feature = "nvk")]
         link,
+        #[cfg(feature = "amdgpu")]
+        link_status,
         port,
     })
 }
@@ -2380,6 +2493,13 @@ fn claim_at(
             function.market = adapter.name();
             function.census = index;
             function.placement.upstream = upstream_ports(inputs.ports, adapter.address);
+            #[cfg(feature = "amdgpu")]
+            if let Some(words) = amd_link_parameters(&function, adapter) {
+                function.parameters = Some(match function.parameters.take() {
+                    Some(given) => format!("{given} {words}"),
+                    None => words,
+                });
+            }
             Some(function)
         }
         Err(error) => {
@@ -2860,9 +2980,7 @@ impl Setup {
             .chain(fallback.iter().map(String::as_str))
             .flat_map(str::split_whitespace);
         for word in given {
-            if !words.iter().any(|seen| seen == word) {
-                words.push(String::from(word));
-            }
+            gpu::command_line::add(&mut words, word);
         }
         words.extend(gpu_page_parameter(
             crate::native_memory::gpu_share() / 4096,
@@ -3814,6 +3932,33 @@ pub(super) fn panel_brightness(
     {
         use stela_drivers::probe::backlight::{self, Brightness};
         if !display::panel_shown() {
+            return;
+        }
+        // With `--panel-backlight`, prefer the GPU driver's own `BACKLIGHT_RAW`
+        // device (e.g. `amdgpu_bl0` for eDP DPCD AUX OLED panels where ACPI
+        // `_BCM` is a no-op). Without it nothing here reads or raises it.
+        if stela_boot_core::panel_backlight::NATIVE.load(core::sync::atomic::Ordering::Relaxed)
+            && let Ok((current, max)) = client::backlight_info()
+            && max > 0
+        {
+            display::set_drm_backlight(true);
+            if current == 0 {
+                match client::backlight_set(max) {
+                    Ok(()) => output::arguments(format_args!(
+                        "DISPLAY panel backlight (DRM): raised 0 -> {max} of {max}; brightness \
+                         keys drive it directly\n"
+                    )),
+                    Err(error) => output::arguments(format_args!(
+                        "DISPLAY panel backlight (DRM): current 0 of {max}, raise refused \
+                         ({error})\n"
+                    )),
+                }
+            } else {
+                output::arguments(format_args!(
+                    "DISPLAY panel backlight (DRM): current {current} of {max}; brightness keys \
+                     drive it directly\n"
+                ));
+            }
             return;
         }
         let Some(acpi) = acpi else {
@@ -5144,6 +5289,13 @@ pub(super) fn pump_due(calm: Calm) -> bool {
         unmasked: gpu.tsc_after(DEFER_UNMASKED_NS),
         longest: gpu.tsc_after(DEFER_LONGEST_NS),
     };
+    // A serving host core with a fresh beat takes the work in its next
+    // pass (`host_core`); PE 0 pumps only what waited [`DEFER_LONGEST_NS`]
+    // anyway, or once the host core stops beating.
+    if waited < limits.longest && super::host_core::takes_pump() {
+        PUMPS.deferred.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
     let Some(why) = boot_decision(calm, waited, limits) else {
         PUMPS.deferred.fetch_add(1, Ordering::Relaxed);
         // A Linux timer that came due raised no event, so nothing woke a
@@ -5213,12 +5365,25 @@ pub(super) fn pump() {
 /// guest has work (`guest_work`). Nothing with no work ready, or while the
 /// GPUs stop.
 pub(super) fn pump_waiting_pe(guest_work: &dyn Fn() -> bool) {
+    pump_off_boot_cpu(guest_work);
+}
+
+/// Run what is ready from the host core (`--host-core on`, `host_core`), as
+/// a waiting PE does whose guest never has work: whether work was ready.
+pub(super) fn pump_host_core() -> bool {
+    pump_off_boot_cpu(&|| false)
+}
+
+/// [`pump_waiting_pe`]'s body: whether work was ready, and so pumped.
+fn pump_off_boot_cpu(guest_work: &dyn Fn() -> bool) -> bool {
     if on_boot_cpu() || !may_move() {
-        return;
+        return false;
     }
     if installed().is_some_and(|gpu| ready_since(gpu, host::rdtsc()).is_some()) {
         pump_as(Taker::Waiting, guest_work);
+        return true;
     }
+    false
 }
 
 /// One pump by `taker` on this processor, under the [`TURN`]: what was
@@ -5768,7 +5933,9 @@ fn nvkm_report() -> String {
 /// `\nGPU PERF pstate=… seen=… pcie=… rounds=…`: the GPU's P-state as GSP-RM
 /// reported it and its PCIe link since the last report
 /// (`stela_drivers::gpu::gsp_perf`), at the first report after GSP starts and
-/// then when they changed. Empty otherwise.
+/// then when they changed; then `\nGPU THERMAL temp=… max=… power=unread`
+/// every report whose rounds read the GPU's temperature, or once for a
+/// sensor that gives none. Empty otherwise.
 #[cfg(feature = "nvk")]
 fn perf_report() -> String {
     use stela_drivers::gpu::gsp_perf::{Report, Reported};
@@ -5780,11 +5947,14 @@ fn perf_report() -> String {
     static REPORTED: Reported = Reported::new();
     // SAFETY: nouveau's static report, which it only updates atomically.
     let report = unsafe { &nvkm_perf };
-    report
-        .take()
-        .and_then(|taken| REPORTED.line(&taken))
+    let Some(taken) = report.take() else {
+        return String::new();
+    };
+    [REPORTED.line(&taken), REPORTED.thermal_line(&taken)]
+        .into_iter()
+        .flatten()
         .map(|line| format!("\n{line}"))
-        .unwrap_or_default()
+        .collect()
 }
 
 /// The function of the timer-list timer due first when Linux last looked,

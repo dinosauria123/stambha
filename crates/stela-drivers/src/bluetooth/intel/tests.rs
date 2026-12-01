@@ -356,6 +356,28 @@ fn a_secure_send_result_is_accepted_whatever_opcode_and_status_it_names() {
         assert!(initialize(&mut hci, &catalog).is_ok(), "byte {byte}");
     }
 }
+/// Linux `btintel_bootup` checks the 6-byte payload length alone; controllers
+/// (e.g. AX211) may report nonzero `ddc_status` or other fields before host DDC
+/// parameters are applied.
+#[test]
+fn a_boot_notification_is_accepted_whatever_status_and_ddc_bytes_it_names() {
+    for byte in [1, 2, 6] {
+        let (device, catalog, mut script) = fixture();
+        script.steps[8].events[1].1[byte] ^= 1;
+        let mut hci = transport(device, script);
+        assert!(initialize(&mut hci, &catalog).is_ok(), "byte {byte}");
+    }
+}
+/// Linux `btintel_load_ddc_config` checks the HCI Command Complete status byte
+/// alone; TLV controllers such as AX211 may return trailing bytes after status 0x00.
+#[test]
+fn a_ddc_write_completion_with_trailing_controller_bytes_is_accepted() {
+    let (device, catalog, mut script) = fixture();
+    assert_eq!(script.steps[11].command[..2], WRITE_DDC.to_le_bytes());
+    script.steps[11].events = vec![(Pipe::Event, complete(WRITE_DDC, &[0, 0x28, 0x01]))];
+    let mut hci = transport(device, script);
+    assert!(initialize(&mut hci, &catalog).is_ok());
+}
 #[test]
 fn command_vendor_reset_identity_and_address_failures_never_report_ready() {
     for case in 0..16 {
@@ -373,7 +395,9 @@ fn command_vendor_reset_identity_and_address_failures_never_report_ready() {
             9 => script.steps[10].events[0].1[6] ^= 1, // address
             10 => script.steps[2].events[0].1[2] = 0, // zero credits
             11 => script.steps[7].events[0].1[9] = 0xff, // secure-result rejection, another code
-            12 => script.steps[8].events[1].1[6] = 1, // boot DDC error
+            12 => {
+                script.steps[8].events[1].1.pop(); // truncated boot notification
+            }
             13 => script.steps[2].events[0].1 = vec![0x0f, 4, 0, 1, 9, 0xfc], // Status is not Complete
             14 => {
                 let duplicate = script.steps[2].events[0].1.clone();
@@ -733,7 +757,10 @@ fn tlv_identity_canonicalization_and_malformed_fields_fail_closed() {
                 missing.extend_from_slice(c);
             }
         }
-        if matches!(chunks[index][0],0x10..=0x13|0x16|0x1c|0x28|0x2a..=0x30) {
+        if matches!(
+            chunks[index][0],
+            0x10..=0x12 | 0x1c | 0x28 | 0x2a | 0x2b | 0x2d..=0x30
+        ) {
             assert!(
                 TlvIdentity::parse(&device, &missing).is_err(),
                 "missing {:x}",
@@ -1815,4 +1842,63 @@ fn intel_initializer_uses_xhci_dma_and_reframes_bulk_after_acknowledged_stop() {
         hci.poll().unwrap(),
         vec![Packet::Acl(vec![1, 0x20, 2, 0, 0xaa, 0xbb])]
     );
+}
+
+#[test]
+fn intel_ax211_tlv_without_cnvr_bt_device_rev_or_debug_lock_parses_and_selects_ibt_0040_0041() {
+    let (mut device, _, _) = fixture();
+    device.descriptor[10] = 0x33;
+    device.descriptor[11] = 0x00;
+
+    let build_ax211 = |operational: bool, cnvr_bt: u32| {
+        let mut reply = vec![0];
+        let mut add = |kind: u8, value: &[u8]| {
+            reply.extend_from_slice(&[kind, value.len() as u8]);
+            reply.extend_from_slice(value);
+        };
+        add(0x10, &0x0008_0400u32.to_le_bytes());
+        add(0x11, &0x0040_1410u32.to_le_bytes());
+        add(0x12, &0x0018_3700u32.to_le_bytes());
+        if operational {
+            add(0x13, &cnvr_bt.to_le_bytes());
+            add(0x16, &0u16.to_le_bytes());
+        }
+        add(0x17, &0x8087u16.to_le_bytes());
+        add(0x18, &0x0033u16.to_le_bytes());
+        add(0x1c, &[if operational { 3 } else { 1 }]);
+        add(0x1d, &[5, 26]);
+        add(0x1f, &if operational { 82122u32 } else { 38 }.to_le_bytes());
+        if !operational {
+            add(0x28, &[1]);
+            add(0x2a, &[1]);
+            add(0x2b, &[1]);
+            add(0x2d, &[1, 10, 14]);
+            add(0x2e, &[0]);
+            add(0x2f, &[0]);
+            add(0x30, &[1, 2, 3, 4, 5, 6]);
+        }
+        reply
+    };
+
+    let bootloader = TlvIdentity::parse(&device, &build_ax211(false, 0)).unwrap();
+    assert_eq!(bootloader.hardware_variant(), 0x18);
+    assert_eq!(bootloader.cnvr_bt, None);
+    assert_eq!(bootloader.device_revision, 0);
+    assert_eq!(bootloader.image_type, 1);
+    assert_eq!(bootloader.filename("sfi"), "intel/ibt-0040-0041.sfi");
+    assert_eq!(bootloader.filename("ddc"), "intel/ibt-0040-0041.ddc");
+    let reqs = bootloader.boot_requirements(None).unwrap();
+    assert_eq!(reqs.engine, 0);
+    assert!(reqs.inherited.is_empty());
+
+    let operational = TlvIdentity::parse(&device, &build_ax211(true, 0x0012_3720)).unwrap();
+    assert_eq!(operational.cnvr_bt, Some(0x0012_3720));
+    assert_eq!(operational.device_revision, 0);
+    assert_eq!(operational.image_type, 3);
+    assert!(bootloader.same_hardware(&operational));
+    assert_eq!(operational.filename("sfi"), "intel/ibt-0040-0041.sfi");
+    assert_eq!(operational.filename("ddc"), "intel/ibt-0040-0041.ddc");
+
+    let other_cnvr = TlvIdentity::parse(&device, &build_ax211(true, 0x0012_3721)).unwrap();
+    assert!(!operational.same_hardware(&other_cnvr));
 }

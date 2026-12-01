@@ -473,6 +473,97 @@ fn a_16_gb_pc_keeps_about_a_gigabyte_for_the_pack() {
     assert_eq!(pack_budget(free(16), 8, 8, GpuMemory::Own), 992 * MIB);
 }
 
+/// The bytes a second of a USB 2 stick and of a USB 3 one read under the
+/// firmware.
+const USB_2: u64 = 35_000_000;
+const USB_3: u64 = 100_000_000;
+/// The pack of boot 23 (`Opening the translation cache (498 MB, ...)`).
+const PACK_23: u64 = 498_000_000;
+
+#[test]
+fn a_16_gb_pc_reads_the_first_quarter_gigabyte_of_its_pack_ahead() {
+    // The budget less a 498 MB pack's indexes (about 6 MiB).
+    let room = pack_budget(free(16), 8, 8, GpuMemory::Own) - 6 * MIB;
+    let bound = preload_bound(room);
+    assert_eq!(bound, 246 * MIB);
+    // Three quarters of the room still grows the window and the guest.
+    assert!(room - bound >= 3 * room / 4 - ALIGNMENT);
+    // An 8 GB PC reads ahead a fourth of its smaller room.
+    assert_eq!(
+        preload_bound(pack_budget(free(8), 8, 8, GpuMemory::Own) - 6 * MIB),
+        122 * MIB
+    );
+    // A larger PC reads no more than the most.
+    assert_eq!(
+        preload_bound(pack_budget(free(128), 16, 16, GpuMemory::Own)),
+        PRELOAD_MOST
+    );
+    // A room that holds little reads nothing ahead.
+    assert_eq!(preload_bound(PRELOAD_FLOOR * PRELOAD_SHARE - 1), 0);
+    assert_eq!(preload_bound(0), 0);
+}
+
+/// The pack of the 2026-11-23 boots on the 16 GB laptop: 533 MB in five
+/// segments, 1.7 MB of indexes, the first 72 MiB read ahead by the loader.
+const PACK_1123: u64 = 533_202_872;
+const INDEXES_1123: u64 = 1_703_824;
+const AHEAD_1123: u64 = 72 * MIB;
+
+#[test]
+fn a_16_gb_pc_holds_its_whole_pack_in_the_background_and_still_grows_its_window() {
+    let host = free(16);
+    let budget = pack_budget(host, 8, 8, GpuMemory::Own);
+    let room = budget - INDEXES_1123 - AHEAD_1123;
+    let left = PACK_1123 - AHEAD_1123;
+    let bulk = bulk_bound(room, left);
+    // All of it: the pack fits the room the budget leaves.
+    assert_eq!(bulk, left);
+    assert!(bulk < BULK_MOST);
+    // The parts as the loader leaves them: without the preload all the room
+    // goes to the window and the guest; with it what the pack leaves does.
+    let held = INDEXES_1123 + AHEAD_1123;
+    let without = sizes_with_room(host - held, 8, 8, room, GpuMemory::Own).unwrap();
+    let with = sizes_with_room(host - held - bulk, 8, 8, room - bulk, GpuMemory::Own).unwrap();
+    // The heap moves with the window alone (its block records).
+    assert_eq!(with.pool, without.pool);
+    assert_eq!(
+        with.heap - with.code.window,
+        without.heap - without.code.window
+    );
+    assert!(with.code.window <= without.code.window);
+    assert!(with.code.window >= without.code.window - bulk / 2);
+    assert!(with.guest >= without.guest - bulk);
+    assert!(with.guest > 2 * GUEST_FLOOR);
+    // An 8 GB PC holds as much as its room, the records used first.
+    let small = pack_budget(free(8), 8, 8, GpuMemory::Own) - INDEXES_1123 - AHEAD_1123;
+    assert_eq!(bulk_bound(small, left), small.min(left));
+    let sizes = sizes_with_room(free(8) - held - small, 8, 8, 0, GpuMemory::Own).unwrap();
+    assert!(sizes.guest >= GUEST_FLOOR);
+    // No room, or one below the floor, holds nothing; a huge one the most.
+    assert_eq!(bulk_bound(0, left), 0);
+    assert_eq!(bulk_bound(PRELOAD_FLOOR - 1, left), 0);
+    assert_eq!(bulk_bound(16 * GIB, 4 * GIB), BULK_MOST);
+}
+
+#[test]
+fn a_preload_holds_the_boot_two_seconds_at_most_whatever_the_stick() {
+    let bound = 246 * MIB;
+    // Reading the whole pack before the guest would cost 14 s on USB 2 and
+    // 5 s on USB 3: the reason the read stops at a time bound.
+    assert_eq!(PACK_23 * 1000 / USB_2, 14_228);
+    assert_eq!(PACK_23 * 1000 / USB_3, 4_980);
+    // USB 2: the first 70 MB, in the two seconds.
+    assert_eq!(preload_reads(bound, USB_2), (70_000_000, PRELOAD_MILLIS));
+    // USB 3: 200 MB in two seconds, within the bound.
+    assert_eq!(preload_reads(bound, USB_3), (200_000_000, PRELOAD_MILLIS));
+    // A fast stick or an NVMe reads the bound and stops early.
+    let (bytes, millis) = preload_reads(bound, 400_000_000);
+    assert_eq!(bytes, bound);
+    assert!(millis < 700, "{millis}");
+    // A reader that reads nothing holds the boot no time.
+    assert_eq!(preload_reads(0, USB_2), (0, 0));
+}
+
 #[test]
 fn a_128_gb_pc_keeps_more_for_the_pack() {
     let budget = pack_budget(free(128), 16, 16, GpuMemory::Own);
@@ -622,13 +713,14 @@ fn the_window_takes_the_code_budget_first_and_the_guest_keeps_its_dram() {
 ///   short of [`GPU_FLOOR`];
 /// - the 12 GiB VM of the AMD port's first run (`free=10842M heap=3300M
 ///   code=688M pool=710M guest=6144M`, where the heap ran out holding the
-///   GPU's pages) gives it the floor, 2.5 GiB, beside its 512 MiB carve-out;
-///   its heap is that of a host with 8.1 GiB free, the heap's floor.
-///   A 16 GiB VM's heap peaked at 4482 MiB with 2058 MiB of driver heaps in
-///   a session of seven app launches, so its own part held 2.4 GiB, or up
-///   to 2.9 GiB where the carve-out held some of the driver's buffers;
-/// - 16 and 32 GiB hosts give it a sixth, the heap its target and the guest
-///   its room.
+///   GPU's pages) gives it a quarter, 2.6 GiB, beside its 512 MiB
+///   carve-out; its heap is that of a host with 8.1 GiB free, the heap's
+///   floor. A 16 GiB VM's heap peaked at 4482 MiB with 2058 MiB of driver
+///   heaps in a session of seven app launches, so its own part held 2.4
+///   GiB, or up to 2.9 GiB where the carve-out held some of the driver's
+///   buffers;
+/// - 16 and 32 GiB hosts give it a quarter and the guest its room; the
+///   heap grows toward its target with what is left.
 #[test]
 fn integrated_gpu_hosts_split_as_expected() {
     let hosts = [7354 * MIB, free(8), 10842 * MIB, free(16), free(32)];
@@ -654,9 +746,9 @@ fn integrated_gpu_hosts_split_as_expected() {
         [
             [2592, 528, 382, 3072, 780],
             [2592, 528, 382, 3072, 1362],
-            [2688, 656, 548, 4390, 2560],
-            [4208, 1024, 724, 7272, 2644],
-            [4992, 1904, 858, 18700, 5290],
+            [2672, 640, 534, 4286, 2710],
+            [4106, 944, 710, 6144, 3968],
+            [4848, 1728, 832, 16400, 7936],
         ]
     );
     // The same hosts with a GPU of its own give it nothing.
@@ -665,7 +757,7 @@ fn integrated_gpu_hosts_split_as_expected() {
     }
 }
 
-/// On every host an integrated GPU takes a sixth within its bounds, the
+/// On every host an integrated GPU takes a quarter within its bounds, the
 /// parts are sized as on a host with that much less, and the share is short
 /// of its target only where more would put the guest under its floor.
 #[test]
@@ -1098,10 +1190,10 @@ fn an_integrated_gpus_share_leaves_the_guest() {
         [
             [2592, 780, 3072],
             [2592, 1362, 3072],
-            [2688, 2560, 4400],
-            [2752, 2560, 5220],
-            [4208, 2644, 7272],
-            [4992, 5290, 18700],
+            [2672, 2712, 4294],
+            [2720, 2976, 4908],
+            [4106, 3968, 6144],
+            [4848, 7936, 16400],
         ]
     );
 }
@@ -1402,6 +1494,47 @@ fn at_the_floor_heap_a_fallback_draws_small_or_is_refused() {
     );
 }
 
+/// An NVIDIA GPU older than Turing with no chip in the firmware catalog is
+/// known not to start before the plan, as the GeForce MX330 beside an Ice
+/// Lake laptop's UHD Graphics; one the catalog names, a newer one it does
+/// not name (its claim reads the chip from the GPU) and other makers' GPUs
+/// are left to their claims.
+#[test]
+fn an_nvidia_gpu_before_turing_without_a_recipe_cannot_start() {
+    assert!(cannot_start(0x10de, 0x1d16, false).is_some());
+    assert!(cannot_start(0x10de, 0x1c8d, false).is_some());
+    assert!(cannot_start(0x10de, NVIDIA_TURING_FIRST - 1, false).is_some());
+    assert_eq!(cannot_start(0x10de, 0x1f99, true), None);
+    assert_eq!(cannot_start(0x10de, 0x2e10, false), None);
+    assert_eq!(cannot_start(0x10de, NVIDIA_TURING_FIRST, false), None);
+    assert_eq!(cannot_start(0x8086, 0x8a56, false), None);
+    assert_eq!(cannot_start(0x1002, 0x1638, false), None);
+}
+
+/// With the discrete GPU that cannot start left out, the integrated GPU is
+/// planned as the GPU that draws: on a 16 GiB PC its share is at least
+/// [`GPU_FLOOR`] and more than the bound it had as the discrete GPU's
+/// fallback, which held a UHD Graphics' Metal device to 1605M of 2248M.
+#[test]
+fn an_integrated_gpu_beside_a_gpu_that_cannot_start_gets_its_full_share() {
+    let shared = sizes(free(16), 8, 8, GpuMemory::Shared).unwrap();
+    let as_fallback = GpuPlan {
+        memory: GpuMemory::Display,
+        aperture: 0,
+        bounded: false,
+        fallback: true,
+    };
+    let fallback = sizes(free(16), 8, 8, as_fallback).unwrap();
+    assert!(shared.gpu >= GPU_FLOOR, "{}", shared.gpu >> 20);
+    assert!(
+        shared.gpu > page_bound(&fallback, GpuMemory::Display),
+        "{} {}",
+        shared.gpu >> 20,
+        page_bound(&fallback, GpuMemory::Display) >> 20
+    );
+    assert!(shared.guest >= GUEST_FLOOR);
+}
+
 /// The plan's line names the bound an integrated GPU drawing in a discrete
 /// GPU's place gets, and what the heap took for it.
 #[test]
@@ -1445,4 +1578,101 @@ fn the_plans_line_names_the_room_for_an_integrated_gpu() {
         plan.describe(&roomy)
             .ends_with("Linux's pages then held to 1976M")
     );
+}
+
+/// What a many-core boot costs the guest: the board's code window and the
+/// heap follow the host's RAM, not its PEs, so each PE past 8 takes only
+/// its own 2 MiB of code and its share of the pool. A 16 GiB PC keeps
+/// macOS 9538 MiB on 8 PEs, 9522 MiB on 16 and 9488 MiB on 24; an 8 GiB PC
+/// keeps it above its floor on 24. A host too small for macOS's floor is
+/// refused whatever its PE count, by the same shortfall.
+#[test]
+fn more_pes_take_little_of_the_guest_and_a_host_short_of_its_floor_is_refused() {
+    for (installed, runners, guest) in [
+        (16, 8, 9538),
+        (16, 12, 9530),
+        (16, 16, 9522),
+        (16, 24, 9488),
+        (8, 16, 4096),
+        (8, 24, 3824),
+    ] {
+        let sizes = sizes(free(installed), runners, runners, GpuMemory::Own).unwrap();
+        assert_eq!(sizes.guest, guest * MIB, "{installed} GiB, {runners} PEs");
+        assert!(sizes.guest >= GUEST_FLOOR);
+        assert_eq!(
+            sizes.code.window,
+            sizes_of_window(installed),
+            "{installed} GiB, {runners} PEs"
+        );
+    }
+    for runners in [8, 16, 24] {
+        let refusal = sizes(free(6), runners, runners, GpuMemory::Own)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains("Stambha needs at least"),
+            "{runners}: {refusal}"
+        );
+        assert!(refusal.contains("3 GB for macOS"), "{runners}: {refusal}");
+    }
+}
+
+/// The window [`more_pes_take_little_of_the_guest_and_a_host_short_of_its_floor_is_refused`]
+/// finds at every PE count of an `installed` GiB host.
+fn sizes_of_window(installed: u64) -> u64 {
+    match installed {
+        8 => 624 * MIB,
+        16 => 1200 * MIB,
+        _ => unreachable!(),
+    }
+}
+
+/// What the Metal device of an integrated GPU works in as it opens, Linux
+/// holding [`FALLBACK_OPEN`] of the share (`share::working_set`), with the
+/// guest and the heap beside it, MiB, at 8 PEs. A 16 GB PC with a 512 MiB
+/// carve-out (`HOST MEMORY free=14842M`) sat on the floor's share at a
+/// sixth and told the guest 1534 MiB, which Setup's Liquid Glass UI ran out
+/// of at 1527 MiB held; a 32 GB PC (`free=30084M`, 5014 MiB at a sixth)
+/// got through Setup and the desktop at a 2.9 GiB peak. A quarter gives the
+/// 16 GB PCs 2.4 and 2.6 GiB, their guests keep [`GUEST_ROOM`] and their
+/// heaps stay 990 MiB or more past [`HEAP_OWN`]; 12 GB PCs take a little of
+/// their guests, and 8 GB PCs, whose share is what the guest's floor
+/// leaves, are as they were.
+#[test]
+fn a_16_gb_pcs_metal_device_works_in_a_quarter_of_its_ram() {
+    let rows = [
+        7354 * MIB,
+        free(8),
+        10854 * MIB,
+        free(12),
+        14842 * MIB,
+        free(16),
+        30084 * MIB,
+        free(32),
+    ]
+    .map(|free| {
+        let sizes = sizes(free, 8, 8, GpuMemory::Shared).unwrap();
+        let metal = stela_drivers::gpu::share::working_set(stela_drivers::gpu::share::ShareState {
+            held: FALLBACK_OPEN,
+            limit: sizes.gpu,
+        });
+        [sizes.heap, sizes.guest, sizes.gpu, metal].map(|bytes| bytes / MIB)
+    });
+    // heap, guest, share, Metal's working set.
+    assert_eq!(
+        rows,
+        [
+            [2592, 3072, 780, 188],
+            [2592, 3072, 1362, 637],
+            [2672, 4294, 2712, 1650],
+            [2720, 4908, 2976, 1848],
+            [3414, 6144, 3710, 2398],
+            [4106, 6144, 3968, 2592],
+            [4768, 15330, 7520, 5256],
+            [4848, 16400, 7936, 5568],
+        ]
+    );
+    for [heap, guest, _, _] in &rows[4..] {
+        assert!(*heap >= (HEAP_OWN + 960 * MIB) / MIB && *guest >= GUEST_ROOM / MIB);
+    }
 }

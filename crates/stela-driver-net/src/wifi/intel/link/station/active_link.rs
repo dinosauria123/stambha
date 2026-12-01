@@ -212,6 +212,7 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
             }),
             ..he
         });
+        let has_he = he.is_some();
         let link = commands::link_config(
             link_version,
             LinkState {
@@ -231,6 +232,10 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
                 nontransmitted: bss.profile.map(|profile| (bss.transmitter, profile.index)),
             },
         );
+        let link = match self.restart.profile.cnvi_bring_up() {
+            true => commands::cnvi_link_flags(link, has_he),
+            false => link,
+        };
         let peer = commands::station_config(
             peer_version,
             peer_state(context, explicit_mfp, self.client.port_open, seat),

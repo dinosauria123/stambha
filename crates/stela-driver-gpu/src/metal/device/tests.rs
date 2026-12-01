@@ -1095,6 +1095,42 @@ fn a_full_heap_is_not_out_of_memory() {
     );
 }
 
+/// A texture of an automatic heap takes a range an earlier texture may
+/// have left its bytes in, and is cleared as a new one is; a placement
+/// heap's texture aliases what its client placed there and is not.
+#[test]
+fn automatic_heap_textures_are_cleared_and_placed_ones_are_not() {
+    let mut device = device();
+    let descriptor = texture(PixelFormat::Rgba8Unorm, TextureUsage::SHADER_READ);
+    let answered = device.heap_texture_size_and_align(&descriptor).unwrap();
+    let heap = |device: &mut TestDevice, heap_type| {
+        device
+            .new_heap(&HeapDescriptor {
+                size: 2 * answered.size,
+                options: options(StorageMode::Private),
+                heap_type,
+                sparse_page_size: SparsePageSize::Size64,
+            })
+            .unwrap()
+    };
+    let automatic = heap(&mut device, HeapType::Automatic);
+    let first = device
+        .new_heap_texture(automatic, &descriptor, None)
+        .unwrap();
+    device.destroy_texture(first).unwrap();
+    device
+        .new_heap_texture(automatic, &descriptor, None)
+        .unwrap();
+    assert_eq!(device.backend().cleared.len(), 2);
+    assert_eq!(device.memory().heap_clears, 2);
+    let placement = heap(&mut device, HeapType::Placement);
+    device
+        .new_heap_texture(placement, &descriptor, Some(0))
+        .unwrap();
+    assert_eq!(device.backend().cleared.len(), 2);
+    assert_eq!(device.memory().heap_clears, 2);
+}
+
 fn color_targets() -> RenderTargets {
     let mut targets = RenderTargets::default();
     targets.color_attachments[0] = ColorAttachmentDescriptor {
@@ -3877,6 +3913,117 @@ fn a_device_on_a_share_refuses_what_the_share_would_not_hold() {
         .unwrap();
 }
 
+/// A device on a share that would refuse an allocation while released
+/// memory waits for the GPU's work in flight waits for that work, retires
+/// it and makes the allocation, with a note of its own, where it refused
+/// it as out of memory: a burst a frame ahead of the GPU (Setup's glass UI
+/// on a Vega 7, ten command buffers behind) failed WindowServer's commit.
+/// What the share would not hold with nothing in flight is still refused,
+/// with no wait.
+#[test]
+fn a_device_short_of_memory_waits_for_the_work_in_flight_before_it_refuses() {
+    use super::reclaim::RETIRE_WAIT_NS;
+    use super::share::ShareState;
+    fn state() -> Option<ShareState> {
+        Some(ShareState {
+            held: 400 << 20,
+            limit: 1024 << 20,
+        })
+    }
+    let mut backend = MockBackend::new();
+    backend.finish_on_wait = true;
+    let mut device = device_on(backend);
+    device.share_memory(state);
+    // 1024M less a 64M margin and Linux's 400M hold 448M of the guest's at
+    // 1.25 bytes each: seven 64M buffers.
+    let private = options(StorageMode::Private);
+    let mut buffers: Vec<_> = (0..7)
+        .map(|_| device.new_buffer(64 << 20, private).unwrap())
+        .collect();
+    assert_eq!(
+        device.new_buffer(64 << 20, private).err(),
+        Some(Error::OutOfMemory)
+    );
+    assert!(device.backend().waits.is_empty(), "nothing was in flight");
+    while device.take_memory_note().is_some() {}
+    // Two released while work that may read them runs wait for it.
+    let running = submit(&mut device);
+    for buffer in buffers.drain(..2) {
+        device.destroy_buffer(buffer).unwrap();
+    }
+    assert_eq!(device.memory().deferred_bytes, 128 << 20);
+    buffers.push(device.new_buffer(64 << 20, private).unwrap());
+    let timeline = device.timeline;
+    assert_eq!(
+        device.backend().waits,
+        [(timeline, running, RETIRE_WAIT_NS)]
+    );
+    assert_eq!(device.completed_serial(), running);
+    assert_eq!(device.memory().deferred_bytes, 0);
+    assert_eq!(device.out_of_memory_averted(), 1);
+    let note = device.take_memory_note().unwrap();
+    assert!(
+        note.starts_with("OUT OF MEMORY AVERTED 1: ")
+            && note.contains(
+                " was made once the GPU finished 1 command buffers, whose retirement freed 128M"
+            )
+            && note.ends_with("; the GPU's share of RAM: Linux holds 400M of 1024M"),
+        "{note}"
+    );
+    // One more fits beside the six; past it the share refuses, with nothing
+    // in flight to wait for.
+    buffers.push(device.new_buffer(64 << 20, private).unwrap());
+    assert_eq!(
+        device.new_buffer(64 << 20, private).err(),
+        Some(Error::OutOfMemory)
+    );
+    assert_eq!(device.backend().waits.len(), 1);
+    assert_eq!(device.out_of_memory_averted(), 1);
+}
+
+/// Work in flight that does not finish within the wait leaves the
+/// allocation refused, as before; once it completes the memory is free.
+#[test]
+fn a_device_whose_work_in_flight_runs_on_refuses_after_its_wait() {
+    use super::reclaim::RETIRE_WAIT_NS;
+    use super::share::ShareState;
+    fn state() -> Option<ShareState> {
+        Some(ShareState {
+            held: 400 << 20,
+            limit: 1024 << 20,
+        })
+    }
+    let mut device = device_on(MockBackend::new());
+    device.share_memory(state);
+    let private = options(StorageMode::Private);
+    let mut buffers: Vec<_> = (0..7)
+        .map(|_| device.new_buffer(64 << 20, private).unwrap())
+        .collect();
+    let running = submit(&mut device);
+    for buffer in buffers.drain(..2) {
+        device.destroy_buffer(buffer).unwrap();
+    }
+    assert_eq!(
+        device.new_buffer(64 << 20, private).err(),
+        Some(Error::OutOfMemory)
+    );
+    let timeline = device.timeline;
+    assert_eq!(
+        device.backend().waits,
+        [(timeline, running, RETIRE_WAIT_NS)]
+    );
+    assert_eq!(device.memory().deferred_bytes, 128 << 20);
+    assert_eq!(device.out_of_memory_averted(), 0);
+    let note = device.take_memory_note().unwrap();
+    assert!(
+        note.starts_with("OUT OF MEMORY 1: ") && note.contains("it kept nothing to free;"),
+        "{note}"
+    );
+    complete(&mut device, running);
+    assert_eq!(device.memory().deferred_bytes, 0);
+    device.new_buffer(64 << 20, private).unwrap();
+}
+
 /// A test build's cap makes the device's allocations run out of memory at
 /// that many bytes held, with the same freeing and the same notes as a
 /// driver that is full.
@@ -4649,7 +4796,7 @@ fn completion_query_pools_reuse_two_slots_after_retirement() {
     };
     assert_eq!(public_info.count, 17);
     assert_eq!(first_info.query_type, QueryType::Timestamp);
-    assert_eq!(first_info.count, 32);
+    assert_eq!(first_info.count, 64);
     assert_eq!(second_info, first_info);
     let (public_pool, first_pool, second_pool) = (*public_pool, *first_pool, *second_pool);
     assert_ne!(first_pool, second_pool);
@@ -4657,8 +4804,8 @@ fn completion_query_pools_reuse_two_slots_after_retirement() {
         backend.query_resets,
         [
             (public_pool, 0, 17),
-            (first_pool, 0, 32),
-            (second_pool, 0, 32)
+            (first_pool, 0, 64),
+            (second_pool, 0, 64)
         ]
     );
     assert!(backend.query_reads.is_empty());
@@ -4667,7 +4814,7 @@ fn completion_query_pools_reuse_two_slots_after_retirement() {
     complete(&mut device, first);
     assert_eq!(device.command_buffer_times(first), Ok([0, 10]));
     assert_eq!(device.backend().query_reads, [(first_pool, 0, 2)]);
-    assert_eq!(device.backend().query_resets[3..], [(first_pool, 0, 32)]);
+    assert_eq!(device.backend().query_resets[3..], [(first_pool, 0, 64)]);
 
     let third = submit(&mut device);
     let backend = device.backend();
@@ -4689,9 +4836,9 @@ fn completion_query_pools_reuse_two_slots_after_retirement() {
     assert_eq!(
         device.backend().query_resets[3..],
         [
-            (first_pool, 0, 32),
-            (second_pool, 0, 32),
-            (first_pool, 0, 32)
+            (first_pool, 0, 64),
+            (second_pool, 0, 64),
+            (first_pool, 0, 64)
         ]
     );
 }
@@ -4746,14 +4893,14 @@ fn failed_completion_preparation_preserves_pending_texture_uploads() {
     assert_eq!(device.commit(commands), Err(Error::OutOfMemory));
     assert_eq!(device.backend().next, created + 1);
     let pool = device.backend().query_pools[0].0;
-    assert_eq!(device.backend().query_resets, [(pool, 0, 32)]);
+    assert_eq!(device.backend().query_resets, [(pool, 0, 64)]);
     assert!(device.backend().submissions.is_empty());
 
     let commands = encode(&mut device);
     let serial = device.commit(commands).unwrap();
     assert_eq!(serial, 1);
     assert_eq!(device.backend().next, created + 1);
-    assert_eq!(device.backend().query_resets, [(pool, 0, 32)]);
+    assert_eq!(device.backend().query_resets, [(pool, 0, 64)]);
     let submitted = &device.backend().submissions[0][0].commands;
     assert!(matches!(submitted[1], Command::CopyBufferToImage { .. }));
     assert!(matches!(
@@ -4763,7 +4910,7 @@ fn failed_completion_preparation_preserves_pending_texture_uploads() {
     complete(&mut device, serial);
     assert_eq!(
         device.backend().query_resets,
-        [(pool, 0, 32), (pool, 0, 32)]
+        [(pool, 0, 64), (pool, 0, 64)]
     );
 }
 
@@ -4829,6 +4976,55 @@ fn imported_memory_stays_until_the_gpu_is_done_with_it() {
     assert!(device.backend().imports.is_empty());
     assert_eq!(device.retired(), Some(token));
     assert_eq!(device.retired(), None);
+}
+
+/// An app's no-copy bytes within a page, as Espresso's 16-byte buffers 8
+/// bytes into one, start their buffer that far into the imported pages:
+/// its `VkBuffer` at the driver's alignment below the bytes, the commands'
+/// offset and the buffer's address at them. A texture over it is refused,
+/// and the pages stay the import's until the GPU is done with them.
+#[test]
+fn no_copy_bytes_within_a_page_start_their_buffer_there() {
+    let mut device = device();
+    let token = core::num::NonZeroU64::new(13).unwrap();
+    let ranges = [stela_contracts::gate::MemoryRange {
+        address: 0x8_0000_0000,
+        bytes: 16384,
+    }];
+    let memory = device.import_memory(&ranges, token).unwrap();
+    assert_eq!(
+        device.new_imported_buffer_at(memory, 16380, 16, options(StorageMode::Shared)),
+        Err(Error::Invalid("the buffer is longer than its memory"))
+    );
+    let buffer = device
+        .new_imported_buffer_at(memory, 0x3f58, 16, options(StorageMode::Shared))
+        .unwrap();
+    let bound = device.buffer(buffer).unwrap();
+    // The fixture aligns buffers to 256 bytes and answers a placed buffer's
+    // address as its id above its offset.
+    assert_eq!((bound.offset, bound.length), (0x58, 16));
+    assert_eq!(bound.address & 0xffff_ffff, 0x3f58);
+    assert_eq!(device.buffer_memory(buffer).unwrap().1, 0x3f58);
+    assert_eq!(device.current_allocated_size(), 16384);
+
+    let mut descriptor = texture(PixelFormat::R32Float, TextureUsage::SHADER_READ);
+    descriptor.texture_type = TextureType::TextureBuffer;
+    descriptor.width = 4;
+    descriptor.height = 1;
+    descriptor.options = options(StorageMode::Shared);
+    assert_eq!(
+        device.new_texture_from_buffer(buffer, &descriptor, 0, 16),
+        Err(Error::Invalid(
+            "textures over a no-copy buffer at an address a buffer cannot start at"
+        ))
+    );
+
+    let serial = submit(&mut device);
+    device.destroy_buffer(buffer).unwrap();
+    assert_eq!(device.retired(), None);
+    complete(&mut device, serial);
+    assert_eq!(device.current_allocated_size(), 0);
+    assert_eq!(device.retired(), Some(token));
 }
 
 #[test]
@@ -5718,6 +5914,137 @@ fn a_submission_the_driver_refuses_fails_only_its_command_buffer() {
     let next = device.commit_for(1, commands).unwrap();
     device.backend().finish();
     assert_eq!(device.poll(), Ok(next));
+}
+
+#[test]
+fn an_unsignaled_oom_submission_fails_only_its_command_buffer() {
+    let mut device = device_on(MockBackend::new());
+    let event = device.new_event().unwrap();
+    let semaphore = device.event_semaphore(event).unwrap();
+    // ANV's execbuf returns OOM without making the submission's signals.
+    device.backend().submit_error = Some(Error::OutOfMemory);
+    let mut commands = device.new_command_buffer();
+    commands
+        .encode_signal_event(&mut device.resolver(), semaphore, 3)
+        .unwrap();
+    assert_eq!(device.commit_for(1, commands), Err(Error::OutOfMemory));
+    let serial = device.submitted_serial();
+    assert!(!device.is_lost(), "an allocation failure is not a loss");
+    assert!(
+        !device.backend().promised.contains_key(&semaphore.0),
+        "ANV made no signal the mock could finish"
+    );
+    assert_eq!(
+        device.signaled_value(event),
+        Ok(3),
+        "its event is reached without a driver signal"
+    );
+    assert_eq!(device.submit_failed_for(1), serial);
+    assert_eq!(device.poll(), Ok(serial), "its completion ends locally");
+    assert_eq!(
+        device.take_submit_failure(1, serial),
+        Some(Error::OutOfMemory)
+    );
+    assert_eq!(device.take_submit_failure(1, serial), None, "answered once");
+    // The device goes on.
+    let next = device.commit_for(1, device.new_command_buffer()).unwrap();
+    device.backend().finish();
+    assert_eq!(device.poll(), Ok(next));
+}
+
+#[test]
+fn an_oom_after_earlier_segments_submitted_keeps_the_flight_pinned() {
+    use EventStep::{Signal, Wait};
+    let mut device = device_on(MockBackend::new());
+    let (ids, e) = new_events(&mut device, 2);
+    // Its first segment reaches the GPU; the wait holds the rest.
+    let serial = commit_events(
+        &mut device,
+        &e,
+        [1, 1],
+        &[Signal(1, 1), Wait(0, 1), Signal(1, 2)],
+    );
+    assert_eq!(device.backend().submissions.len(), 1);
+    assert_eq!(device.freeable(), serial - 1);
+    // Releasing the wait submits the refused tail. ANV returns OOM without
+    // signaling it, as it did in the boot that lost the i915 context.
+    device.backend().submit_error = Some(Error::OutOfMemory);
+    assert_eq!(
+        device.set_signaled_value(ids[0], 1),
+        Err(Error::OutOfMemory)
+    );
+    assert!(!device.is_lost(), "an allocation failure is not a loss");
+    assert_eq!(
+        device.freeable(),
+        serial - 1,
+        "the first segment still reads what the failed one released"
+    );
+    assert_eq!(device.submit_failed_for(1), serial);
+    assert_eq!(
+        device.backend().submissions.len(),
+        1,
+        "the refused tail never reached the GPU"
+    );
+    device.backend().submit_error = None;
+    device.backend().finish();
+    assert_eq!(device.poll(), Ok(serial), "the submitted part completes");
+    assert_eq!(device.freeable(), serial, "only now may it be freed");
+    assert_eq!(
+        device.signaled_value(ids[1]),
+        Ok(2),
+        "waiters on the failed command buffer still wake"
+    );
+    assert_eq!(
+        device.take_submit_failure(1, serial),
+        Some(Error::OutOfMemory)
+    );
+}
+
+#[test]
+fn a_refused_tail_signal_reaches_the_gpu_when_its_flight_completes() {
+    use EventStep::{Signal, Wait};
+    let mut device = device_on(MockBackend::new());
+    let (ids, e) = new_events(&mut device, 2);
+    // One segment reaches the GPU, then the tail waiting on e0 is refused.
+    let serial = commit_events(
+        &mut device,
+        &e,
+        [1, 1],
+        &[Signal(1, 1), Wait(0, 1), Signal(1, 2)],
+    );
+    assert_eq!(device.backend().submissions.len(), 1);
+    device.backend().submit_error = Some(Error::OutOfMemory);
+    assert_eq!(
+        device.set_signaled_value(ids[0], 1),
+        Err(Error::OutOfMemory)
+    );
+    // ANV made no signal for the refused tail, so a later GPU wait still
+    // needs one when this flight really completes.
+    assert_eq!(device.backend().promised.get(&e[1].0), Some(&1));
+    assert_eq!(
+        device.backend().semaphores.get(&e[1].0),
+        Some(&0),
+        "the first segment has not completed yet"
+    );
+    let waiting = commit_events(&mut device, &e, [1, 1], &[Wait(1, 2)]);
+    assert!(
+        device.backend().unpromised.contains(&(e[1], 2)),
+        "the wait has no driver signal yet"
+    );
+    assert_eq!(device.backend().semaphores.get(&e[1].0), Some(&0));
+    device.backend().finish();
+    assert_eq!(device.poll(), Ok(waiting));
+    assert_eq!(
+        device.backend().semaphores.get(&e[1].0),
+        Some(&2),
+        "Stela made the signal ANV never made"
+    );
+    assert_eq!(device.signaled_value(ids[1]), Ok(2));
+    assert_eq!(device.poll(), Ok(waiting));
+    assert_eq!(
+        device.take_submit_failure(1, serial),
+        Some(Error::OutOfMemory)
+    );
 }
 
 #[test]

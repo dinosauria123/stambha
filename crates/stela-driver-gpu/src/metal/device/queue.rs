@@ -88,8 +88,12 @@ const COMPLETION_QUERIES: u32 = PASS_MARKS + 2;
 
 /// Marks a command buffer's timestamps make where the GPU already waits:
 /// after each pass and before each barrier that follows dispatches, so the
-/// platform's report can say which part of a slow one took the time.
-const PASS_MARKS: u32 = 30;
+/// platform's report can say which part of a slow one took the time, and a
+/// lost device's fault dump which part never ended
+/// ([`Device::unfinished_progress`]). WindowServer's Liquid Glass frames
+/// run past 30 passes: with 30 marks, dev64's slowest spans were the 31st,
+/// everything after the 30th pass.
+const PASS_MARKS: u32 = 62;
 
 /// Completed command buffers whose GPU times are kept.
 pub(super) const TIMES_KEPT: usize = 1024;
@@ -152,6 +156,10 @@ struct InFlight {
     /// The event values its submitted segments signal, reached once it is
     /// done.
     signals: Vec<(Semaphore, u64)>,
+    /// A submission was refused after earlier segments ran: when this flight
+    /// truly completes, Stela must make its signals too, because the driver
+    /// never did.
+    refused: bool,
     /// Every value its submissions signal, completion's included: the
     /// driver names a submission it refused by one of them.
     named: Vec<(Semaphore, u64)>,
@@ -240,6 +248,25 @@ impl Marks {
     }
 }
 
+/// The flight's state before one submission was tried. ANV can refuse a
+/// submission after earlier segments of the same command buffer reached the
+/// GPU; restoring this keeps those segments in flight instead of freeing what
+/// they still read. It is not a snapshot of every queue field: `promised`
+/// event values are kept so waiters still wake, and `late_value` is only
+/// advanced.
+#[derive(Clone, Copy, Debug)]
+struct SubmissionState {
+    key: u64,
+    serial: u64,
+    /// The submission calls and segments already counted for this flight.
+    submits: u64,
+    segments: u64,
+    track: Track,
+    /// How many signals in the flight named work that really reached the GPU.
+    named: usize,
+    timeline_serial: u64,
+}
+
 /// What one span between marks drew: the last pass's extent, its draws and
 /// dispatches, and the most vertices times instances of one direct draw;
 /// for the profile, its kind of work, the last pass's first attachment and
@@ -257,6 +284,9 @@ struct SpanShape {
     groups: u64,
     /// The last pass's note, zero for none.
     note: u32,
+    /// Its indirect draws and dispatches, whose counts the GPU reads, and
+    /// executions of indirect command buffers.
+    indirect: u32,
 }
 
 impl SpanShape {
@@ -297,10 +327,13 @@ impl SpanShape {
                     .largest
                     .max(u64::from(*count) * u64::from(*instance_count));
             }
+            Command::DrawMeshTasks(_) => self.draws += 1,
             Command::DrawIndirect { .. }
             | Command::DrawIndexedIndirect { .. }
-            | Command::DrawMeshTasks(_)
-            | Command::DrawMeshTasksIndirect { .. } => self.draws += 1,
+            | Command::DrawMeshTasksIndirect { .. } => {
+                self.draws += 1;
+                self.indirect += 1;
+            }
             Command::Dispatch(groups) => {
                 self.dispatches += 1;
                 self.groups += groups
@@ -308,9 +341,31 @@ impl SpanShape {
                     .map(|&count| u64::from(count))
                     .product::<u64>();
             }
-            Command::DispatchIndirect { .. } => self.dispatches += 1,
+            Command::DispatchIndirect { .. } => {
+                self.dispatches += 1;
+                self.indirect += 1;
+            }
+            // An indirect command buffer's commands, which the GPU
+            // generates from what it reads.
+            Command::ExecuteGeneratedCommands(_) => self.indirect += 1,
             _ => {}
         }
+    }
+
+    /// [`Self::describe`] with what a hang report also names: its kind of
+    /// work, indirect draws and dispatches, and direct workgroups.
+    fn hang_detail(&self) -> String {
+        format!(
+            "[{:?} {}x{} draws={} dispatches={} largest={} indirect={} groups={}]",
+            self.kind,
+            self.extent[0],
+            self.extent[1],
+            self.draws,
+            self.dispatches,
+            self.largest,
+            self.indirect,
+            self.groups
+        )
     }
 
     /// `[WxH draws=… dispatches=… largest=…]`, which the report shows after
@@ -432,6 +487,24 @@ pub(super) struct Queue {
 impl Queue {
     pub(super) fn in_flight_count(&self) -> usize {
         self.in_flight.len()
+    }
+
+    /// The newest serial the GPU was given whole on the queue's timeline
+    /// and has not been seen to finish, when one holds upload chunks or
+    /// `deferred` says released objects wait: what a device out of memory
+    /// waits for ([`super::reclaim`]). Held work, and work whose rest waits
+    /// for an event, is left out: no wait the device makes ends it.
+    pub(super) fn retiring_serial(&self, deferred: bool) -> Option<u64> {
+        let running = self
+            .in_flight
+            .iter()
+            .filter(|flight| flight.track == Track::Timeline);
+        let holds = deferred
+            || self
+                .in_flight
+                .iter()
+                .any(|flight| flight.track == Track::Timeline && !flight.chunks.is_empty());
+        running.map(|flight| flight.serial).max().filter(|_| holds)
     }
 
     /// Whether a command buffer in flight may read what `release` frees,
@@ -711,6 +784,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 if !texture
                     .usage
                     .contains(crate::metal::abi::TextureUsage::RENDER_TARGET)
+                {
+                    continue;
+                }
+                // A multisampled attachment has no storage views where the
+                // reads reach single-sample attachments alone, and no
+                // pipeline of the pass reads it.
+                if texture.texture_type.is_multisample()
+                    && !self.capabilities.framebuffer_reads_at(texture.sample_count)
                 {
                     continue;
                 }
@@ -1046,6 +1127,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             carried,
             signals: Vec::new(),
             named: Vec::new(),
+            refused: false,
         });
         if held.as_mut_slice().iter().any(|held| {
             held.segments
@@ -1056,10 +1138,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         held.enqueue(&mut self.queue.held);
         self.backend.take_split();
-        // The uploads' submission marks the command buffer started; a
-        // failed one never signals, so the loss is recorded.
+        // The uploads' submission marks the command buffer started. A
+        // refused one is settled with its command buffer, and only a
+        // driver-reported loss loses the device.
         let advanced = match leading {
-            Some(leading) => self.submit_held(leading).inspect_err(|_| self.lost = true),
+            Some(leading) => self.submit_and_settle(leading),
             None => Ok(()),
         }
         .and_then(|()| self.advance());
@@ -1407,8 +1490,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     mappings,
                 }
             };
-            // A failed submission never signals; record the loss so waits end.
-            self.submit_held(held).inspect_err(|_| self.lost = true)?;
+            // A refused submission is settled with its command buffer so
+            // waits end; only a driver-reported loss loses the device.
+            self.submit_and_settle(held)?;
             // What it signals may have readied work passed over.
             if !blocked.is_empty() {
                 blocked.clear();
@@ -1565,6 +1649,104 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             flight.signals.extend(signals);
         }
         Ok(())
+    }
+
+    /// Submits `held`, settling a refusal with just its command buffer.
+    /// Drivers with a submit thread name a refused submission by its signals
+    /// and still make them; ANV returns an allocation failure from execbuf
+    /// without either, so the waits would otherwise never end. A driver that
+    /// reports actual loss still loses the device.
+    fn submit_and_settle(&mut self, held: Held) -> Result<()> {
+        let state = self.submission_state(&held);
+        match self.submit_held(held) {
+            Ok(()) => Ok(()),
+            Err(error) if error == Error::DeviceLost => {
+                self.lost = true;
+                Err(error)
+            }
+            Err(error) => {
+                self.refuse_submission(state, error);
+                Err(error)
+            }
+        }
+    }
+
+    /// The flight's counts, completion and named signals before `held` is
+    /// submitted. A refused submission must undo only its own changes: an
+    /// earlier segment of the same command buffer may still be running.
+    fn submission_state(&self, held: &Held) -> SubmissionState {
+        let (submits, segments, track, named) = self
+            .queue
+            .in_flight
+            .iter()
+            .find(|flight| flight.key == held.key && flight.serial == held.serial)
+            .map_or((0, 0, Track::Held, 0), |flight| {
+                (
+                    flight.submits,
+                    flight.segments,
+                    flight.track,
+                    flight.named.len(),
+                )
+            });
+        SubmissionState {
+            key: held.key,
+            serial: held.serial,
+            submits,
+            segments,
+            track,
+            named,
+            timeline_serial: self.queue.timeline_serial,
+        }
+    }
+
+    /// Settles a submission that did not reach the GPU and keeps the device:
+    /// the rest of its held segments are dropped and its failure is kept for
+    /// `CommandFailure`. With no earlier segment submitted, nothing is running
+    /// and its event signals are reached here. Otherwise the command buffer
+    /// stays in flight until the submitted part completes, so freeing what it
+    /// reads cannot cause a GPU MMU fault.
+    fn refuse_submission(&mut self, state: SubmissionState, error: Error) {
+        let mut signals = Vec::new();
+        let prior = state.submits > 0;
+        if let Some(flight) = self
+            .queue
+            .in_flight
+            .iter_mut()
+            .find(|flight| flight.key == state.key && flight.serial == state.serial)
+        {
+            flight.submits = state.submits;
+            flight.segments = state.segments;
+            flight.named.truncate(state.named);
+            if prior {
+                // The submitted part ends at its late signal; completion
+                // then reaches the refused part's local signals too. ANV
+                // made none of them, so the driver must be told to signal
+                // them when that completion arrives.
+                flight.refused = true;
+                flight.track = match state.track {
+                    Track::Started(value) => Track::Late(value),
+                    track => track,
+                };
+            } else {
+                signals = core::mem::take(&mut flight.signals);
+                flight.track = Track::Done;
+            }
+        }
+        self.queue.timeline_serial = state.timeline_serial;
+        for (semaphore, value) in signals {
+            self.note_reached_event(semaphore, value);
+        }
+        self.queue
+            .held
+            .retain(|held| held.key != state.key || held.serial != state.serial);
+        if !self
+            .queue
+            .refused
+            .iter()
+            .any(|&(refused, at, ..)| refused == state.key && at == state.serial)
+        {
+            self.queue.refused.push((state.key, state.serial, error, 0));
+        }
     }
 
     /// Makes held segments' binds, reading indirect regions from the copies
@@ -1781,6 +1963,59 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             }
         }
         (serials, pipelines)
+    }
+
+    /// How far each of the first [`fault_dump::MAX_PROGRESS`] submitted,
+    /// unfinished command buffers with timestamps got, by serial: the span
+    /// whose start the GPU wrote and whose end it did not, read without
+    /// waiting from the pool's memory, which a lost device keeps.
+    ///
+    /// [`fault_dump::MAX_PROGRESS`]: crate::metal::fault_dump::MAX_PROGRESS
+    pub(super) fn unfinished_progress(&mut self) -> Vec<(u64, crate::metal::fault_dump::Progress)> {
+        use crate::metal::fault_dump::{MAX_PROGRESS, Progress};
+        let mut progress = Vec::new();
+        let unfinished = self
+            .queue
+            .in_flight
+            .iter()
+            .filter(|flight| !matches!(flight.track, Track::Held | Track::Done));
+        for flight in unfinished.take(MAX_PROGRESS) {
+            let Some((pool, marks)) = &flight.times else {
+                continue;
+            };
+            let count = marks.spans.len();
+            let mut stamps = alloc::vec![None; count + 1];
+            let found = match self.backend.query_progress(*pool, 0, &mut stamps) {
+                Err(error) => Progress::Unreadable(format!("{error:?}")),
+                Ok(()) => match stamps.iter().take_while(|stamp| stamp.is_some()).count() {
+                    0 => Progress::NotStarted,
+                    written if written > count => Progress::Ended { count },
+                    written => {
+                        let index = written - 1;
+                        let pipelines = marks.spans[index]
+                            .iter()
+                            .filter_map(|&bound| flight.pipelines.get(usize::from(bound)))
+                            .map(|&pipeline| {
+                                let label = match pipeline {
+                                    BoundPipeline::Render(id) => format!("render {id}"),
+                                    BoundPipeline::Compute(id) => format!("compute {id}"),
+                                };
+                                let entries = self.pipelines.entries(pipeline).unwrap_or_default();
+                                format!("{label} ({})", super::gpu_times::names(entries))
+                            })
+                            .collect();
+                        Progress::Stopped {
+                            index,
+                            count,
+                            shape: marks.shapes[index].hang_detail(),
+                            pipelines,
+                        }
+                    }
+                },
+            };
+            progress.push((flight.serial, found));
+        }
+        progress
     }
 
     /// Submits ready held work, retires completed command buffers and
@@ -2029,12 +2264,19 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             _ => 0,
         };
         let mut reached_events = Vec::new();
+        let mut refused_signals = Vec::new();
         let mut done = Vec::new();
         for flight in &mut self.queue.in_flight {
             match flight.track {
                 Track::Timeline if flight.serial <= timeline => flight.track = Track::Done,
                 Track::Late(value) if value <= late => flight.track = Track::Done,
                 _ => continue,
+            }
+            // A refused tail's signals were promised, but ANV never made
+            // them. Make them now, before a later submission's GPU wait
+            // could outlive this flight, then reach the local events too.
+            if flight.refused {
+                refused_signals.extend(flight.signals.iter().copied());
             }
             // What it signaled is reached: an event read needs no query.
             reached_events.append(&mut flight.signals);
@@ -2043,6 +2285,21 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 flight.serial,
                 core::mem::take(&mut flight.named),
             ));
+        }
+        for (semaphore, value) in refused_signals {
+            // A destroyed event's semaphore has no promise and may already
+            // have been handed to a new event; do not signal that.
+            if !self
+                .queue
+                .promised
+                .iter()
+                .any(|&(promised, _)| promised == semaphore)
+            {
+                continue;
+            }
+            self.backend
+                .signal_semaphore(semaphore, value)
+                .inspect_err(|error| self.lost |= lost(error))?;
         }
         for (semaphore, value) in reached_events {
             self.note_reached_event(semaphore, value);

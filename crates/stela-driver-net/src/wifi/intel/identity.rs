@@ -148,6 +148,17 @@ impl Platform {
     }
 }
 
+/// Whether `device` is a CNVi Wi-Fi function whose bring-up takes PR #48's
+/// steps: rqffael's AX211 on 8086:51f1, which stopped at APM's link bits
+/// (`Power(Rejected { register: 256, mask: 8388608 })`). Its link bits are
+/// set without reading them back, its BIOS tables are read at probe, attach
+/// waits for its NVM address, setup goes on past AX200's, and the country
+/// and link steps after it take that PR's changes. Every other device keeps
+/// the path it had.
+pub const fn cnvi_bring_up(device: u16) -> bool {
+    matches!(device, 0x51f1)
+}
+
 /// `bisr_workaround`, set for the standalone AX200 alone.
 pub const fn bisr_workaround(device: u16) -> bool {
     device == AX200
@@ -258,6 +269,8 @@ pub struct Profile {
     firmware: &'static str,
     pnvm: Option<&'static str>,
     scu_force_active: bool,
+    /// [`cnvi_bring_up`] of the device.
+    cnvi_bring_up: bool,
 }
 
 /// The system vendors `dmi_force_scu_active_approved_list` names.
@@ -363,7 +376,19 @@ impl Profile {
             firmware,
             pnvm,
             scu_force_active: false,
+            cnvi_bring_up: cnvi_bring_up(observed.device),
         })
+    }
+
+    /// Whether this function takes PR #48's CNVi bring-up ([`cnvi_bring_up`]).
+    pub fn cnvi_bring_up(&self) -> bool {
+        self.cnvi_bring_up
+    }
+    /// This profile as a CNVi bring-up's, for a model of another device.
+    #[cfg(test)]
+    pub(crate) fn assume_cnvi_bring_up(mut self) -> Self {
+        self.cnvi_bring_up = true;
+        self
     }
 
     /// The SMBIOS system vendor, whose substring `dmi_check_system` matches
@@ -1123,5 +1148,30 @@ mod tests {
         assert!(
             matches!(stage(&different,&catalog),Err(StageError::Resource {error,..}) if error.kind==resources::ErrorKind::WrongTarget)
         );
+    }
+
+    /// PR #48's bring-up is rqffael's AX211 on 8086:51f1 alone: every other
+    /// AX211, AX201, AX210 and AX200 keeps the path it had.
+    #[test]
+    fn only_the_51f1_cnvi_takes_the_pr_48_bring_up() {
+        let ax211 = Profile::select(integrated(0x51f1, 0x370, RF_GF, 0x0090)).unwrap();
+        assert!(ax211.cnvi_bring_up());
+        for observed in [
+            integrated(0x51f0, 0x370, RF_GF, 0x0090),
+            integrated(0x7af0, 0x370, RF_GF, 0x0090),
+            integrated(0x7a70, 0x370, RF_GF, 0x0090),
+            integrated(0x06f0, 0x331, RF_HR2, 0x0070),
+            observed(AX200),
+        ] {
+            assert!(
+                !Profile::select(observed).unwrap().cnvi_bring_up(),
+                "{observed:?}"
+            );
+        }
+        for device in [
+            0x2723, 0x2725, 0x272b, 0x51f0, 0x54f0, 0x7af0, 0x7a70, 0x7e40, 0xa840,
+        ] {
+            assert!(!cnvi_bring_up(device), "{device:#x}");
+        }
     }
 }

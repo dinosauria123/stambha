@@ -117,6 +117,24 @@ pub enum LinkError {
 /// and up to 5-7 s at 2.5G/5G/10GBASE-T, with margin.
 pub const WIRED_CARRIER_WAIT_US: u64 = 10_000_000;
 
+/// What a Wi-Fi link's attempt to join came to, for the boot's record of
+/// it (`stela_boot_core::wifi_prompt`). The network's name stays in memory:
+/// the boot logs only where the network is set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Join {
+    Joined {
+        ssid: alloc::vec::Vec<u8>,
+    },
+    /// The handshake failed or timed out: the password may be wrong.
+    WrongPassword {
+        ssid: alloc::vec::Vec<u8>,
+    },
+    /// No scan found the preferred network, nor any saved one.
+    NotInRange {
+        ssid: alloc::vec::Vec<u8>,
+    },
+}
+
 /// A raw Ethernet II link: whole frames without the FCS.
 pub trait Link {
     /// The adapter's station address, which the stack sends from.
@@ -127,9 +145,9 @@ pub trait Link {
     }
     /// How long after its start the link may take to report carrier before
     /// a missing one means no cable or no network. The default is a wired
-    /// PHY's, and every link here keeps it but the RTL8852CE station, whose
-    /// radio waits [`wifi::realtek::ax::WIFI_CARRIER_WAIT_US`] for a scan,
-    /// an SAE exchange and the 4-way handshake, through its keeper.
+    /// PHY's; a Wi-Fi station's keeper waits for its scan, join and
+    /// handshake, and the RTL8852CE station's radio names its own wait,
+    /// [`wifi::realtek::ax::WIFI_CARRIER_WAIT_US`], which its keeper keeps.
     fn carrier_wait_us(&self) -> u64 {
         WIRED_CARRIER_WAIT_US
     }
@@ -175,6 +193,38 @@ pub trait Link {
     /// where the driver keeps no such state.
     fn diagnostic(&mut self) -> Option<String> {
         None
+    }
+    /// The slowest named step of the link's own polling since the last
+    /// call, and the µs it took, where the driver times its steps (a Wi-Fi
+    /// connection keeper's scan, join, configuration, keys); None
+    /// elsewhere. A host service turn that ran long names it.
+    fn slowest_step(&mut self) -> Option<(&'static str, u64)> {
+        None
+    }
+    /// The next one-time diagnostic the adapter wants logged while it runs,
+    /// such as an operation it declines or a connection attempt that
+    /// failed; each is given once, and none is an error. Problems found
+    /// while attaching stay with the probe's warnings.
+    fn take_diagnostic(&mut self) -> Option<String> {
+        None
+    }
+    /// The newest change in what a Wi-Fi link's join came to, given once
+    /// per change; None for a wired link and between changes.
+    fn take_join(&mut self) -> Option<Join> {
+        None
+    }
+    /// Whether [`Self::adopt_station`] can work on this adapter, known
+    /// without touching it: a wired adapter whose driver writes its station
+    /// address registers, as Linux's `ndo_set_mac_address` does.
+    fn adopts_station(&self) -> bool {
+        false
+    }
+    /// Receive frames sent to `mac` from now on, in place of the adapter's
+    /// own address, and send from it ([`Self::mac`]): whether it did. The
+    /// guest network moves macOS, whose address is the first adapter's, to
+    /// another adapter so.
+    fn adopt_station(&mut self, _mac: Mac) -> bool {
+        false
     }
 }
 

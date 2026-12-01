@@ -82,6 +82,28 @@ pub enum Error {
     DuplicateLid,
     Laptop,
     DuplicateLaptop,
+    HybridScanout,
+    DuplicateHybridScanout,
+    AsusMode,
+    DuplicateAsusMode,
+    TlbiKeep,
+    DuplicateTlbiKeep,
+    ShareAliases,
+    DuplicateShareAliases,
+    DuplicateTlbiVerifyCheck,
+    HostCore,
+    DuplicateHostCore,
+    GpuAspm,
+    DuplicateGpuAspm,
+    Tier2,
+    DuplicateTier2,
+    Tier2CheckOff,
+    PackPreload,
+    DuplicatePackPreload,
+    HostCursor,
+    DuplicateHostCursor,
+    I915Guc,
+    DuplicateI915Guc,
     DuplicateAudioHpet,
     DuplicateNativePciIoapic,
     MissingAudioMode,
@@ -117,6 +139,8 @@ pub enum Error {
     DuplicateNativeBootstrap,
     AmxNative,
     DuplicateAmxNative,
+    DuplicateHle,
+    HleId,
     Constraint(Constraint),
     Target {
         argument: TargetArgument,
@@ -155,6 +179,7 @@ pub enum Constraint {
     NativePciIoapicExclusive,
     LidSleepDependency,
     TrackpadDependency,
+    CoreTrial,
 }
 impl Error {
     /// The established stela.cfg diagnostic at presentation-only callers.
@@ -229,6 +254,28 @@ impl Error {
             Self::DuplicateLid => "duplicate --lid",
             Self::Laptop => "--laptop takes auto or off",
             Self::DuplicateLaptop => "duplicate --laptop",
+            Self::HybridScanout => "--hybrid-scanout takes on or off",
+            Self::DuplicateHybridScanout => "duplicate --hybrid-scanout",
+            Self::AsusMode => "--asus-mode takes performance, turbo, silent or off",
+            Self::DuplicateAsusMode => "duplicate --asus-mode",
+            Self::TlbiKeep => "--tlbi-keep takes on or off",
+            Self::DuplicateTlbiKeep => "duplicate --tlbi-keep",
+            Self::ShareAliases => "--share-aliases takes on or off",
+            Self::DuplicateShareAliases => "duplicate --share-aliases",
+            Self::DuplicateTlbiVerifyCheck => "duplicate --tlbi-verify-check",
+            Self::HostCore => "--host-core takes on or off",
+            Self::DuplicateHostCore => "duplicate --host-core",
+            Self::GpuAspm => "--gpu-aspm takes off or firmware",
+            Self::DuplicateGpuAspm => "duplicate --gpu-aspm",
+            Self::Tier2 => "--tier2 takes on or off",
+            Self::DuplicateTier2 => "duplicate --tier2",
+            Self::Tier2CheckOff => "--tier2-check runs tier 2, which --tier2 off turns off",
+            Self::PackPreload => "--pack-preload takes on or off",
+            Self::DuplicatePackPreload => "duplicate --pack-preload",
+            Self::HostCursor => "--host-cursor takes on or off",
+            Self::DuplicateHostCursor => "duplicate --host-cursor",
+            Self::I915Guc => "--i915-guc takes auto, off or on",
+            Self::DuplicateI915Guc => "duplicate --i915-guc",
             Self::DuplicateAudioHpet => "duplicate audio HPET handoff",
             Self::DuplicateNativePciIoapic => "duplicate native PCI IOAPIC handoff",
             Self::MissingAudioMode => "missing audio check mode",
@@ -268,6 +315,10 @@ impl Error {
                 "--amx-native takes on, off, or off: and AMX register operations such as fma32,vecfp"
             }
             Self::DuplicateAmxNative => "duplicate --amx-native",
+            Self::DuplicateHle => "--hle and --hle-off each occur once",
+            Self::HleId => {
+                "--hle-off needs distinct routines separated by commas: memmove, bzero, memset, memcmp or strlen"
+            }
             Self::Constraint(rule) => rule.message(),
             Self::Target { source, .. } | Self::Guid { source, .. } => source,
             Self::BootCommandOrigin { source, .. } => source,
@@ -315,6 +366,11 @@ impl Constraint {
             Self::LidSleepDependency => "--lid-sleep requires --lid method",
             Self::TrackpadDependency => {
                 "--trackpad needs --input: the trackpad sits on the native keyboard and pointer's hub"
+            }
+            Self::CoreTrial => {
+                "--core-trial writes nothing: it needs --bundle, --storage-ram and --native-cores, and \
+                 refuses --storage, --nor, --preboot, --install, --restore-study, --external-disks, \
+                 --usb-storage and --wifi, each of which can write a disk"
             }
         }
     }

@@ -421,7 +421,8 @@ fn report(reason: &str) {
     }
 }
 
-/// A lost device's reopen failed since the pump last looked ([`report`]).
+/// A lost device's reopen failed, or a kernel driver said its GPU stopped
+/// answering, since the pump last looked ([`report`], [`driver_line`]).
 static LOSS_DUE: AtomicBool = AtomicBool::new(false);
 
 /// The kernel drivers' lines that a GPU stopped answering, each GPU's
@@ -433,9 +434,13 @@ static SILENT: SilentLines<4, 320> = SilentLines::new();
 static FAULTS: FaultLines<12, 320> = FaultLines::new();
 
 /// A line a kernel driver printed: one that says its GPU stopped answering
-/// is kept for [`watch_losses`], one of a GPU fault for the fault dump.
+/// is kept for [`watch_losses`], which the next pump runs (no reopen can
+/// work after it, and none may be tried while a client holds objects of the
+/// lost device), one of a GPU fault for the fault dump.
 pub(in crate::engine) fn driver_line(line: &str) {
-    SILENT.observe(line);
+    if SILENT.observe(line) {
+        LOSS_DUE.store(true, Ordering::Release);
+    }
     FAULTS.observe(line);
     // What the port above reads when its GPU went silent or came back.
     if let Some(event) = gpu_loss::link_event(line)
@@ -451,12 +456,15 @@ pub(in crate::engine) fn driver_line(line: &str) {
 }
 
 /// End the boot once no GPU can serve macOS again: every GPU that serves
-/// Metal is lost and did not reopen ([`gpu_loss::verdict`]). Until then each
-/// new WindowServer is refused and dies, on a frozen screen. The stop is
-/// the one a boot without a GPU makes, with which GPU was lost and what
-/// its driver said of it. A reopen that gives a device changes nothing.
-/// Each look follows a reopen that failed, so a GPU whose driver said
-/// nothing is judged by reopens tried across its reset's time.
+/// Metal is lost and did not reopen, or its driver said it stopped
+/// answering ([`gpu_loss::verdict`]). Until then each new WindowServer is
+/// refused and dies, on a frozen screen. The stop is the one a boot without
+/// a GPU makes, with which GPU was lost and what its driver said of it. A
+/// reopen that gives a device changes nothing. A look follows a reopen that
+/// failed, so a GPU whose driver said nothing is judged by reopens tried
+/// across its reset's time, or a driver's line that its GPU stopped
+/// answering; until such a GPU's device is lost too, as its first work that
+/// fails makes it, each pump looks again.
 pub(super) fn watch_losses() {
     if !LOSS_DUE.swap(false, Ordering::AcqRel) {
         return;
@@ -490,6 +498,9 @@ pub(super) fn watch_losses() {
         .collect();
     if let Some(reason) = gpu_loss::verdict(&gpus) {
         output::fatal(reason);
+    }
+    if gpus.iter().any(|gpu| gpu.silent.is_some() && !gpu.lost) {
+        LOSS_DUE.store(true, Ordering::Release);
     }
 }
 
@@ -839,7 +850,7 @@ fn report_memory(service: &Shared) {
     let mib = |bytes: u64| bytes >> 20;
     let device = memory.device;
     output::arguments(format_args!(
-        "GPU MEMORY allocated={}M deferred={}/{}M pinned={}/{}M/{}M in_flight={} completed={}/{} recycled={}/{}M reused={}/{} heap_nils={}/{} blocks={}/{}M placed={}/{}M own={} chunks={}/{}M oom={} dropped={}/{} connections={}",
+        "GPU MEMORY allocated={}M deferred={}/{}M pinned={}/{}M/{}M in_flight={} completed={}/{} recycled={}/{}M reused={}/{} heap_nils={}/{} heap_cleared={} blocks={}/{}M placed={}/{}M own={} chunks={}/{}M oom={} dropped={}/{} lost_devices=retiring:{}/kept:{}/{}M connections={}",
         mib(device.allocated),
         device.deferred,
         mib(device.deferred_bytes),
@@ -855,6 +866,7 @@ fn report_memory(service: &Shared) {
         device.recycled.hits + device.recycled.misses,
         device.heap_refusals.full,
         device.heap_refusals.fragmented,
+        device.heap_clears,
         device.blocks.blocks,
         mib(device.blocks.block_bytes),
         device.blocks.placed,
@@ -865,6 +877,9 @@ fn report_memory(service: &Shared) {
         device.out_of_memory,
         memory.dropped.command_buffers,
         memory.dropped.out_of_memory,
+        memory.lost.retiring,
+        memory.lost.kept,
+        mib(memory.lost.kept_bytes),
         memory.connections.len(),
     ));
     memory
@@ -1252,7 +1267,7 @@ fn service(
     let service = unsafe {
         open(
             loader,
-            Box::new(Exporter),
+            || Box::new(Exporter) as Box<dyn MemoryExporter>,
             compiler,
             gpu,
             DeviceEpoch::from_registered(NonZeroU64::MIN),
@@ -1422,7 +1437,8 @@ pub(super) fn served_index(index: usize) -> bool {
 static FILES_KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the bound GPU at `index` keeps a file of a Metal service that
-/// did not open: its driver's reset during the first submission held it.
+/// did not open: its driver's reset during the first submission held it,
+/// or the service opened in no Apple GPU family and was left unused.
 pub(super) fn file_kept(index: usize) -> bool {
     index >= 64 || FILES_KEPT.load(Ordering::Relaxed) & (1 << index) != 0
 }
@@ -1607,6 +1623,23 @@ fn open_gpu(gpu: &Installed, index: usize, bound: &Bound) -> Result<Arc<Shared>,
                     bound.name
                 ));
             }
+            if let Some(note) = service.family_note() {
+                output::arguments(format_args!("GPU {}: {note}\n", bound.name));
+            }
+            // On a Metal device in no Apple GPU family Core Animation draws
+            // no desktop, a black screen under the cursor, and the window
+            // server ends at its first framebuffer read: the device is left
+            // unused, as AMD's GFX8 is (`amd_metal::NO_APPLE_FAMILY`), and
+            // macOS draws with the CPU. The service is kept unreleased with
+            // its driver's file open ([`file_kept`]), as after a reset.
+            if let Some(refusal) = service.no_apple_family() {
+                output::arguments(format_args!("GPU {}: {refusal}\n", bound.name));
+                core::mem::forget(service);
+                if index < 64 {
+                    FILES_KEPT.fetch_or(1 << index, Ordering::Relaxed);
+                }
+                return Err(refusal);
+            }
             // Without a second stack, every compilation stays in its turn.
             service.set_wait_bound(gpu.tsc_hz / 1000 * WAIT_BOUND_MILLIS);
             service.set_look_budget(gpu.tsc_hz / 1_000_000 * LOOK_MICROS);
@@ -1714,6 +1747,19 @@ pub(super) fn service_of(name: &str) -> Option<&'static Arc<Shared>> {
     let names = unsafe { SERVICE_GPUS.load(Ordering::Acquire).as_ref() }?;
     let index = names.iter().position(|gpu| gpu == name)?;
     shared().get(index)
+}
+
+/// The first GPU other than `display` that serves Metal, with its service:
+/// the one that draws, which claims first, for a display whose own GPU runs
+/// no service (`--hybrid-scanout on`).
+pub(super) fn drawing_service(display: &str) -> Option<(&'static str, &'static Arc<Shared>)> {
+    // SAFETY: the names are published before the services and leaked.
+    let names: &'static Vec<String> = unsafe { SERVICE_GPUS.load(Ordering::Acquire).as_ref() }?;
+    names
+        .iter()
+        .zip(shared())
+        .find(|(gpu, _)| gpu.as_str() != display)
+        .map(|(gpu, service)| (gpu.as_str(), service))
 }
 
 pub(super) fn shared() -> &'static [Arc<Shared>] {

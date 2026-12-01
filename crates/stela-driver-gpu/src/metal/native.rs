@@ -94,6 +94,8 @@ pub struct Loader {
     /// driver's recovery from the hang, which may never end. Such a driver
     /// checks its first submission too ([`Self::check_first_submission`]).
     pub keep_lost: bool,
+    /// [`Driver::system_memory`].
+    pub system_memory: Option<unsafe extern "C" fn()>,
     /// The open waits for a first submission to signal before the device is
     /// served, and a device reopened after a loss serves only once one
     /// signals: a GPU whose engines do not run after the boot's reset, or
@@ -126,6 +128,13 @@ pub struct Driver {
     pub refusals: Option<Refusals>,
     /// [`Loader::keep_lost`].
     pub keep_lost: bool,
+    /// Has the driver keep every allocation of the devices it creates from
+    /// then on in system memory, which the GPU reaches as it reaches its
+    /// command buffers, for a GPU that does not see what the CPU writes
+    /// through a mapping of its own memory
+    /// ([`crate::metal::mapped_memory`]). `None` for a driver without
+    /// such a placement.
+    pub system_memory: Option<unsafe extern "C" fn()>,
     /// [`Loader::check_first_submission`].
     pub check_first_submission: bool,
     /// [`Loader::software`].
@@ -141,6 +150,7 @@ impl Driver {
             submit_thread: self.submit_thread,
             refusals: self.refusals,
             keep_lost: self.keep_lost,
+            system_memory: self.system_memory,
             check_first_submission: self.check_first_submission,
             relax,
             software: self.software,
@@ -1286,7 +1296,7 @@ impl NativeBackend {
     /// The heap's set layout, pool and set with its null descriptors, the
     /// pipeline layout and the command pool.
     fn create_layout(&mut self, family: u32) -> Result<()> {
-        let counts = HeapLayout::new(&self.snapshot.limits).counts;
+        let counts = HeapLayout::of(&self.snapshot).counts;
         let bindings = objects::heap_bindings(&counts);
         let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND
             | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
@@ -3646,6 +3656,36 @@ impl Backend for NativeBackend {
         match queried {
             Ok(()) => Ok(true),
             Err(vk::Result::NOT_READY) => Ok(false),
+            Err(error) => Err(failure(error)),
+        }
+    }
+
+    fn query_progress(
+        &mut self,
+        pool: QueryPool,
+        first: u32,
+        results: &mut [Option<u64>],
+    ) -> Result<()> {
+        // Each result followed by its availability.
+        let mut pairs = alloc::vec![[0u64; 2]; results.len()];
+        // SAFETY: the pool holds `results.len()` queries from `first`; with
+        // neither WAIT nor PARTIAL the driver writes each available result
+        // and every availability, and answers NOT_READY for the rest.
+        let queried = unsafe {
+            self.device.get_query_pool_results(
+                handle(pool.0),
+                first,
+                &mut pairs,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
+            )
+        };
+        match queried {
+            Ok(()) | Err(vk::Result::NOT_READY) => {
+                for (result, [value, available]) in results.iter_mut().zip(pairs) {
+                    *result = (available != 0).then_some(value);
+                }
+                Ok(())
+            }
             Err(error) => Err(failure(error)),
         }
     }
