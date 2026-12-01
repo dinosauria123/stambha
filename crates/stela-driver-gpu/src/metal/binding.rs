@@ -1227,6 +1227,13 @@ impl HeapLayout {
         if physical.identity.driver_id == DriverId::IntelOpenSourceMesa {
             let samplers = &mut layout.counts[HeapArray::Samplers.raw() as usize];
             *samplers = (*samplers).min(Self::ANV_MAX_SAMPLERS);
+            // hasvk on Haswell: no descriptor indexing and a binding table of
+            // 240 entries per stage, so the heap must fit it. Its update-
+            // after-bind limits still report a million images, which the
+            // layout pass cannot place.
+            if !physical.features.descriptor_indexing {
+                layout.counts = [64, 64, 16, 16, 16];
+            }
         }
         layout
     }
