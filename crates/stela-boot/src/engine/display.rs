@@ -593,7 +593,7 @@ impl Scanout for GopScanout {
     /// off, so re-apply the Linux PWM level.
     fn set_refresh(&mut self, millihertz: u32) -> Result<()> {
         self.refresh_millihertz = millihertz;
-        crate::engine::gpu::display::relight_panel();
+        crate::engine::gpu::display::request_relight();
         Ok(())
     }
 
@@ -601,7 +601,7 @@ impl Scanout for GopScanout {
     /// PWM may have been left off, so light it again.
     fn set_power(&mut self, on: bool) -> Result<()> {
         if on {
-            crate::engine::gpu::display::relight_panel();
+            crate::engine::gpu::display::request_relight();
         }
         Ok(())
     }

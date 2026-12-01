@@ -224,7 +224,7 @@ impl Scanout for KmsScanout {
                     "GPU display refused to turn its outputs on after a mode set: {error:?}\n"
                 ));
             }
-            relight_panel();
+            request_relight();
         }
         self.refresh_millihertz = millihertz;
         // The blank read before runs on the old period.
@@ -289,7 +289,7 @@ impl Scanout for KmsScanout {
             )
         })?;
         if lit {
-            relight_panel();
+            request_relight();
         }
         Ok(())
     }
@@ -337,7 +337,7 @@ impl KmsScanout {
         match display.set_power(lit) {
             Ok(()) => {
                 if lit {
-                    relight_panel();
+                    request_relight();
                 }
                 output::arguments(format_args!("GPU {name}: lid: {what}\n"));
             }
@@ -514,7 +514,7 @@ impl KmsScanout {
                             if lit { "on" } else { "off" }
                         ));
                     } else if lit {
-                        relight_panel();
+                        request_relight();
                     }
                     let (name, _) = self.waiting.swap_remove(index);
                     for (_, fd) in self.waiting.drain(..) {
@@ -652,6 +652,22 @@ pub(crate) fn relight_panel() {
         Err(error) => output::arguments(format_args!(
             "GPU panel backlight: query refused ({error})\n"
         )),
+    }
+}
+
+static RELIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Request a backlight re-apply from a DCP call. The `BACKLIGHT_RAW`
+/// operation waits for the GPU service's turn, which a guest's display call
+/// must not: the request is applied on the next GPU pump.
+pub(crate) fn request_relight() {
+    RELIGHT.store(true, Ordering::Release);
+}
+
+/// Apply a requested backlight re-apply on the GPU pump.
+pub(crate) fn apply_relight() {
+    if RELIGHT.swap(false, Ordering::AcqRel) {
+        relight_panel();
     }
 }
 

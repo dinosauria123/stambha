@@ -5407,6 +5407,9 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
         PUMPS.turn_busy.fetch_add(1, Ordering::Relaxed);
         return;
     };
+    // A DCP mode set or power-on asked for the panel's backlight back; the
+    // request is applied here, where the GPU service's turn is held.
+    display::apply_relight();
     let entered = host::rdtsc();
     let budget = gpu.tsc_after(if boot { PUMP_NS } else { WAITING_PUMP_NS });
     let mut steps = 0u32;
