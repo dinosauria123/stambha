@@ -208,7 +208,14 @@ impl Scanout for KmsScanout {
     fn set_refresh(&mut self, millihertz: u32) -> Result<()> {
         let lit = self.panel.lit();
         let Some((_, display)) = &mut self.display else {
-            return Err(refuse!("no GPU display runs the guest's mode"));
+            // No GPU output runs the guest's mode: the firmware copy path
+            // does. Accept the refresh and ask the pump to restore the
+            // panel's backlight, rather than refusing every mode set.
+            self.refresh_millihertz = millihertz;
+            if lit {
+                request_relight();
+            }
+            return Ok(());
         };
         display.set_refresh(millihertz).map_err(|error| {
             refuse!(
