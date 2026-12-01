@@ -397,7 +397,15 @@ unsafe fn with_interrupts<R>(body: impl FnOnce() -> R) -> R {
 /// the service bounds it, and each of its lines says something new; its
 /// opening is followed by the kernel's lines of the fault.
 fn trace(line: &str) {
-    output::arguments(format_args!("GPU TRACE {line}\n"));
+    // The service traces every call and pipeline step. At WindowServer's
+    // rate that is thousands of lines a second; the boot log thins them and
+    // the formatting slows the very work the guest waits on. The timing
+    // (`GPU SLOW`/`GPU PHASES`) and refusal (`GPU REFUSED`) lines stay.
+    // Set to true when a boot needs the per-call trace again.
+    const ENABLED: bool = false;
+    if ENABLED {
+        output::arguments(format_args!("GPU TRACE {line}\n"));
+    }
 }
 
 fn report(reason: &str) {

@@ -1231,10 +1231,10 @@ impl HeapLayout {
             // 240 entries per stage, so the heap must fit it. Its update-
             // after-bind limits still report a million images, which the
             // layout pass cannot place. 238 leaves the two entries the set
-            // places before these arrays, and gives WindowServer 64 samplers
-            // instead of the 16 that ran out first.
+            // places before these arrays; WindowServer asked for 60 samplers
+            // on top of 63 in use, so give it 128.
             if !physical.features.descriptor_indexing {
-                layout.counts = [64, 64, 64, 23, 23];
+                layout.counts = [64, 16, 128, 15, 15];
             }
         }
         layout
