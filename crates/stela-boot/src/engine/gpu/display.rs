@@ -647,12 +647,14 @@ pub(in crate::engine) fn request_brightness(event: u32) {
 /// though the connector still shows the picture; the boot set it to its
 /// maximum, and the guest's `setBrightnessCorrection(1.0)` asks for that too.
 pub(crate) fn relight_panel() {
-    // The GPU pump is the host's owner and task: use the host's own backlight
-    // device directly. The guest's submit would wait for the pump itself.
-    match unsafe { stela_drivers::gpu::drm::backlight_info() } {
+    // Route the power request through the guest/client operation, as the
+    // brightness already is: its handler runs in a Linux task, where
+    // stela_linux_current() is valid. Calling the host driver directly from
+    // the GPU pump hits stela_linux_current()'s ud2.
+    match client::backlight_info() {
         Ok((_, max)) => {
-            let _ = unsafe { stela_drivers::gpu::drm::backlight_power(true) };
-            match unsafe { stela_drivers::gpu::drm::backlight_set(max) } {
+            let _ = client::backlight_power(true);
+            match client::backlight_set(max) {
                 Ok(()) => output::arguments(format_args!(
                     "GPU panel backlight: re-applied {max} of {max}\n"
                 )),

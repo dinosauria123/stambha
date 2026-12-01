@@ -310,6 +310,8 @@ enum Operation {
     BacklightInfo(*mut BacklightInfo),
     /// Set the first Linux `BACKLIGHT_RAW` device to a raw brightness level.
     BacklightSet(u32),
+    /// Power the first Linux `BACKLIGHT_RAW` device on or off.
+    BacklightPower(bool),
 }
 
 /// Output of [`Operation::BacklightInfo`].
@@ -701,6 +703,10 @@ unsafe fn perform(gpu: &Installed, operation: Operation) -> i64 {
                 Ok(()) => 0,
                 Err(errno) => i64::from(errno),
             },
+            Operation::BacklightPower(on) => match stela_drivers::gpu::drm::backlight_power(on) {
+                Ok(()) => 0,
+                Err(errno) => i64::from(errno),
+            },
         }
     }
 }
@@ -720,6 +726,12 @@ pub(super) fn backlight_info() -> Result<(u32, u32), i64> {
 /// Sets the first registered Linux `BACKLIGHT_RAW` device to `level`.
 pub(super) fn backlight_set(level: u32) -> Result<(), i64> {
     let rc = submit(Operation::BacklightSet(level));
+    if rc == 0 { Ok(()) } else { Err(rc) }
+}
+
+/// Powers the first registered Linux `BACKLIGHT_RAW` device on or off.
+pub(super) fn backlight_power(on: bool) -> Result<(), i64> {
+    let rc = submit(Operation::BacklightPower(on));
     if rc == 0 { Ok(()) } else { Err(rc) }
 }
 
