@@ -18,7 +18,6 @@ pub unsafe fn open(minor: u32) -> Errno {
 unsafe extern "C" {
     fn stela_linux_backlight_info(current: *mut u32, max: *mut u32) -> core::ffi::c_int;
     fn stela_linux_backlight_set(level: u32) -> core::ffi::c_int;
-    fn stela_linux_backlight_power(on: core::ffi::c_int) -> core::ffi::c_int;
 }
 
 /// Reads `(current, max)` brightness from the first registered Linux
@@ -42,17 +41,5 @@ pub unsafe fn backlight_info() -> Result<(u32, u32), i32> {
 pub unsafe fn backlight_set(level: u32) -> Result<(), i32> {
     // SAFETY: the caller supplies the entered owner and task.
     let rc = unsafe { stela_linux_backlight_set(level) };
-    if rc == 0 { Ok(()) } else { Err(rc) }
-}
-
-/// Powers the first registered Linux `BACKLIGHT_RAW` device on or off, so a
-/// mode set that left it blank can light its panel again.
-///
-/// # Safety
-/// Entered in a Linux owner on a task; `update_status` may sleep.
-#[cfg(feature = "linux-drm")]
-pub unsafe fn backlight_power(on: bool) -> Result<(), i32> {
-    // SAFETY: the caller supplies the entered owner and task.
-    let rc = unsafe { stela_linux_backlight_power(on as core::ffi::c_int) };
     if rc == 0 { Ok(()) } else { Err(rc) }
 }

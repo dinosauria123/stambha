@@ -3,12 +3,10 @@
  * (e.g. amdgpu_bl0 for OLED/eDP DPCD AUX, intel_backlight, nv_backlight). */
 #include <linux/backlight.h>
 #include <linux/errno.h>
-#include <linux/fb.h>
 #include <linux/mutex.h>
 
 int stela_linux_backlight_info(u32 *current_out, u32 *max_out);
 int stela_linux_backlight_set(u32 level);
-int stela_linux_backlight_power(int on);
 
 int stela_linux_backlight_info(u32 *current_out, u32 *max_out)
 {
@@ -46,14 +44,4 @@ int stela_linux_backlight_set(u32 level)
 	if (level > (u32)bd->props.max_brightness)
 		level = (u32)bd->props.max_brightness;
 	return backlight_device_set_brightness(bd, level);
-}
-
-int stela_linux_backlight_power(int on)
-{
-	struct backlight_device *bd = backlight_device_get_by_type(BACKLIGHT_RAW);
-
-	if (!bd)
-		return -ENODEV;
-	bd->props.power = on ? FB_BLANK_UNBLANK : FB_BLANK_POWERDOWN;
-	return backlight_update_status(bd);
 }
