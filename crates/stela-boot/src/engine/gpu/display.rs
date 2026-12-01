@@ -218,6 +218,10 @@ impl Scanout for KmsScanout {
         self.refresh_millihertz = millihertz;
         // The blank read before runs on the old period.
         self.vblank_tsc = None;
+        // A mode set can leave the panel's backlight off.
+        if self.panel.lit() {
+            relight_panel();
+        }
         Ok(())
     }
 
@@ -276,7 +280,11 @@ impl Scanout for KmsScanout {
                 state = if lit { "on" } else { "off" },
                 error = format!("{error:?}")
             )
-        })
+        })?;
+        if lit {
+            relight_panel();
+        }
+        Ok(())
     }
 }
 
@@ -320,7 +328,12 @@ impl KmsScanout {
             }
         };
         match display.set_power(lit) {
-            Ok(()) => output::arguments(format_args!("GPU {name}: lid: {what}\n")),
+            Ok(()) => {
+                if lit {
+                    relight_panel();
+                }
+                output::arguments(format_args!("GPU {name}: lid: {what}\n"));
+            }
             Err(error) => output::arguments(format_args!(
                 "GPU {name}: lid: the display refused to turn its outputs {}: {error:?}\n",
                 if lit { "on" } else { "off" }
@@ -483,6 +496,19 @@ impl KmsScanout {
                         false => crate::status::take_screen(Some(screen)),
                     }
                     self.blank = self.presented;
+                    // The guest may have asked its display on before this
+                    // scanout took one; a display taken now starts as the
+                    // panel power says, and its mode set may have left the
+                    // backlight off.
+                    let lit = self.panel.lit();
+                    if let Err(error) = display.set_power(lit) {
+                        output::arguments(format_args!(
+                            "GPU {name}: display refused to turn its outputs {}: {error:?}\n",
+                            if lit { "on" } else { "off" }
+                        ));
+                    } else if lit {
+                        relight_panel();
+                    }
                     let (name, _) = self.waiting.swap_remove(index);
                     for (_, fd) in self.waiting.drain(..) {
                         client::close_descriptor(fd);
@@ -600,6 +626,16 @@ pub(in crate::engine) fn has_drm_backlight() -> bool {
 /// Queue a brightness-key notification for [`KmsScanout::flush`].
 pub(in crate::engine) fn request_brightness(event: u32) {
     BRIGHTNESS_EVENT.store(event, Ordering::Release);
+}
+
+/// Re-apply the Linux `BACKLIGHT_RAW` device's full level after a display
+/// mode or power change. A KMS mode set can leave the panel's PWM off even
+/// though the connector still shows the picture; the boot set it to its
+/// maximum, and the guest's `setBrightnessCorrection(1.0)` asks for that too.
+fn relight_panel() {
+    if let Ok((_, max)) = client::backlight_info() {
+        let _ = client::backlight_set(max);
+    }
 }
 
 /// The connectors `display` shows on, the one that paces it first, which
