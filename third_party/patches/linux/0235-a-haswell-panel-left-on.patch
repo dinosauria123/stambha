@@ -8,9 +8,12 @@ PP_ON stays set while PP_READY is clear, so no idle state is ever reported.
 The timeout during panel-off/power-cycle then tears the device down with
 -ENOMEM and no GPU starts. The PP_CONTROL write has already requested the
 transition.
+---
+ drivers/gpu/drm/i915/display/intel_pps.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
 
 diff --git a/drivers/gpu/drm/i915/display/intel_pps.c b/drivers/gpu/drm/i915/display/intel_pps.c
-index d72f90d29..3f1088f4e 100644
+index d4c98b150fa2b7c9736cf5071e67ac55d73f17cb..2b28815041e615b1f86f2ab558eb6d865c356f68 100644
 --- a/drivers/gpu/drm/i915/display/intel_pps.c
 +++ b/drivers/gpu/drm/i915/display/intel_pps.c
 @@ -618,6 +618,19 @@ static void wait_panel_status(struct intel_dp *intel_dp,

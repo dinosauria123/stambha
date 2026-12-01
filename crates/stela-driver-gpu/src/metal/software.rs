@@ -79,6 +79,7 @@ pub const DRIVER: super::native::Driver = {
         fn stela_lvp_nir_options(physical: vk::PhysicalDevice, stage: u32) -> *const c_void;
     }
     super::native::Driver {
+        system_memory: None,
         get_instance_proc_addr: lvp_icdGetInstanceProcAddr,
         nir_options: stela_lvp_nir_options,
         submit_thread: None,

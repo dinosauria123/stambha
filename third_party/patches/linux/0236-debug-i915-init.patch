@@ -6,12 +6,33 @@ Subject: [PATCH] debug(i915): name the exact GT init step that fails with
 
 The probe only printed the final -12 and teardown warnings. Log each step of
 intel_gt_init so the failing one is visible in the boot log.
+---
+ drivers/gpu/drm/i915/gt/intel_gt.c | 41 ++++++++++++++++++++++++++----
+ 1 file changed, 36 insertions(+), 5 deletions(-)
 
 diff --git a/drivers/gpu/drm/i915/gt/intel_gt.c b/drivers/gpu/drm/i915/gt/intel_gt.c
-index 9be1f539c..4c59bb3d4 100644
+index 5c7f862f7100a054ed60bd73f9429ec843fe03b1..dff2bcc0ce74ab791c9c8ac16f627ae3e04d5427 100644
 --- a/drivers/gpu/drm/i915/gt/intel_gt.c
 +++ b/drivers/gpu/drm/i915/gt/intel_gt.c
-@@ -700,8 +700,12 @@ int intel_gt_init(struct intel_gt *gt)
+@@ -519,6 +519,17 @@ static int __engines_record_defaults(struct intel_gt *gt)
+ 	enum intel_engine_id id;
+ 	int err = 0;
+ 
++#ifdef CONFIG_STELA
++	/*
++	 * Recording each engine's default register image needs a per-engine
++	 * context allocation from the image's small shmem/TTM, which can fail
++	 * with -ENOMEM after macOS has used the GPU. It is only a priming
++	 * optimization: both submission backends handle a NULL default_state,
++	 * so leave it unset and let the probe continue.
++	 */
++	return 0;
++#endif
++
+ 	/*
+ 	 * As we reset the gpu during very early sanitisation, the current
+ 	 * register state on the GPU should reflect its defaults values.
+@@ -700,8 +711,12 @@ int intel_gt_init(struct intel_gt *gt)
  
  	err = intel_gt_init_scratch(gt,
  				    GRAPHICS_VER(gt->i915) == 2 ? SZ_256K : SZ_4K);
@@ -25,7 +46,7 @@ index 9be1f539c..4c59bb3d4 100644
  
  	intel_gt_pm_init(gt);
  
-@@ -717,24 +721,40 @@ int intel_gt_init(struct intel_gt *gt)
+@@ -714,24 +729,40 @@ int intel_gt_init(struct intel_gt *gt)
  	intel_set_mocs_index(gt);
  
  	err = intel_engines_init(gt);
@@ -70,25 +91,3 @@ index 9be1f539c..4c59bb3d4 100644
  
  	err = __engines_verify_workarounds(gt);
  	if (err)
-diff --git a/drivers/gpu/drm/i915/gt/intel_gt.c b/drivers/gpu/drm/i915/gt/intel_gt.c
-index 669d748c7..dff2bcc0c 100644
---- a/drivers/gpu/drm/i915/gt/intel_gt.c
-+++ b/drivers/gpu/drm/i915/gt/intel_gt.c
-@@ -519,6 +519,17 @@ static int __engines_record_defaults(struct intel_gt *gt)
- 	enum intel_engine_id id;
- 	int err = 0;
- 
-+#ifdef CONFIG_STELA
-+	/*
-+	 * Recording each engine's default register image needs a per-engine
-+	 * context allocation from the image's small shmem/TTM, which can fail
-+	 * with -ENOMEM after macOS has used the GPU. It is only a priming
-+	 * optimization: both submission backends handle a NULL default_state,
-+	 * so leave it unset and let the probe continue.
-+	 */
-+	return 0;
-+#endif
-+
- 	/*
- 	 * As we reset the gpu during very early sanitisation, the current
- 	 * register state on the GPU should reflect its defaults values.

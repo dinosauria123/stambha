@@ -1632,13 +1632,15 @@ impl Derivation<'_> {
                 .with(
                     C::LINEAR,
                     // lavapipe has no DRM-format-modifier extension to report
-                    // linear layouts, but it is a software device that can
-                    // sample every linear format. `cause` already claims all
-                    // capabilities for it; claim LINEAR here too, or
-                    // WindowServer cannot make an IOSurface's BGRA8 texture.
-                    (self.platform.architecture == "llvmpipe"
-                        || features.image_drm_format_modifier)
-                        && support.linear.contains(F::SAMPLED_IMAGE),
+                    // linear layouts, and its linear tiling features don't
+                    // carry what the layer asks for a BGRA8 IOSurface, but it
+                    // is a software device that can sample every linear
+                    // format. `cause` already claims all capabilities for it;
+                    // claim LINEAR here too, or WindowServer cannot make an
+                    // IOSurface's BGRA8 texture and crashes.
+                    self.platform.architecture == "llvmpipe"
+                        || (features.image_drm_format_modifier
+                            && support.linear.contains(F::SAMPLED_IMAGE)),
                 );
         }
         capabilities

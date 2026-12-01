@@ -996,11 +996,25 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     /// marks it running.
     fn take_job(&self, now: u64, older_than: u64) -> Option<(Job, u64)> {
         self.jobs.with(|jobs| {
-            let &(_, queued) = jobs.queued.front()?;
-            if now.wrapping_sub(queued) < older_than {
-                return None;
-            }
-            let (job, queued) = jobs.queued.pop_front()?;
+            // A job a guest's call waits for goes first: WindowServer makes
+            // pipelines faster than their compiles run, and the queue would
+            // otherwise starve the one call that waits for its answer.
+            let waited = jobs.parked.iter().find_map(|parked| {
+                jobs.queued
+                    .iter()
+                    .position(|(job, _)| job.key == parked.key)
+            });
+            let index = match waited {
+                Some(index) => index,
+                None => {
+                    let &(_, queued) = jobs.queued.front()?;
+                    if now.wrapping_sub(queued) < older_than {
+                        return None;
+                    }
+                    0
+                }
+            };
+            let (job, queued) = jobs.queued.remove(index)?;
             jobs.running = Some(job.key);
             Some((job, queued))
         })

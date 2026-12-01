@@ -21,7 +21,7 @@ use crate::metal::{
     timing::{Detail, Name, Timed},
     vulkan::backend::Backend,
 };
-use alloc::{format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
 /// Which names of a library `LibraryFunctionNames` and the operations
 /// like it list.
