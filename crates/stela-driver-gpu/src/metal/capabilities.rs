@@ -1646,7 +1646,14 @@ impl Derivation<'_> {
                     // format. `cause` already claims all capabilities for it;
                     // claim LINEAR here too, or WindowServer cannot make an
                     // IOSurface's BGRA8 texture and crashes.
+                    //
+                    // Haswell's hasvk needs the same: its i915 reports no
+                    // DRM-format-modifier linear support for the BGRA8
+                    // IOSurface WindowServer makes, yet the GPU samples a
+                    // linear BGRA8 texture. WindowServer refused it and
+                    // crashed before drawing.
                     self.platform.architecture == "llvmpipe"
+                        || self.platform.architecture == "HASWELL"
                         || (features.image_drm_format_modifier
                             && support.linear.contains(F::SAMPLED_IMAGE)),
                 );
