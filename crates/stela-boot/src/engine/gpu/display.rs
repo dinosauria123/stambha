@@ -639,7 +639,7 @@ pub(in crate::engine) fn request_brightness(event: u32) {
 /// mode or power change. A KMS mode set can leave the panel's PWM off even
 /// though the connector still shows the picture; the boot set it to its
 /// maximum, and the guest's `setBrightnessCorrection(1.0)` asks for that too.
-fn relight_panel() {
+pub(crate) fn relight_panel() {
     match client::backlight_info() {
         Ok((_, max)) => match client::backlight_set(max) {
             Ok(()) => output::arguments(format_args!(

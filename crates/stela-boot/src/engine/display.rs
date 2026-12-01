@@ -588,6 +588,24 @@ impl Scanout for GopScanout {
         self.monitor
     }
 
+    /// The guest's DCP retime: the firmware framebuffer keeps its size and
+    /// only its pacing moves, but the mode set can leave the panel's backlight
+    /// off, so re-apply the Linux PWM level.
+    fn set_refresh(&mut self, millihertz: u32) -> Result<()> {
+        self.refresh_millihertz = millihertz;
+        crate::engine::gpu::display::relight_panel();
+        Ok(())
+    }
+
+    /// The guest's display power: the firmware panel stays powered, but its
+    /// PWM may have been left off, so light it again.
+    fn set_power(&mut self, on: bool) -> Result<()> {
+        if on {
+            crate::engine::gpu::display::relight_panel();
+        }
+        Ok(())
+    }
+
     fn present(&mut self, rows: &[u8]) -> Result<()> {
         let frame = self.mode.width as usize * 4 * self.mode.height as usize;
         if rows.len() < frame {
