@@ -920,7 +920,15 @@ impl Derivation<'_> {
         // Vulkan and shader features Apple's GPU families name. Claim every
         // capability for it so it can advertise all the families WindowServer
         // asks for. This is a software device: no hardware feature is used.
-        if self.platform.architecture == "llvmpipe" {
+        //
+        // Haswell's hasvk needs the same shim while Stela's port is built:
+        // Gen7.5 has no raster order groups, and no argument buffers without
+        // the 64-bit GPU addresses it also lacks, yet macOS opens a Metal
+        // device only inside an Apple family. The shader lowering decides
+        // what actually runs.
+        if self.platform.architecture == "llvmpipe" ||
+            self.platform.architecture == "HASWELL"
+        {
             return None;
         }
         if !requirement.driver {
