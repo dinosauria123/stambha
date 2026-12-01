@@ -206,6 +206,7 @@ impl Scanout for KmsScanout {
     /// Where a request must wait, the next flush on the boot CPU sets the
     /// mode; the vblanks take the new period at once.
     fn set_refresh(&mut self, millihertz: u32) -> Result<()> {
+        let lit = self.panel.lit();
         let Some((_, display)) = &mut self.display else {
             return Err(refuse!("no GPU display runs the guest's mode"));
         };
@@ -215,13 +216,19 @@ impl Scanout for KmsScanout {
                 error = format!("{error:?}")
             )
         })?;
+        if lit {
+            // The mode set can leave the panel's outputs and PWM off; the
+            // guest asked the display on, so light it again.
+            if let Err(error) = display.set_power(true) {
+                output::arguments(format_args!(
+                    "GPU display refused to turn its outputs on after a mode set: {error:?}\n"
+                ));
+            }
+            relight_panel();
+        }
         self.refresh_millihertz = millihertz;
         // The blank read before runs on the old period.
         self.vblank_tsc = None;
-        // A mode set can leave the panel's backlight off.
-        if self.panel.lit() {
-            relight_panel();
-        }
         Ok(())
     }
 
@@ -633,8 +640,18 @@ pub(in crate::engine) fn request_brightness(event: u32) {
 /// though the connector still shows the picture; the boot set it to its
 /// maximum, and the guest's `setBrightnessCorrection(1.0)` asks for that too.
 fn relight_panel() {
-    if let Ok((_, max)) = client::backlight_info() {
-        let _ = client::backlight_set(max);
+    match client::backlight_info() {
+        Ok((_, max)) => match client::backlight_set(max) {
+            Ok(()) => output::arguments(format_args!(
+                "GPU panel backlight: re-applied {max} of {max}\n"
+            )),
+            Err(error) => output::arguments(format_args!(
+                "GPU panel backlight: re-apply of {max} refused ({error})\n"
+            )),
+        },
+        Err(error) => output::arguments(format_args!(
+            "GPU panel backlight: query refused ({error})\n"
+        )),
     }
 }
 
