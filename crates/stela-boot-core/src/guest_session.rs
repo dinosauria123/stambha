@@ -96,6 +96,17 @@ impl Console {
         self.changes
     }
 
+    /// Whether a GPU client (WindowServer or a Core Image/Graphics agent)
+    /// crashed: the crash that leaves the screen black, not a background
+    /// process such as airportd or a Bluetooth serial driver.
+    pub fn crashed_gpu_client(&self) -> bool {
+        self.crashes.iter().any(|(name, _)| {
+            name.contains("WindowServer")
+                || name.contains("iconservices")
+                || name.contains("StelaGPU")
+        })
+    }
+
     /// Reads one console line.
     pub fn line(&mut self, text: &str) {
         if let Some((_, said)) = text.split_once(KEXT)

@@ -50,6 +50,7 @@ impl ParseState<'_> {
                 }
             }
             KEEP_RUNNING_ON_PANIC => options.keep_running_on_panic = true,
+            STOP_ON_CRASH => options.stop_on_crash = true,
             TLBI_KEEP => {
                 let keep = match value() {
                     Some("on") => true,

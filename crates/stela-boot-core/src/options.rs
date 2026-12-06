@@ -433,6 +433,12 @@ pub const HOST_CORE: &str = "--host-core";
 /// hand-written opt-in for debugging that setup never writes, so the
 /// options revision stays 13.
 pub const KEEP_RUNNING_ON_PANIC: &str = "--keep-running-on-panic";
+
+/// Stops the run at the first crash (`--stop-on-crash`): a guest process
+/// the session reports crashed, or a GPU device that was lost. A
+/// hand-written opt-in for debugging that setup never writes, so the
+/// options revision stays 13.
+pub const STOP_ON_CRASH: &str = "--stop-on-crash";
 /// Keep the ITLB's lookup contexts across a TLBI of everything and verify
 /// each entry against the tables before any lookup uses it again, instead
 /// of forgetting them all (`--tlbi-keep on|off`, off unless given). A
@@ -841,6 +847,8 @@ pub struct System {
     pub host_core: Option<bool>,
     /// Run on after a guest kernel panic ([`KEEP_RUNNING_ON_PANIC`]).
     pub keep_running_on_panic: bool,
+    /// Stop at the first crash ([`STOP_ON_CRASH`]).
+    pub stop_on_crash: bool,
     /// [`TLBI_KEEP`]'s value, unset where the line has none
     /// ([`Self::tlbi_keep`]).
     pub tlbi_keep: Option<bool>,
@@ -1032,6 +1040,7 @@ impl Default for System {
             acpi_hardware: false,
             host_core: None,
             keep_running_on_panic: false,
+            stop_on_crash: false,
             tlbi_keep: None,
             i915_guc: None,
             tlbi_verify_check: false,
@@ -1685,6 +1694,7 @@ impl fmt::Display for System {
             self.host_core.map(|on| if on { "on" } else { "off" }),
         )?;
         line.flag(KEEP_RUNNING_ON_PANIC, self.keep_running_on_panic)?;
+        line.flag(STOP_ON_CRASH, self.stop_on_crash)?;
         line.value(
             TLBI_KEEP,
             self.tlbi_keep.map(|keep| if keep { "on" } else { "off" }),

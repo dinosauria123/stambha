@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Resume the Haswell (Intel HD Graphics 4400 / Gen7.5) Stambha build.
+#
+# The build was paused after LLVM + sysroot + NVK were built, while the
+# hasvk/AMD Mesa build was in progress.  This script resumes from there,
+# builds stela.efi + stambha, and then tells you the USB write command.
+#
+# Usage:
+#   ./resume-haswell-build.sh              # build only
+#   ./resume-haswell-build.sh --write-usb  # build, then write the stick
+#
+# Do NOT set CLANG/STELA_RELEASE: the GPU toolchain fingerprint is recorded
+# as /usr/bin/clang, and a changed fingerprint rebuilds LLVM for ~1.5 h.
+# Do NOT add STELA_VULKAN_INTEL=1: ANV and hasvk share the
+# stela_anv_nir_options.o stand-in and cannot both be linked here.
+set -euo pipefail
+
+cd "$(dirname "$0")"
+export PATH="$HOME/.cargo/bin:$PATH"
+export STELA_VULKAN_AMD=1
+export STELA_VULKAN_INTEL_HASVK=1
+unset STELA_RELEASE CLANG CXX 2>/dev/null || true
+
+# The .tools/gpu Python venv was copied from an older checkout.  Its scripts
+# keep that checkout's absolute shebang; meson then fails with ENOENT.
+old_prefix='/run/media/dino/4b8444f7-7e98-465f-a723-8260395ac96a/stambha'
+if grep -rIl "$old_prefix" .tools/gpu >/dev/null 2>&1; then
+    echo "== fixing stale venv scripts in .tools/gpu =="
+    while IFS= read -r file; do
+        sed -i "s#${old_prefix}#${PWD}#g" "$file"
+    done < <(grep -rIl "$old_prefix" .tools/gpu)
+fi
+
+# Mesa's recorded configuration names /tmp/stela-libdrm-src.  A reboot or
+# tmp cleanup removes that symlink while the configuration stays valid, and
+# the build then fails to find xf86drm.h in bindgen.  Recreate it.
+libdrm_link=/tmp/stela-libdrm-src
+rm -rf "$libdrm_link"
+ln -s "$PWD/third_party/libdrm" "$libdrm_link"
+
+echo "== GPU build: nouveau + intel_hasvk + amd =="
+cargo xtask gpu nvk --jobs 8
+
+drivers="$(cat target/gpu/nvk/vulkan-drivers 2>/dev/null || true)"
+echo "== linked Vulkan drivers =="
+printf '%s\n' "$drivers"
+case "$drivers" in
+    *intel_hasvk*) ;;
+    *) echo "error: intel_hasvk is missing from target/gpu/nvk/vulkan-drivers" >&2; exit 1 ;;
+esac
+
+echo "== stela.efi + stambha (test image: nvk,amdgpu,intel) =="
+cargo xtask dist
+
+ls -l target/boot/x86_64-unknown-uefi/release/stela-dist.efi target/release/stambha
+
+echo
+echo "Build complete.  To write the stick:"
+echo "  ./target/release/stambha update /run/media/dino/STELA"
+echo "or, if the stick is not mounted:"
+echo "  ./target/release/stambha update /dev/sda"
+
+if [[ "${1:-}" == "--write-usb" ]]; then
+    echo "== writing the USB =="
+    ./target/release/stambha update /run/media/dino/STELA
+fi

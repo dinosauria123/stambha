@@ -695,6 +695,17 @@ impl Executables {
             .collect()
     }
 
+    /// Whether the driver reports a compute stage of `pipeline` with no
+    /// code: dispatching it loses the device (`GPU FAULT ... code=0`).
+    fn compute_code_empty(&self, pipeline: vk::Pipeline) -> bool {
+        if !self.representations {
+            return false;
+        }
+        self.images(pipeline).iter().any(|image| {
+            image.stage.to_ascii_lowercase().contains("compute") && image.code.is_empty()
+        })
+    }
+
     /// The executable's internal representations, by name, with their
     /// bytes: the driver says each one's size, then fills buffers of them.
     /// None from a driver that cannot be asked ([`reads_representations`]).
@@ -2044,6 +2055,11 @@ impl NativeBackend {
     fn create_compute(&mut self, info: &ComputePipelineInfo) -> Result<vk::Pipeline> {
         if let Some(created) = self.deferred_creation(deferral::Wanted::Compute(info)) {
             let pipeline = created?;
+            if self.compute_code_empty(pipeline) {
+                // SAFETY: the pipeline was just created on this device.
+                unsafe { self.device.destroy_pipeline(pipeline, None) };
+                return Err(Error::Invalid("empty compute shader"));
+            }
             self.report_executables(pipeline);
             return Ok(pipeline);
         }
@@ -2065,6 +2081,11 @@ impl NativeBackend {
                 .map_err(|(_, error)| failure(error))
             })
         })?;
+        if self.compute_code_empty(pipeline) {
+            // SAFETY: the pipeline was just created on this device.
+            unsafe { self.device.destroy_pipeline(pipeline, None) };
+            return Err(Error::Invalid("empty compute shader"));
+        }
         deferral::note_created(info.source, (self.ticks)().wrapping_sub(started));
         self.report_executables(pipeline);
         Ok(pipeline)
@@ -2118,6 +2139,15 @@ impl NativeBackend {
         // the creation that used it returned.
         unsafe { self.store.adopt(&self.device, scratch, None, cost) };
         created
+    }
+
+    /// Whether a just-created compute pipeline has a stage the driver
+    /// reports with no code.
+    fn compute_code_empty(&self, pipeline: vk::Pipeline) -> bool {
+        self.fns
+            .executables
+            .as_ref()
+            .is_some_and(|executables| executables.compute_code_empty(pipeline))
     }
 
     /// Logs each of `pipeline`'s shaders that spills or runs past

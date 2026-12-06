@@ -105,6 +105,9 @@ pub struct GopScanout {
     refresh_millihertz: u32,
     size_mm: Option<(u32, u32)>,
     monitor: Option<MonitorId>,
+    /// The GPU's composition of the guest's layers into its own buffer, its
+    /// rows copied to the firmware framebuffer once complete.
+    gpu: Option<crate::engine::gpu::display::GpuScanout>,
 }
 
 /// The screen and the frame kept for it ([`GopScanout`]).
@@ -351,6 +354,35 @@ fn take_screen() -> bool {
     true
 }
 
+/// The float of a little-endian IEEE binary16 in `lo`, `hi`, without libm:
+/// a half's sign, exponent and mantissa become an f32's bits.
+fn half_to_f32(lo: u8, hi: u8) -> f32 {
+    let half = u16::from_le_bytes([lo, hi]) as u32;
+    let sign = (half & 0x8000) << 16;
+    let exponent = half & 0x7c00;
+    let mantissa = half & 0x03ff;
+    let bits = if exponent == 0 {
+        if mantissa == 0 {
+            sign
+        } else {
+            // A subnormal: normalize the mantissa's leading one.
+            let mut mantissa = mantissa;
+            let mut shift = 0u32;
+            while mantissa & 0x0400 == 0 {
+                mantissa <<= 1;
+                shift += 1;
+            }
+            let exponent = 113u32.saturating_sub(shift);
+            sign | (exponent << 23) | ((mantissa & 0x03ff) << 13)
+        }
+    } else if exponent == 0x7c00 {
+        sign | 0x7f80_0000 | (mantissa << 13)
+    } else {
+        sign | ((exponent + (127 - 15)) << 23) | (mantissa << 13)
+    };
+    f32::from_bits(bits)
+}
+
 /// Print one display-log entry: what the guest sent the DCP model. Each
 /// line starts `DCP `.
 pub fn print_log(entry: &DisplayLog) {
@@ -513,6 +545,7 @@ impl GopScanout {
             refresh_millihertz: screen.refresh_millihertz(),
             size_mm: screen.size_mm(),
             monitor: screen.monitor(),
+            gpu: None,
         };
         let frame = StagedFrame::new(width * 4, height);
         if mirror {
@@ -611,6 +644,37 @@ impl Scanout for GopScanout {
         if rows.len() < frame {
             return Err(refuse!("presented frame is smaller than the scanout mode"));
         }
+        // Stela: the panel showed only the cursor while the guest presented
+        // thousands of frames. Tell the first frames and one every ten
+        // seconds whether the frame the guest hands over holds anything but
+        // black, and where its first non-black pixel is, so a black panel
+        // from an empty frame is told apart from one the copy lost.
+        {
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 3 || n % 600 == 0 {
+                let width = self.mode.width as usize;
+                let mut sampled = 0u64;
+                let mut nonblack = 0u64;
+                let mut first = None;
+                for (index, pixel) in rows.chunks_exact(4).enumerate().step_by(16) {
+                    sampled += 1;
+                    if pixel[0] | pixel[1] | pixel[2] != 0 {
+                        nonblack += 1;
+                        if first.is_none() {
+                            first = Some((
+                                index % width,
+                                index / width,
+                                [pixel[2], pixel[1], pixel[0], pixel[3]],
+                            ));
+                        }
+                    }
+                }
+                crate::output::arguments(format_args!(
+                    "SCANOUT present n={n} sampled={sampled} nonblack={nonblack} first={first:?}\n"
+                ));
+            }
+        }
         with_staged(|staged| match staged {
             Some(staged) => {
                 staged.frame.store(rows);
@@ -621,18 +685,229 @@ impl Scanout for GopScanout {
         })
     }
 
+    fn try_present_gpu(
+        &mut self,
+        layers: &[stela_soc::scanout::Layer],
+        damage: Option<Range<usize>>,
+        physical: &dyn Fn(u64) -> Option<u64>,
+    ) -> Result<stela_soc::scanout::GpuPresent> {
+        let width = self.mode.width;
+        let height = self.mode.height;
+        let pitch = width * 4;
+        let rows = match damage {
+            Some(rows) => rows.start as u32..rows.end as u32,
+            None => 0..height,
+        };
+        match crate::engine::gpu::display::compose_framebuffer(
+            &mut self.gpu,
+            pitch,
+            width,
+            height,
+            rows,
+            layers,
+            physical,
+        ) {
+            Ok(()) => Ok(stela_soc::scanout::GpuPresent::Taken),
+            Err(reason) => Ok(stela_soc::scanout::GpuPresent::Declined(reason)),
+        }
+    }
+
+    /// Whether a composition the GPU made waits for the CPU's copy to the
+    /// firmware framebuffer.
+    fn queued(&self) -> bool {
+        self.gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.pending().is_some())
+    }
+
+    /// Decodes the rows of a completed gather from the GPU's buffer to the
+    /// frame the screen takes. A gather still running, or one whose device
+    /// went, leaves the next presents to the CPU until it completes.
+    fn flush(&mut self) -> Result<()> {
+        let width = self.mode.width as usize;
+        let height = self.mode.height as usize;
+        let row_bytes = width * 4;
+        let Some(gpu) = self.gpu.as_mut() else {
+            return Ok(());
+        };
+        let Some((serial, bytes_per_row, surface_height, texel_bytes)) = gpu.pending() else {
+            return Ok(());
+        };
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+        let log = n <= 3 || n % 600 == 0;
+        match gpu.composed(serial) {
+            Some(true) => {
+                let bpr = bytes_per_row as usize;
+                let rows = (surface_height as usize).min(height);
+                let texel = texel_bytes as usize;
+                if texel != 8
+                    || bpr < width * texel
+                    || rows.saturating_mul(bpr) as u64 > gpu.bytes()
+                {
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        gpu.clear_pending();
+                    }
+                    return Err(refuse!("the read surface lies past its buffer"));
+                }
+                let pointer = gpu.base();
+                let mut sampled = 0u64;
+                let mut nonblack = 0u64;
+                let mut first = None;
+                with_staged(|staged| {
+                    let Some(staged) = staged else {
+                        return Ok(());
+                    };
+                    staged.frame.fill(Some(0..rows), &mut |y, row| -> Result<()> {
+                        // SAFETY: rows * bpr fits the read's buffer, and the
+                        // row's width * texel bytes fit its pitch.
+                        let source =
+                            unsafe { core::slice::from_raw_parts(pointer.add(y * bpr), bpr) };
+                        for (x, pixel) in row[..row_bytes].chunks_exact_mut(4).enumerate() {
+                            let at = x * texel;
+                            let red = half_to_f32(source[at], source[at + 1]);
+                            let green = half_to_f32(source[at + 2], source[at + 3]);
+                            let blue = half_to_f32(source[at + 4], source[at + 5]);
+                            // The plane's display value, clamped and widened.
+                            let channel = |value: f32| {
+                                (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                            };
+                            pixel[0] = channel(blue);
+                            pixel[1] = channel(green);
+                            pixel[2] = channel(red);
+                            pixel[3] = 255;
+                        }
+                        if log {
+                            for (x, pixel) in row[..row_bytes].chunks_exact(4).enumerate().step_by(16)
+                            {
+                                sampled += 1;
+                                if pixel[0] | pixel[1] | pixel[2] != 0 {
+                                    nonblack += 1;
+                                    if first.is_none() {
+                                        first =
+                                            Some((x, y, [pixel[2], pixel[1], pixel[0], pixel[3]]));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                })?;
+                if log {
+                    crate::output::arguments(format_args!(
+                        "SCANOUT gpu read n={n} serial={serial} bpr={bpr} height={rows} \
+                         sampled={sampled} nonblack={nonblack} first={first:?}\n"
+                    ));
+                }
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.clear_pending();
+                }
+                Ok(())
+            }
+            Some(false) => {
+                if log {
+                    crate::output::arguments(format_args!(
+                        "SCANOUT gpu gather n={n} serial={serial} pending\n"
+                    ));
+                }
+                Ok(())
+            }
+            None => {
+                if log {
+                    crate::output::arguments(format_args!(
+                        "SCANOUT gpu gather n={n} serial={serial} device lost\n"
+                    ));
+                }
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.clear_pending();
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn try_present_rows(
         &mut self,
         damage: Option<Range<usize>>,
         fill: &mut dyn FnMut(usize, &mut [u8]) -> Result<()>,
     ) -> Result<bool> {
-        with_staged(|staged| match staged {
+        // Stela: the panel showed only the cursor while the guest presented
+        // thousands of frames. The DCP hands its rows over here, not through
+        // `present`: tell the first calls and one every ten seconds whether
+        // the rows hold anything but black, and where their first non-black
+        // pixel is, so an empty frame is told apart from one the copy lost.
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+        let log = n <= 3 || n % 600 == 0;
+        let mut sampled = 0u64;
+        let mut nonblack = 0u64;
+        let mut first = None;
+        let mut wrapped = |y: usize, row: &mut [u8]| {
+            fill(y, row)?;
+            if log {
+                for (x, pixel) in row.chunks_exact(4).enumerate().step_by(16) {
+                    sampled += 1;
+                    if pixel[0] | pixel[1] | pixel[2] != 0 {
+                        nonblack += 1;
+                        if first.is_none() {
+                            first = Some((
+                                x,
+                                y,
+                                [pixel[2], pixel[1], pixel[0], pixel[3]],
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        // What the kept frame holds, not only the rows this call changed: a
+        // cursor's damage is a few rows, and the window above them may be
+        // what the panel lacks.
+        let height = self.mode.height as usize;
+        let width = self.mode.width as usize;
+        let mut kept_sampled = 0u64;
+        let mut kept_nonblack = 0u64;
+        let mut kept_first = None;
+        let result = with_staged(|staged| match staged {
             Some(staged) => {
                 PRESENTS.fetch_add(1, Ordering::Relaxed);
-                staged.frame.fill(damage, fill).map(|()| true)
+                let filled = staged.frame.fill(damage, &mut wrapped);
+                if log {
+                    for y in (0..height).step_by(64) {
+                        for (x, pixel) in staged
+                            .frame
+                            .row(y)
+                            .chunks_exact(4)
+                            .enumerate()
+                            .step_by(64)
+                        {
+                            kept_sampled += 1;
+                            if pixel[0] | pixel[1] | pixel[2] != 0 {
+                                kept_nonblack += 1;
+                                if kept_first.is_none() {
+                                    kept_first = Some((
+                                        x,
+                                        y,
+                                        [pixel[2], pixel[1], pixel[0], pixel[3]],
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                filled.map(|()| true)
             }
             None => Ok(false),
-        })
+        });
+        if log {
+            crate::output::arguments(format_args!(
+                "SCANOUT present n={n} sampled={sampled} nonblack={nonblack} first={first:?} \
+                 kept_sampled={kept_sampled} kept_nonblack={kept_nonblack} kept_first={kept_first:?} \
+                 width={width} height={height}\n"
+            ));
+        }
+        result
     }
 }
 

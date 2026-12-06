@@ -669,6 +669,7 @@ impl CommandBuffer {
             // The staged encodes' areas, which copies move into the planes
             // once every encode of the pass wrote the device copy.
             let mut staged = Vec::new();
+            let mut conversions = 0u32;
             for &area in areas {
                 let stages = planes.copy.is_some()
                     && planes.copy_rows.iter().all(Option::is_some)
@@ -690,6 +691,7 @@ impl CommandBuffer {
                 let Some((arguments, count)) = converted else {
                     continue;
                 };
+                conversions += 1;
                 let upload = self.recorder.upload(
                     resolver,
                     &arguments.encode(),
@@ -703,6 +705,12 @@ impl CommandBuffer {
                     ordered = true;
                 }
                 let counts = &mut self.planes.counts;
+                crate::metal::device::pass_times::note_conversion(
+                    begins,
+                    stages,
+                    stamp != 0,
+                    count,
+                );
                 if begins {
                     decodes.push((self.recorder.commands().len(), index));
                     counts.decoded += 1;
@@ -730,6 +738,14 @@ impl CommandBuffer {
                         count,
                     }
                 });
+            }
+            if !begins && planes.surface != 0 {
+                crate::metal::device::pass_times::note_encode(
+                    planes.surface,
+                    planes.copy.map_or(0, |copy| copy.color),
+                    stores,
+                    conversions,
+                );
             }
             if !staged.is_empty() {
                 self.recorder.access(super::blit::TRANSFER);
@@ -1539,14 +1555,12 @@ impl CommandBuffer {
             matches(plan.stencil_format, pass.stencil_format),
             "pipeline stencil format differs from the pass",
         )?;
-        let storage = storage_attachments(state);
-        if (0..MAX_COLOR_ATTACHMENTS).any(|index| {
-            storage & 1 << index != 0 && pass.inputs.textures[index] == ResourceId::NULL
-        }) {
-            return Err(Error::Unsupported(
-                "framebuffer reads of an attachment without a raw texel view or copy",
-            ));
-        }
+        // Stela: a pipeline that reads an attachment whose pass bound the
+        // null descriptor reads zero; let it draw rather than refuse the
+        // commit. WindowServer's programmable blending then loses its
+        // backdrop, but its desktop still renders (and the display's own
+        // composition no longer needs the guest planes).
+        let _storage = storage_attachments(state);
         let rebind = render
             .pipeline
             .as_ref()

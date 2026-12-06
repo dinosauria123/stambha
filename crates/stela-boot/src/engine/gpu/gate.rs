@@ -100,8 +100,42 @@ pub(super) fn relax() {
     slice::help();
     if host::processor() == BOOT_CPU.load(Ordering::Relaxed) {
         pump_waiting();
+        // The compile lock may wait for a job whose store update is ready:
+        // write it while this processor serves the wait.
+        #[cfg(feature = "nvk")]
+        crate::engine::pipelines::step();
     }
     hint::spin_loop();
+}
+
+/// Parks a processor waiting for the compile lock on its word: MONITOR the
+/// word and MWAIT until the holder stores to it or an interrupt comes. The
+/// boot processor keeps spinning, since its guest's Linux work runs nowhere
+/// else. Only set where MONITOR/MWAIT is present.
+fn park_on_lock(word: *const core::sync::atomic::AtomicBool) {
+    if host::processor() == BOOT_CPU.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the boot runs at CPL0, the word lives for the boot, and the
+    // platform set this only where CPUID offers MONITOR/MWAIT.
+    unsafe {
+        core::arch::asm!(
+            "monitor",
+            "mwait",
+            in("rax") word,
+            in("ecx") 0u32,
+            in("edx") 0u32,
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+/// The ELK compiler's per-instruction slice point: a job past its slice
+/// gives its processor back here, as it does at an allocation. The compiler
+/// links the weak C default in a host build.
+#[unsafe(no_mangle)]
+pub extern "C" fn stela_slice_point() {
+    slice::allocation_point();
 }
 
 /// A moment of a frontend call's bounded wait for the turn
@@ -253,10 +287,17 @@ pub(in crate::engine) fn run_job(taker: Taker) -> bool {
     if taker == Taker::Busy {
         // After a slice, busy processors leave the next to a waiting one
         // for as long as it took; with none due, they look again soon, so
-        // that the spacing never adds to a job's wait.
-        let pause = match ran {
-            Some(step) => busy_pause_after_slice(step.ticks, millis),
-            None => millis * busy_pause_millis(false),
+        // that the spacing never adds to a job's wait. A call's own job is
+        // not spaced: its guest waits for the answer, and slices of it
+        // already ended at the slice points.
+        let parked = shared().iter().any(|service| service.job_parked());
+        let pause = if parked {
+            0
+        } else {
+            match ran {
+                Some(step) => busy_pause_after_slice(step.ticks, millis),
+                None => millis * busy_pause_millis(false),
+            }
         };
         NEXT_BUSY_JOB.store(host::rdtsc().wrapping_add(pause), Ordering::Relaxed);
     }
@@ -274,6 +315,11 @@ fn note_long_step(ticks: u64, millis: u64, taker: Taker) {
             host::processor()
         ));
     }
+}
+
+/// A guest's call waits for a job now.
+pub(in crate::engine) fn job_parked() -> bool {
+    shared().iter().any(|service| service.job_parked())
 }
 
 /// Resumes a job that waits between slices, for a wait outside every job
@@ -412,6 +458,8 @@ fn report(reason: &str) {
     static SEEN: Seen<512> = Seen::new();
     if let Some(dump) = reason.strip_prefix(fault_dump::PREFIX) {
         output::arguments(format_args!("GPU FAULT {dump}\n"));
+        // A lost GPU is the crash a dev boot stops at (`--stop-on-crash`).
+        crate::engine::session::note_crash();
         if let Some(fault) = fault_dump::opening_fault(reason) {
             for line in gpu_fault::kernel_lines(fault, &FAULTS.kept(), FAULTS.seen()) {
                 output::arguments(format_args!("GPU FAULT {line}\n"));
@@ -912,6 +960,18 @@ pub(in crate::engine) fn report_calls(tsc_hz: u64) {
     // Peaks a compile or allocation raised with no GPU line after it.
     report_peaks();
     shared().iter().for_each(|service| report_memory(service));
+    // Stela: the two-plane conversions the display's XR10 surface needs, and
+    // where the last storing pass wrote them, without `--profile`.
+    let extended = stela_drivers::gpu::metal::device::pass_times::take_extended_line();
+    if !extended.is_empty() {
+        output::arguments(format_args!("GPU EXTENDED {extended}\n"));
+    }
+    // Stela: where the CPU composes the main display layer and what its first
+    // word held, against the address the GPU encoded into.
+    let resolution = stela_soc::dcp::compose::take_resolution_line();
+    if !resolution.is_empty() {
+        output::arguments(format_args!("GPU DCP SURFACE {resolution}\n"));
+    }
     let micros = |ticks: u64| u128::from(ticks) * 1_000_000 / u128::from(tsc_hz.max(1));
     // How long submitted work took to be seen complete: the GPU's time plus
     // the wait for its interrupt and a look at the device.
@@ -1042,7 +1102,7 @@ pub(in crate::engine) fn report_calls(tsc_hz: u64) {
         }
         // The compilations calls deferred, which ran outside every turn.
         let jobs = service.take_job_report();
-        if jobs.ran != 0 || jobs.deferred != 0 {
+        if jobs.ran != 0 || jobs.deferred != 0 || service.jobs_waiting() {
             output::arguments(format_args!(
                 "GPU JOBS ran={} total_us={} longest_us={} slices={} longest_slice_us={} \
                  longest_queued_us={} deferred={} repeated={} waiting={} heap_rise={}M from={}M \
@@ -1063,6 +1123,24 @@ pub(in crate::engine) fn report_calls(tsc_hz: u64) {
                 micros(jobs.resumed_after / jobs.resumed.max(1)),
                 micros(jobs.longest_resumed_after),
             ));
+        }
+        // A call's job that has run for seconds names itself: a stuck one is
+        // the guest's black screen.
+        if let Some(stall) = service.job_stall(host::rdtsc()) {
+            let waited = u128::from(stall.waited) * 1_000 / u128::from(tsc_hz.max(1));
+            if waited >= 2_000 {
+                output::arguments(format_args!(
+                    "GPU JOB STALLED operation={:#x} waited_ms={} ran_us={} slices={} \
+                     running={} queued={} locked={}\n",
+                    stall.operation,
+                    waited,
+                    micros(stall.ticks),
+                    stall.slices,
+                    stall.running,
+                    stall.queued,
+                    stall.locked,
+                ));
+            }
         }
     }
     report_lock(tsc_hz);
@@ -1668,6 +1746,11 @@ fn open_gpu(gpu: &Installed, index: usize, bound: &Bound) -> Result<Arc<Shared>,
                 );
                 service.set_job_slicer(slice::start);
                 stela_boot_core::heap::set_allocation_hook(slice::allocation_point);
+                // A processor waiting for the compile lock parks on its
+                // word where the CPU offers MONITOR/MWAIT.
+                if core::arch::x86_64::__cpuid(1).ecx & (1 << 3) != 0 {
+                    compiler::set_park(park_on_lock);
+                }
                 core::mem::forget(compiling);
                 // Imports' exports and driver imports run after their turn
                 // on a stack of their own; without one they stay in it. So

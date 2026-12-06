@@ -465,6 +465,10 @@ fn open_host(
         // region is the store's for the rest of the boot.
         .and_then(|file| translations::install(unsafe { bundle::contents_mut(file) }))
         .filter(|_| handoff.storage.present);
+    // The volume the store lives on and whether this boot's pack is
+    // written: the pipeline store beside the pack is written either way.
+    let store_partition = translation_store.as_ref().and_then(|store| store.partition);
+    let store_writable = translation_store.as_ref().is_some_and(|store| store.writable);
     // The previous translator's pack, which a first boot refills from.
     if let Some(file) = handoff.files[..handoff.file_count]
         .iter()
@@ -549,7 +553,8 @@ fn open_host(
             firmware: host_firmware.clone(),
             processors: native_processors,
             targets: &targets,
-            store: translation_store,
+            store: store_partition,
+            store_writable,
             fdr: fdr_partition,
             network: wants_network,
         },
@@ -1925,19 +1930,30 @@ fn place_devices(
     };
     // `copied`: a bound GPU draws the frames, with no display of its own.
     let firmware_scanout = |copied: bool| {
-        handoff
-            .screen
-            .filter(|screen| screen.available())
-            .map(|screen| {
-                let screen = screen.relocated(layout::physical(screen.base as u64) as usize);
-                let scanout = display::GopScanout::new(screen, options.scanout_mirror);
-                let scanout = match copied {
-                    true => scanout.copying_gpu_frames(),
-                    false => scanout,
-                };
-                alloc::boxed::Box::new(scanout)
-                    as alloc::boxed::Box<dyn stela_soc::machine::Scanout>
-            })
+        handoff.screen.map(|screen| {
+            let screen = screen.relocated(layout::physical(screen.base as u64) as usize);
+            // A firmware screen a GPU's claim retired is still the panel
+            // while Stela's text shows on it (`console::reclaim_after_retirement`
+            // rebinds it): present the guest's frames there instead of
+            // leaving them to a GPU display that never comes. `unfenced`
+            // drops the firmware access fence that retirement sets.
+            let screen = if screen.available() {
+                screen
+            } else {
+                // The console's text kept the retired screen: reclaim it so
+                // Stela's status lines keep drawing there until the guest's
+                // first frame takes the screen.
+                crate::console::reclaim_after_retirement();
+                screen.unfenced()
+            };
+            let scanout = display::GopScanout::new(screen, options.scanout_mirror);
+            let scanout = match copied {
+                true => scanout.copying_gpu_frames(),
+                false => scanout,
+            };
+            alloc::boxed::Box::new(scanout)
+                as alloc::boxed::Box<dyn stela_soc::machine::Scanout>
+        })
     };
     // amdgpu retired the firmware's screen to claim its GPU and gave no
     // display in its place; the Mac keeps a monitor at that screen's mode.
@@ -3416,6 +3432,9 @@ struct Wanted<'a> {
     processors: Option<&'static crate::native_smp::firmware::Capture>,
     targets: &'a [&'a Target],
     store: Option<Guid>,
+    /// Whether this boot's translation pack is written; the store's
+    /// volume is opened either way.
+    store_writable: bool,
     fdr: Option<Guid>,
     /// Whether the mount's own network is needed.
     network: bool,
@@ -3509,6 +3528,7 @@ fn start_devices(
         processors: native_processors,
         targets,
         store: translation_store,
+        store_writable,
         fdr: fdr_partition,
         network: wants_network,
     } = wanted;
@@ -3774,7 +3794,7 @@ fn start_devices(
             }
             disks.profile_callbacks(options.profile);
             if let Some(store) = store {
-                translations::set_partition(store);
+                translations::set_partition(store, store_writable);
                 #[cfg(feature = "nvk")]
                 super::pipelines::prepare();
             }

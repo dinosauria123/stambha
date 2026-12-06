@@ -556,12 +556,19 @@ fn effective_usage(
     // A fragment function may read what it renders to, and on Apple GPUs a
     // kernel keeps its writes to a texture made without shader writes, as
     // Core Animation's compute passes write their render targets.
-    let usage = usage
-        .with(
-            TextureUsage::SHADER_READ,
-            usage.contains(TextureUsage::RENDER_TARGET) && format.contains(C::READ),
-        )
-        .with(TextureUsage::SHADER_WRITE, format.contains(C::WRITE));
+    let usage = usage.with(
+        TextureUsage::SHADER_READ,
+        usage.contains(TextureUsage::RENDER_TARGET) && format.contains(C::READ),
+    );
+    // Stela: a kernel that writes a texture made without SHADER_WRITE (Core
+    // Animation's compute passes do) used to gain the bit here, and with it a
+    // storage view per level of every render target. That filled the 240-entry
+    // binding table: WindowServer held 113 storage descriptors before the
+    // Language Chooser opened. Such a kernel now reads the null descriptor
+    // instead; the display's own render pass still draws through its color
+    // attachment. Restore the line if an effect that must write a target
+    // without declaring SHADER_WRITE matters more than the descriptor budget.
+    // let usage = usage.with(TextureUsage::SHADER_WRITE, format.contains(C::WRITE));
     // No shader writes a multisampled texture, which the shading language
     // reads alone; a driver without multisampled storage images makes no
     // such image storage.
@@ -651,8 +658,15 @@ fn attachment_storage(
     } else {
         1
     };
-    let attachment =
-        capabilities.framebuffer_reads_at(samples) && usage.contains(TextureUsage::RENDER_TARGET);
+    let attachment = capabilities.framebuffer_reads_at(samples)
+        && usage.contains(TextureUsage::RENDER_TARGET)
+        // Stela: a single-sample render target filled the descriptor heap
+        // (92 live when the Language Chooser opened) because every one took a
+        // storage view per level, and the 240-entry binding table cannot grow
+        // it further. Only a multisampled target keeps its views, for the
+        // averaged-attachment kernel; a framebuffer read of a single-sample
+        // target reads the null descriptor the pass binds.
+        && descriptor.texture_type.is_multisample();
     let converted =
         !format.describe().encoding().is_exact() && has_texel_storage(descriptor.texture_type);
     let Some(raw) = raw_texel_format(format).filter(|_| attachment || converted) else {

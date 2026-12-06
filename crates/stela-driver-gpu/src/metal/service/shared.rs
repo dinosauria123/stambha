@@ -261,6 +261,24 @@ pub struct JobReport {
     pub longest_resumed_after: u64,
 }
 
+/// A call's job that has not finished: its operation, how long its call
+/// has waited, and the time and slices the job itself has run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobStall {
+    pub operation: u32,
+    pub waited: u64,
+    pub ticks: u64,
+    pub slices: u64,
+    /// Whether a processor owns the job and has not published it: a whole
+    /// run, or a slice in progress or between slices. `ticks` and `slices`
+    /// describe the last slice it gave back, so a whole run leaves them 0.
+    pub running: bool,
+    /// Jobs queued behind it.
+    pub queued: usize,
+    /// Whether the compile lock is held, by the running job or a stuck one.
+    pub locked: bool,
+}
+
 /// The operation [`Served`] names for the kext's import of wired memory,
 /// which no frontend operation is: past every protocol operation's code.
 pub const IMPORT_OPERATION: u32 = 0xff01;
@@ -1137,6 +1155,30 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             .with(|jobs| !jobs.queued.is_empty() || jobs.active.is_some())
     }
 
+    /// Whether a guest's call waits for a job.
+    pub fn job_parked(&self) -> bool {
+        self.jobs.with(|jobs| !jobs.parked.is_empty())
+    }
+
+    /// The longest-waiting call's job, for a report while it runs.
+    pub fn job_stall(&self, now: u64) -> Option<JobStall> {
+        self.jobs.with(|jobs| {
+            let parked = jobs
+                .parked
+                .iter()
+                .min_by_key(|parked| parked.at)?;
+            Some(JobStall {
+                operation: parked.operation,
+                waited: now.wrapping_sub(parked.at),
+                ticks: jobs.active.as_ref().map_or(0, |active| active.ticks),
+                slices: jobs.active.as_ref().map_or(0, |active| active.slices),
+                running: jobs.running.is_some(),
+                queued: jobs.queued.len(),
+                locked: self.job_lock.lock.held(),
+            })
+        })
+    }
+
     /// Whether a job waits in the queue for a processor to start it.
     pub fn job_queued(&self) -> bool {
         self.jobs.with(|jobs| !jobs.queued.is_empty())
@@ -1819,10 +1861,45 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
     }
 
     fn disconnect(&self, connection: NonZeroU64) {
-        self.jobs.with(|jobs| {
-            jobs.parked
-                .retain(|parked| parked.connection != connection.get());
+        // A connection's parked calls go with it, and so do the queued
+        // compiles they left: a queue of jobs no call can take delays the
+        // calls that remain. A compile already running is kept: it holds a
+        // partially built ELK/ralloc arena that dropping the job's fiber
+        // does not give back, and a WindowServer that fails one call closes
+        // its connection and asks again about fifty seconds later. Keeping
+        // it lets the retry wait on the same compile, which then finishes
+        // (its result is cached) instead of leaking another arena and
+        // starting over. Only a caller that never returns leaves a job to
+        // finish unclaimed.
+        let dropped = self.jobs.with(|jobs| {
+            let mut keys = Vec::new();
+            jobs.parked.retain(|parked| {
+                if parked.connection == connection.get() {
+                    keys.push(parked.key);
+                    false
+                } else {
+                    true
+                }
+            });
+            if keys.is_empty() {
+                return 0;
+            }
+            let before = jobs.queued.len();
+            jobs.queued.retain(|(job, _)| !keys.contains(&job.key));
+            before - jobs.queued.len()
         });
+        if dropped != 0 {
+            (self.host.note)(&alloc::format!(
+                "JOB DROPPED connection={connection} compiles={dropped}: its caller is gone"
+            ));
+        }
+        // What the client held when it closed: a WindowServer that stops
+        // without presenting names its last call here.
+        if let Some(summary) = self.call(|service| service.connection_summary(connection)) {
+            (self.host.note)(&alloc::format!(
+                "CONNECTION CLOSED id={connection} {summary}"
+            ));
+        }
         self.staging
             .with(|staging| staging.retain(|staged| staged.connection != connection.get()));
         self.forget_read_backs(connection);

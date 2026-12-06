@@ -29,13 +29,152 @@ use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use core::{cell::UnsafeCell, ffi::c_int, ffi::c_void, ptr::NonNull};
+use alloc::sync::Arc;
 use stela_contracts::refuse;
+use stela_drivers::bus::dma::memory::{CacheAttribute, PageSource};
+use stela_drivers::gpu::metal::device::display::DisplayFrame;
 use stela_drivers::gpu::metal::kms::{self, Display, Drm, Error as DisplayError, Watched};
+use stela_drivers::gpu::metal::service::DisplayTarget;
+use stela_linux::client::Run;
 use stela_soc::machine::{MonitorId, Scanout, ScanoutFormat, ScanoutMode};
 use stela_soc::scanout::{GpuPresent, GpuStats, Layer};
 
 mod composition;
 pub(in crate::engine) use composition::set_hybrid as set_hybrid_scanout;
+
+/// The GPU's gathering of the guest's rendered surface into a staging buffer
+/// it owns: the buffer's pages, the service that imported it, and the copy
+/// still waiting for the CPU to decode it.
+///
+/// Haswell has no device addresses, so the compose kernel's raw-address
+/// writes reach nothing. The guest's `&b38` surface, though, is written by
+/// the copy engine, which does work: the display has the copy engine gather
+/// its color plane into ordinary system pages the CPU reads, then decodes
+/// them to BGRA and hands the rows to the firmware framebuffer.
+pub(in crate::engine) struct GpuScanout {
+    service: &'static Arc<super::gate::Shared>,
+    target: DisplayTarget,
+    _pages: stela_drivers::bus::dma::memory::PinnedPages,
+    pointer: *const u8,
+    bytes: u64,
+    /// The read whose rows the CPU has yet to decode: its command buffer's
+    /// serial, the row's bytes, the height and a texel's bytes.
+    pending: Option<(u64, u32, u32, u32)>,
+}
+
+impl GpuScanout {
+    /// The read still waiting for the CPU's decode.
+    pub(in crate::engine) fn pending(&self) -> Option<(u64, u32, u32, u32)> {
+        self.pending
+    }
+
+    /// Whether composition `serial` completed: `None` once the device that
+    /// shared the buffer was lost or replaced.
+    pub(in crate::engine) fn composed(&self, serial: u64) -> Option<bool> {
+        self.service.display_composed(&self.target, serial)
+    }
+
+    /// The first byte of the gathered surface, which rows are read from.
+    pub(in crate::engine) fn base(&self) -> *const u8 {
+        self.pointer
+    }
+
+    /// The bytes the gather's buffer holds.
+    pub(in crate::engine) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Forget the composition whose rows were copied (or whose device went).
+    pub(in crate::engine) fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+}
+
+fn runs(pages: &[u64], size: u64) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    for &physical in pages {
+        match runs.last_mut() {
+            Some(last) if last.physical + last.bytes == physical => last.bytes += size,
+            _ => runs.push(Run { physical, bytes: size }),
+        }
+    }
+    runs
+}
+
+/// Gathers `layers`' bottom two-plane surface into a staging buffer with the
+/// GPU's copy engine, or why it declined. The copy is asynchronous: the
+/// caller decodes its rows to the screen once [`GpuScanout::composed`] shows
+/// it complete.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::engine) fn compose_framebuffer(
+    state: &mut Option<GpuScanout>,
+    pitch: u32,
+    width: u32,
+    height: u32,
+    _rows: Range<u32>,
+    layers: &[Layer],
+    physical: &dyn Fn(u64) -> Option<u64>,
+) -> core::result::Result<(), &'static str> {
+    let layers = composition::display_layers(layers, physical, true)?;
+    if state.is_none() {
+        // The working image's rows are half floats, eight bytes a texel: the
+        // staging holds a quarter more than twice a BGRA frame.
+        let frame = u64::from(pitch)
+            .checked_mul(u64::from(height))
+            .ok_or("the firmware framebuffer is too large")?;
+        let bytes = frame
+            .checked_mul(2)
+            .and_then(|twice| twice.checked_add(frame / 4))
+            .ok_or("the firmware framebuffer is too large")?;
+        let pages = crate::native_memory::DRIVER_PAGES
+            .allocate(
+                usize::try_from(bytes).map_err(|_| "the firmware framebuffer is too large")?,
+                super::PAGE as usize,
+                CacheAttribute::WriteBack,
+            )
+            .map_err(|_| "no memory for the GPU's display gather")?;
+        let size = 1u64 << pages.page_shift();
+        let runs = runs(pages.physical_pages(), size);
+        let (fd, pointer) = super::client::export(&runs)
+            .ok_or("the gather buffer could not be exported")?;
+        let service = super::gate::shared().first().ok_or("no GPU service")?;
+        let scanout_bytes = pages.bytes() as u64;
+        let target = match service.share_scanouts(&[(fd, scanout_bytes)]) {
+            Ok(target) => target,
+            Err(_) => {
+                super::client::close_descriptor(fd);
+                return Err("the GPU refused the gather buffer");
+            }
+        };
+        output::arguments(format_args!(
+            "GPU READ staging bytes={scanout_bytes} pages={} pointer={:#x}\n",
+            pages.physical_pages().len(),
+            pointer.as_ptr() as usize,
+        ));
+        *state = Some(GpuScanout {
+            service,
+            target,
+            _pages: pages,
+            pointer: pointer.as_ptr(),
+            bytes: scanout_bytes,
+            pending: None,
+        });
+    }
+    let gpu = state.as_mut().ok_or("the read buffer is not shared")?;
+    let frame = DisplayFrame {
+        pitch,
+        width,
+        rows: 0..height,
+        layers,
+    };
+    let (serial, bytes_per_row, surface_height, texel_bytes) = gpu
+        .service
+        .read_display_image(&gpu.target, 0, &frame)
+        .map_err(|_| "the GPU refused the display read")?;
+    gpu.pending = Some((serial, bytes_per_row, surface_height, texel_bytes));
+    Ok(())
+}
+
 
 /// A GPU's primary node, the DRM master.
 struct Node(c_int);

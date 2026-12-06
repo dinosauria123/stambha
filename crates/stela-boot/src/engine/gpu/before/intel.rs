@@ -207,10 +207,10 @@ impl Drivers {
         ];
         for driver in drivers.into_iter().flatten() {
             if driver == "i915" {
-                // Probe has been failing in display setup with -ENOMEM after
-                // macOS leaves the Haswell panel in a stuck PPS state. The
-                // guest's frames come from lavapipe, so keep GEM/GT and leave
-                // i915's display side out of this experimental image.
+                // The guest's frames go to the firmware framebuffer when no
+                // GPU display is taken (the DCP composes on the CPU), so
+                // i915's display side stays out: its probe used to take the
+                // panel's PPS state down with -ENOMEM after macOS left it on.
                 words.push(alloc::string::String::from("i915.disable_display=1"));
             }
             if table {
