@@ -285,7 +285,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let texel_bytes = 8u64;
         let bytes_per_row = u64::from(width) * texel_bytes;
         let bytes = bytes_per_row * u64::from(height);
-        let stacked: u64 = if layers == 0 { 1 } else { 2 };
+        let stacked: u64 = 1;
         ensure(
             bytes * stacked <= scanout.bytes,
             "the working images fit the scanout buffer",
@@ -325,24 +325,6 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     },
                     region(base_layer),
                     layout(0),
-                    BlitOption::EMPTY,
-                )
-            })
-            .and_then(|()| {
-                // The layer after the rendered ones mirrors the planes.
-                if layers == 0 {
-                    return Ok(());
-                }
-                commands.copy_texture_to_buffer(
-                    &mut self.resolver(),
-                    BlitTexture {
-                        image,
-                        descriptor: &descriptor,
-                        storage: ResourceId::NULL,
-                        blocks: None,
-                    },
-                    region(base_layer + u64::from(layers)),
-                    layout(bytes),
                     BlitOption::EMPTY,
                 )
             })

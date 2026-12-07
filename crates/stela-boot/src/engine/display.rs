@@ -691,12 +691,25 @@ impl Scanout for GopScanout {
         damage: Option<Range<usize>>,
         physical: &dyn Fn(u64) -> Option<u64>,
     ) -> Result<stela_soc::scanout::GpuPresent> {
-        // Stela: the GPU has no buffer addresses on Gen7.5, so the display is
-        // composed on the CPU from the planes the corrected encode writes.
-        let _ = (self, layers, damage, physical);
-        Ok(stela_soc::scanout::GpuPresent::Declined(
-            "the GPU has no buffer addresses; the CPU composes the display",
-        ))
+        let width = self.mode.width;
+        let height = self.mode.height;
+        let pitch = width * 4;
+        let rows = match damage {
+            Some(rows) => rows.start as u32..rows.end as u32,
+            None => 0..height,
+        };
+        match crate::engine::gpu::display::compose_framebuffer(
+            &mut self.gpu,
+            pitch,
+            width,
+            height,
+            rows,
+            layers,
+            physical,
+        ) {
+            Ok(()) => Ok(stela_soc::scanout::GpuPresent::Taken),
+            Err(reason) => Ok(stela_soc::scanout::GpuPresent::Declined(reason)),
+        }
     }
 
     /// Whether a composition the GPU made waits for the CPU's copy to the
