@@ -1454,8 +1454,8 @@ fn rendering(pass: &RenderPassPlan<ImageView>, first: bool, last: bool) -> Rende
     // A stencil resolve following the depth resolve reads the stored depth
     // and stencil samples once the pass ends.
     let follows = follows_depth(pass).is_some();
-    let attachment =
-        |attachment: &RenderingAttachment<ImageView>, depth_stencil: bool| Attachment {
+    let attachment = |attachment: &RenderingAttachment<ImageView>, depth_stencil: bool| {
+        let mut made = Attachment {
             view: attachment.view.texture,
             // The average samples kernel resolves an averaged attachment and a
             // stencil following the depth resolve.
@@ -1476,6 +1476,14 @@ fn rendering(pass: &RenderPassPlan<ImageView>, first: bool, last: bool) -> Rende
             },
             clear: attachment.clear,
         };
+        // Stela: force the display pass to clear magenta, to tell a pass whose
+        // output reaches the image from one whose draws stay black.
+        if !depth_stencil && first && pass.extent == [1366, 768] {
+            made.load_op = AttachmentLoadOp::Clear;
+            made.clear = crate::metal::pass::ClearValue::Float([1.0, 0.0, 1.0, 1.0]);
+        }
+        made
+    };
     // Stela: the largest pass is the display's; its clear colour tells a
     // frame the guest left black from a clear that never reached the image.
     if first && let Some(Some(color)) = pass.color.first() {
