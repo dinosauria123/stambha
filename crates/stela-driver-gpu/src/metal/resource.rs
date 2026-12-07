@@ -561,14 +561,11 @@ fn effective_usage(
         usage.contains(TextureUsage::RENDER_TARGET) && format.contains(C::READ),
     );
     // Stela: a kernel that writes a texture made without SHADER_WRITE (Core
-    // Animation's compute passes do) used to gain the bit here, and with it a
-    // storage view per level of every render target. That filled the 240-entry
-    // binding table: WindowServer held 113 storage descriptors before the
-    // Language Chooser opened. Such a kernel now reads the null descriptor
-    // instead; the display's own render pass still draws through its color
-    // attachment. Restore the line if an effect that must write a target
-    // without declaring SHADER_WRITE matters more than the descriptor budget.
-    // let usage = usage.with(TextureUsage::SHADER_WRITE, format.contains(C::WRITE));
+    // Animation's compute passes do) must gain the bit, or its storage writes
+    // go to the null descriptor and the display stays black. This gives a
+    // storage view per level of every render target, which costs binding
+    // table entries; Haswell's 240-entry table is the limit to watch.
+    let usage = usage.with(TextureUsage::SHADER_WRITE, format.contains(C::WRITE));
     // No shader writes a multisampled texture, which the shading language
     // reads alone; a driver without multisampled storage images makes no
     // such image storage.

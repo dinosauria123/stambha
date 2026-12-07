@@ -1,5 +1,18 @@
 # Haswellビルド再開メモ
 
+> **2026-12-07 21:35 更新（黒の直接原因：SHADER_WRITE除去を戻す）**:
+> `metal/resource.rs::effective_usage` が描画ターゲットの
+> `SHADER_WRITE`（Vulkan STORAGE）を**意図的に外していた**
+> （binding table 節約のため）。Core Animation の compute パスは
+> SHADER_WRITEを宣言せずに描画ターゲットへ書くため、storage view が
+> 生成されず `storage_surface_state=0`（null）へ書き込みが捨てられ、
+> メイン層が黒くなっていた。当該行を復活
+> （`usage.with(SHADER_WRITE, format.contains(C::WRITE))`）。
+> リスク: render target ごとに storage view が増え、240エントリの
+> binding table を圧迫（超過するとパイプライン失敗）。ログで
+> `MESA-INTEL ... STORAGE_IMAGE ...` の減少と、binding table 超過の
+> 有無を確認。新ローダ `6f9fbb0c...`（84,934,656 B）。
+>
 > **2026-12-07 21:15 更新（Boot 158：グローバルサーフェス動作、カーソル出現）**:
 > `HASVK DEV global surface offset=64`。global→SSBO 経路で**GPUフォールト
 > なし**。約900秒で**黒画面＋マウスカーソル**（CPU合成がカーソル層を表示）。
