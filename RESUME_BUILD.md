@@ -1,5 +1,44 @@
 # Haswellビルド再開メモ
 
+## 次回の進め方（区切り時点のロードマップ）
+
+前提: USB は安定版 `6f9fbb0c`（CPU合成・カーソル表示）。コードは
+`haswell-wip`（PR #113 は凍結）。`SUMMARY.md` に外部向け要約あり。
+
+### Phase 1: ハングしない読み出し経路の確立（最優先・enabler）
+- 現状 `copy_texture_to_buffer` を DISPLAY_QUEUE で発行 → ハング/パニック。
+- 既存の **`Device::read_back` / `synchronize_texture`**（managed texture の
+  `MTLTexture.getBytes` 相当）を使う。これは実際に動いている経路。
+- これで working image / 任意の guest texture を安全に CPU へ出せるようにする。
+- 検証: 自前のパターン画像を read_back して一致すること。
+
+### Phase 2: ゲストが「描けているか」の確定
+- read_back で **display working image** と、**アプリのテクスチャ**を採取。
+- 黒ければ fragment 側。opt-in の**デバッグ・フラグメント**（定数マゼンタ等）を
+  AIR→NIR に追加（パスは変更しない＝強制クリアのようなパニックを避ける）。
+- 頂点側は draw の vertex/index を CPU 側で検査（bound buffer の先頭座標）。
+
+### Phase 3: 描画が黒でない場合の表示経路
+- エンコード（`load_texels`）の global→SSBO 書きが正しいか、既知パターンで
+  独立検証（小さな compute で書いて copy engine で読む）。
+- `staged_copies` と DART 平面の一致、IOSurface↔DART の物理ページ比較。
+
+### 既知の確定事項（再調査不要）
+- Haswell は BDA 非対応。内部カーネルの生アドレスは global surface 経由へ
+  書き換え済み（patch `0070`、フォールト無し）。
+- `SHADER_WRITE` 復活で storage image 警告は解消。
+- 表示パスは `load+store`（クリア配送のバグではない）。
+- 表示面とエンコード面の IOSurface ID は一致。
+- GPU 読み出し/2層/強制クリアは不安定（ハング/パニック）。
+
+### ハウスキーピング
+- 安定版: `target/BOOTX64.EFI.6f9fbb0c.bak`（USB と同一）。
+- 経緯・実験版の SHA はこのファイルと `SUMMARY.md` に記録。
+- 再開時: `git checkout haswell-wip`、`./resume-haswell-build.sh`。
+
+---
+
+
 > **2026-12-07 20:20 更新（強制マゼンタ→ゲストパニック、USBを安定版へ）**:
 > マゼンタ強制（CPU合成＋表示パスを強制クリア）は Boot 167 で
 > `GPU RENDER ... clear=true` の後 **228秒で GUEST PANIC → STOP**、
