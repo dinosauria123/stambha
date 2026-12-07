@@ -1,5 +1,24 @@
 # Haswellビルド再開メモ
 
+> **2026-12-07 12:55 更新（不一致の機構：source も DART ページだった）**:
+> `display_layers` は `Layer::planes(physical)` を使い、`physical` は
+> DCP の `Pages::physical(iova)`（**DART 解決後の guest physical**）。
+> つまり GPU 合成/CPU 合成の **source も destination も DART ページ**。
+> ゲストの Metal が描いた **IOSurface（Metal import）の physical** とは
+> 別ページなので、source を読んでもゼロ → 黒。
+> `GPU DCP SURFACE nonzero=0` はこのため。
+> 考えられる修正: display 合成の **source を、surface ID から引いた
+> Metal import の実ページ**（TextureObject の import ranges）にし、
+> destination は DART ページのまま GPU でコピー/合成する。これなら
+> DART/IOMMU モデルを直さずに、描画結果を DCP ページへ移せる。
+> global surface 修正により内部カーネルの生アドレスアクセスも使える。
+> 次の実装候補:
+> 1. `Device` が surface ID から import ranges（Metal import の guest
+>    physical）を返す API を追加。
+> 2. `compose_layers` で `layer.surface != 0` のとき source をその ranges
+>    に差し替え（destination は従来の scanout/DART）。
+> 3. GPU 合成を再有効化して検証（CPU合成はDART読みなので黒のまま）。
+>
 > **2026-12-07 12:40 更新（Boot 159：storage error解消、平面は依然ゼロ）**:
 > `SHADER_WRITE`復活で `STORAGE_IMAGE ... NonReadable` は**0件**に。
 > Language Chooser 起動、`presented_60s` は 2667→3348→3211（約55fps）。
