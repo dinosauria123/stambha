@@ -37,9 +37,11 @@ static RES_REACHED: AtomicU64 = AtomicU64::new(0);
 static RES_VALID: AtomicU64 = AtomicU64::new(0);
 static RES_SAMPLED: AtomicU64 = AtomicU64::new(0);
 static RES_NONZERO: AtomicU64 = AtomicU64::new(0);
+static RES_SURFACE: AtomicU64 = AtomicU64::new(0);
 
 /// Notes where the main layer's first word resolved and what it held, and
-/// how many of a grid of its color words were not zero.
+/// how many of a grid of its color words were not zero, and the IOSurface
+/// ID the layer named.
 fn note_resolution(
     iova: u64,
     physical: Option<u64>,
@@ -47,6 +49,7 @@ fn note_resolution(
     word: u32,
     sampled: u32,
     nonzero: u32,
+    surface: u32,
 ) {
     RES_IOVA.store(iova, Ordering::Relaxed);
     RES_PHYSICAL.store(physical.unwrap_or(u64::MAX), Ordering::Relaxed);
@@ -54,6 +57,7 @@ fn note_resolution(
     RES_REACHED.store(u64::from(reached), Ordering::Relaxed);
     RES_SAMPLED.store(u64::from(sampled), Ordering::Relaxed);
     RES_NONZERO.store(u64::from(nonzero), Ordering::Relaxed);
+    RES_SURFACE.store(u64::from(surface), Ordering::Relaxed);
     RES_VALID.store(1, Ordering::Relaxed);
 }
 
@@ -69,7 +73,8 @@ pub fn take_resolution_line() -> alloc::string::String {
         alloc::format!("{physical:#x}")
     };
     alloc::format!(
-        "iova={:#x} physical={physical} reached={} word={:#010x} nonzero={}/{}",
+        "surface={} iova={:#x} physical={physical} reached={} word={:#010x} nonzero={}/{}",
+        RES_SURFACE.load(Ordering::Relaxed),
         RES_IOVA.load(Ordering::Relaxed),
         RES_REACHED.load(Ordering::Relaxed) != 0,
         RES_WORD.load(Ordering::Relaxed) as u32,
@@ -273,6 +278,7 @@ impl Compose {
                 u32::from_le_bytes(word),
                 sampled,
                 nonzero,
+                layer.id,
             );
         }
         let mut missed = false;
