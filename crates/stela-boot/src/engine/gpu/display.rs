@@ -166,21 +166,20 @@ pub(in crate::engine) fn compose_framebuffer(
         rows: 0..height,
         layers,
     };
-    let (serial, bytes_per_row, surface_height) = match gpu
+    let (serial, bytes_per_row, surface_height, texel_bytes) = match gpu
         .service
-        .gather_display(&gpu.target, 0, &frame)
+        .read_display_image(&gpu.target, 0, &frame)
     {
         Ok(read) => read,
         Err(error) => {
             static REFUSED: AtomicU32 = AtomicU32::new(0);
             if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
-                output::arguments(format_args!("GPU GATHER refused: {error:?}\n"));
+                output::arguments(format_args!("GPU READ refused: {error:?}\n"));
             }
-            return Err("the GPU refused the display gather");
+            return Err("the GPU refused the display read");
         }
     };
-    // A zero texel size asks the flush to decode `&b38` codes.
-    gpu.pending = Some((serial, bytes_per_row, surface_height, 0));
+    gpu.pending = Some((serial, bytes_per_row, surface_height, texel_bytes));
     Ok(())
 }
 

@@ -710,6 +710,62 @@ impl fmt::Display for PassTimes {
     }
 }
 
+static PROBE_AREA: AtomicU64 = AtomicU64::new(0);
+static PROBE_EXTENT: AtomicU64 = AtomicU64::new(0);
+static PROBE_CLEAR_LO: AtomicU64 = AtomicU64::new(0);
+static PROBE_CLEAR_HI: AtomicU64 = AtomicU64::new(0);
+static PROBE_VALID: AtomicU64 = AtomicU64::new(0);
+
+/// Stela: notes the largest render pass's clear colour, the frame's backing
+/// and what the guest clears it to: a display that stays black under a clear
+/// of a colour is not the guest's empty frame.
+pub fn note_render(extent: [u32; 2], clear: [f32; 4]) {
+    let area = u64::from(extent[0]) * u64::from(extent[1]);
+    if area >= PROBE_AREA.load(Ordering::Relaxed) {
+        PROBE_AREA.store(area, Ordering::Relaxed);
+        PROBE_EXTENT.store(
+            (u64::from(extent[0]) << 32) | u64::from(extent[1]),
+            Ordering::Relaxed,
+        );
+        PROBE_CLEAR_LO.store(
+            u64::from(clear[0].to_bits()) | (u64::from(clear[1].to_bits()) << 32),
+            Ordering::Relaxed,
+        );
+        PROBE_CLEAR_HI.store(
+            u64::from(clear[2].to_bits()) | (u64::from(clear[3].to_bits()) << 32),
+            Ordering::Relaxed,
+        );
+        PROBE_VALID.store(1, Ordering::Relaxed);
+    }
+}
+
+/// [`Self::note_render`]'s line since the last call, or the empty string.
+pub fn take_render_line() -> String {
+    if PROBE_VALID.swap(0, Ordering::Relaxed) == 0 {
+        return String::new();
+    }
+    let extent = PROBE_EXTENT.load(Ordering::Relaxed);
+    let lo = PROBE_CLEAR_LO.load(Ordering::Relaxed);
+    let hi = PROBE_CLEAR_HI.load(Ordering::Relaxed);
+    let channel = |packed: u64, high: bool| {
+        let bits = if high {
+            (packed >> 32) as u32
+        } else {
+            packed as u32
+        };
+        f32::from_bits(bits)
+    };
+    alloc::format!(
+        "extent={}x{} clear=[{:.3},{:.3},{:.3},{:.3}]",
+        extent >> 32,
+        extent & 0xffff_ffff,
+        channel(lo, false),
+        channel(lo, true),
+        channel(hi, false),
+        channel(hi, true),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
