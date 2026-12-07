@@ -1,5 +1,18 @@
 # Haswellビルド再開メモ
 
+> **2026-12-07 18:15 更新（Boot 162：device-copy 回収もハング→パニック）**:
+> `gather_display`（コピーエンジンでデバイスコピー→ステージング）を有効化。
+> `SCANOUT gpu gather n=1..3 serial=5 pending` のまま**完了せず**、
+> 278秒で GUEST PANIC → STELA STOPPED（--stop-on-crash）。
+> `GPU DCP SURFACE nonzero=0` は依然。`GPU EXTENDED surface=5 copied=6
+> current=true`。
+> つまり GPU 読み出し/回収系はこの環境で**ハングする**（working image 読みは
+> 完了するが黒、2層/device-copy 回収はハング）。表示側のGPU読み出しは
+> 実用不可。CPU合成（Decline）が唯一安定で、カーソルは `6f9fbb0c` で表示。
+> 描画側の黒は Metal→Vulkan エミュレーションの深部で、反復起動では
+> 切り分け不能。専用のフレームキャプチャ/シェーダ計装が必要。
+> ブランチ `haswell-wip`（PR #113 は凍結）。
+>
 > **2026-12-07 16:45 更新（Boot 161：surface ID は一致、描画自体が黒）**:
 > DCPレイヤのIOSurface IDを記録。`GPU DCP SURFACE surface=5/4` と
 > `GPU EXTENDED surface=5/4` が**一致**（A=B）。つまり表示面とエンコード面
