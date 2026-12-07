@@ -1,5 +1,16 @@
 # Haswellビルド再開メモ
 
+> **2026-12-07 16:45 更新（Boot 161：surface ID は一致、描画自体が黒）**:
+> DCPレイヤのIOSurface IDを記録。`GPU DCP SURFACE surface=5/4` と
+> `GPU EXTENDED surface=5/4` が**一致**（A=B）。つまり表示面とエンコード面
+> は同じで、取り違えではない。一方 Boot 160 の working image 読み出しは
+> `nonblack=0`＝**レンダー先が黒**。よって残る問題は「ゲストの Metal
+> 描画が Haswell 上で黒を出力」する描画側。
+> `MESA-INTEL ... STORAGE_IMAGE ... NonReadable` も一部で再出現（SHADER_WRITE
+> で全解消ではない）。`try_present_gpu` を有効化すると読み出しが黒く
+> **カーソルも消える**ため、表示の観点では `6f9fbb0c`（CPU合成・カーソル表示）
+> が良好。次の調査はゲスト描画（vertex/texture/descriptor）側。
+>
 > **2026-12-07 12:55 更新（不一致の機構：source も DART ページだった）**:
 > `display_layers` は `Layer::planes(physical)` を使い、`physical` は
 > DCP の `Pages::physical(iova)`（**DART 解決後の guest physical**）。
