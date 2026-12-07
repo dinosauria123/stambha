@@ -751,6 +751,23 @@ impl Scanout for GopScanout {
                     return Err(refuse!("the read surface lies past its buffer"));
                 }
                 let pointer = gpu.base();
+                let layer_bytes = rows * bpr;
+                let mut mirror_sampled = 0u64;
+                let mut mirror_nonblack = 0u64;
+                if log && layer_bytes.saturating_mul(2) <= gpu.bytes() as usize {
+                    for y in (0..rows).step_by(16) {
+                        // SAFETY: the mirror layer lies after the rendered one.
+                        let row = unsafe {
+                            core::slice::from_raw_parts(pointer.add(layer_bytes + y * bpr), bpr)
+                        };
+                        for pixel in row.chunks_exact(8).step_by(4) {
+                            mirror_sampled += 1;
+                            if pixel.iter().any(|&byte| byte != 0) {
+                                mirror_nonblack += 1;
+                            }
+                        }
+                    }
+                }
                 let mut sampled = 0u64;
                 let mut nonblack = 0u64;
                 let mut first = None;
@@ -796,7 +813,8 @@ impl Scanout for GopScanout {
                 if log {
                     crate::output::arguments(format_args!(
                         "SCANOUT gpu read n={n} serial={serial} bpr={bpr} height={rows} \
-                         sampled={sampled} nonblack={nonblack} first={first:?}\n"
+                         sampled={sampled} nonblack={nonblack} first={first:?} \
+                         mirror={mirror_nonblack}/{mirror_sampled}\n"
                     ));
                 }
                 if let Some(gpu) = self.gpu.as_mut() {

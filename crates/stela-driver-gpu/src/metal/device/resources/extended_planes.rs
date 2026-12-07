@@ -567,7 +567,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     pub(in crate::metal::device) fn display_image(
         &self,
         surface: u32,
-    ) -> Option<(Image, TextureDescriptor, u64, [u32; 2])> {
+    ) -> Option<(Image, TextureDescriptor, u64, u32, [u32; 2])> {
         self.resources
             .extended_planes
             .iter()
@@ -591,6 +591,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     object.copy.image,
                     texture.descriptor,
                     u64::from(object.copy.base_layer),
+                    object.copy.layers,
                     object.copy.extent,
                 ))
             })

@@ -123,8 +123,7 @@ pub(in crate::engine) fn compose_framebuffer(
             .checked_mul(u64::from(height))
             .ok_or("the firmware framebuffer is too large")?;
         let bytes = frame
-            .checked_mul(2)
-            .and_then(|twice| twice.checked_add(frame / 4))
+            .checked_mul(5)
             .ok_or("the firmware framebuffer is too large")?;
         let pages = crate::native_memory::DRIVER_PAGES
             .allocate(
@@ -167,10 +166,19 @@ pub(in crate::engine) fn compose_framebuffer(
         rows: 0..height,
         layers,
     };
-    let (serial, bytes_per_row, surface_height, texel_bytes) = gpu
+    let (serial, bytes_per_row, surface_height, texel_bytes) = match gpu
         .service
         .read_display_image(&gpu.target, 0, &frame)
-        .map_err(|_| "the GPU refused the display read")?;
+    {
+        Ok(read) => read,
+        Err(error) => {
+            static REFUSED: AtomicU32 = AtomicU32::new(0);
+            if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+                output::arguments(format_args!("GPU READ refused: {error:?}\n"));
+            }
+            return Err("the GPU refused the display read");
+        }
+    };
     gpu.pending = Some((serial, bytes_per_row, surface_height, texel_bytes));
     Ok(())
 }

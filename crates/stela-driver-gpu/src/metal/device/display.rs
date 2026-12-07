@@ -278,40 +278,36 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .ok_or(Error::Unsupported(
                 "a display frame without a two-plane surface",
             ))?;
-        let (image, mut descriptor, base_layer, extent) = self
+        let (image, mut descriptor, base_layer, layers, extent) = self
             .display_image(layer.surface)
             .ok_or(Error::Unsupported("the surface keeps no working image"))?;
         let [width, height] = extent;
         let texel_bytes = 8u64;
         let bytes_per_row = u64::from(width) * texel_bytes;
         let bytes = bytes_per_row * u64::from(height);
+        let stacked: u64 = if layers == 0 { 1 } else { 2 };
         ensure(
-            bytes <= scanout.bytes,
-            "the working image fits the scanout buffer",
+            bytes * stacked <= scanout.bytes,
+            "the working images fit the scanout buffer",
         )?;
         // The working image holds its texels as half floats whatever the
-        // surface's plane format is.
+        // surface's plane format is, in `layers + 2` array layers.
         descriptor.pixel_format = PixelFormat::Rgba16Float;
-        let source = BlitTexture {
-            image,
-            descriptor: &descriptor,
-            storage: ResourceId::NULL,
-            blocks: None,
-        };
-        let region = Region {
-            slice: base_layer,
+        descriptor.array_length = u64::from(layers) + 2;
+        let region = |slice: u64| Region {
+            slice,
             level: 0,
             origin: [0, 0, 0],
             size: [u64::from(width), u64::from(height), 1],
         };
-        let destination = BufferLayout {
+        let layout = |offset: u64| BufferLayout {
             buffer: BufferRef {
                 buffer: scanout.buffer,
                 offset: 0,
                 address: scanout.address,
                 length: scanout.bytes,
             },
-            offset: 0,
+            offset,
             bytes_per_row,
             bytes_per_image: 0,
         };
@@ -321,9 +317,32 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .and_then(|()| {
                 commands.copy_texture_to_buffer(
                     &mut self.resolver(),
-                    source,
-                    region,
-                    destination,
+                    BlitTexture {
+                        image,
+                        descriptor: &descriptor,
+                        storage: ResourceId::NULL,
+                        blocks: None,
+                    },
+                    region(base_layer),
+                    layout(0),
+                    BlitOption::EMPTY,
+                )
+            })
+            .and_then(|()| {
+                // The layer after the rendered ones mirrors the planes.
+                if layers == 0 {
+                    return Ok(());
+                }
+                commands.copy_texture_to_buffer(
+                    &mut self.resolver(),
+                    BlitTexture {
+                        image,
+                        descriptor: &descriptor,
+                        storage: ResourceId::NULL,
+                        blocks: None,
+                    },
+                    region(base_layer + u64::from(layers)),
+                    layout(bytes),
                     BlitOption::EMPTY,
                 )
             })

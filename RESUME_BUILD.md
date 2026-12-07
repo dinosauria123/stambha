@@ -1,5 +1,28 @@
 # Haswellビルド再開メモ
 
+> **2026-12-07 09:35 更新（調査結論：ゲストのbuffer address経路が本丸）**:
+> Boot 157（2層読み出し）は `serial=5 pending` のまま完了せず停止。
+> 単層は完了・全黒。重要なのは、`anv_GetBufferDeviceAddress`が
+> `anv_address_physical`（有効なGTT VA）を返す一方、Gen7.5は
+> `has_a64_buffer_access=false` で**シェーダの64bit global access
+> (nir_load_global/store_global)が使えない**こと。ゲストMetalの
+> 頂点/インデックス/argument buffer参照は`gpuAddress`からの
+> `load_global`で行われ、これがGen7.5で無効 → **描画が実質no-opで黒**。
+> 内部カーネルだけでなく**ゲストシェーダ**も同じ制約。
+> 既存の`Emulations::BUFFER_ADDRESSES`は admission を通すだけで、
+> **ランタイム（load_global→SSBO/descriptor lowering）は未実装**。
+> これが黒画面の最上位原因。
+> 必要作業（本格移植）:
+> 1. `gpuAddress`に**合成トークン**（buffer descriptor index + offset）を
+>    載せ、引数テーブルの`BUFFER_ADDRESSES`に書く。
+> 2. `metal_compiler.c`で`load_global/store_global(table+const)`を
+>    `load_ssbo/store_ssbo(descriptor, offset)`へlowering
+>    （`stela_metal_buffer_reads`が既に同パターンを解析している）。
+> 3. バッファをSSBOディスクリプタとしてヒープにbind（サイズで境界）。
+> 4. 内部カーネルも同様にSSBO化（compose/store/load_texels）。
+> 5. 妥当性検証（頂点/インデックスの描画から）。
+> USBは`89457272`（2層・ハング版）が入ったまま。安定は`ee61b61c`。
+>
 > **2026-12-06 09:35 更新（方針1：SSBO/descriptor 移植の作業計画）**:
 > Haswellは`bufferDeviceAddress`非対応で、内部カーネルの
 > `nir_load_global/store_global`（compose, store/load_texels）が全てno-op。
