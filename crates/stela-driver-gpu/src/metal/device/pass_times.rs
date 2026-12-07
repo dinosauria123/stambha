@@ -714,12 +714,13 @@ static PROBE_AREA: AtomicU64 = AtomicU64::new(0);
 static PROBE_EXTENT: AtomicU64 = AtomicU64::new(0);
 static PROBE_CLEAR_LO: AtomicU64 = AtomicU64::new(0);
 static PROBE_CLEAR_HI: AtomicU64 = AtomicU64::new(0);
+static PROBE_FLAGS: AtomicU64 = AtomicU64::new(0);
 static PROBE_VALID: AtomicU64 = AtomicU64::new(0);
 
 /// Stela: notes the largest render pass's clear colour, the frame's backing
 /// and what the guest clears it to: a display that stays black under a clear
 /// of a colour is not the guest's empty frame.
-pub fn note_render(extent: [u32; 2], clear: [f32; 4]) {
+pub fn note_render(extent: [u32; 2], clear: [f32; 4], clears: bool, stores: bool) {
     let area = u64::from(extent[0]) * u64::from(extent[1]);
     if area >= PROBE_AREA.load(Ordering::Relaxed) {
         PROBE_AREA.store(area, Ordering::Relaxed);
@@ -727,6 +728,7 @@ pub fn note_render(extent: [u32; 2], clear: [f32; 4]) {
             (u64::from(extent[0]) << 32) | u64::from(extent[1]),
             Ordering::Relaxed,
         );
+        PROBE_FLAGS.store(u64::from(clears) | (u64::from(stores) << 1), Ordering::Relaxed);
         PROBE_CLEAR_LO.store(
             u64::from(clear[0].to_bits()) | (u64::from(clear[1].to_bits()) << 32),
             Ordering::Relaxed,
@@ -755,10 +757,13 @@ pub fn take_render_line() -> String {
         };
         f32::from_bits(bits)
     };
+    let flags = PROBE_FLAGS.load(Ordering::Relaxed);
     alloc::format!(
-        "extent={}x{} clear=[{:.3},{:.3},{:.3},{:.3}]",
+        "extent={}x{} clear={} store={} clear=[{:.3},{:.3},{:.3},{:.3}]",
         extent >> 32,
         extent & 0xffff_ffff,
+        flags & 1 != 0,
+        flags & 2 != 0,
         channel(lo, false),
         channel(lo, true),
         channel(hi, false),

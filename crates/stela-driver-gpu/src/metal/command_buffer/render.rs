@@ -1480,7 +1480,12 @@ fn rendering(pass: &RenderPassPlan<ImageView>, first: bool, last: bool) -> Rende
     // frame the guest left black from a clear that never reached the image.
     if first && let Some(Some(color)) = pass.color.first() {
         if let crate::metal::pass::ClearValue::Float(clear) = &color.clear {
-            crate::metal::device::pass_times::note_render(pass.extent, *clear);
+            crate::metal::device::pass_times::note_render(
+                pass.extent,
+                *clear,
+                matches!(color.load_op, AttachmentLoadOp::Clear),
+                matches!(color.store_op, AttachmentStoreOp::Store),
+            );
         }
     }
     Rendering {
