@@ -1,5 +1,26 @@
 # Haswellビルド再開メモ
 
+> **2026-12-07 10:05 更新（実装方針：Gen7.5の32bitグローバルサーフェス）**:
+> ELKの`nir_intrinsic_load_global`/`store_global`は`assert(devinfo->ver >= 8)`
+> で、Gen7.5ではA64メッセージ（存在しない）を出すため実質no-op。一方、
+> 非A64の**untyped surface read/write**（SSBOが使う
+> `ELK_SHADER_OPCODE_UNTYPED_SURFACE_READ/WRITE_LOGICAL`）はGen7.5で動く。
+> softpin/31bit PPGTTと`LOW_HEAP_MAX_ADDRESS=2GiB-1`の既存パッチ群は、
+> まさにこの「32bitオフセットでグローバル空間を舐める」前提を整えている。
+> 実装（本命・ドライバ側）:
+> 1. ANV: **base=0・RAW・最大サイズのグローバルサーフェス状態**を1つ作り、
+>    固定BTI（例: 予約インデックス）で全パイプラインのbinding tableに張る。
+> 2. ELK `elk_fs_nir.cpp`: `ver < 8` の `load_global`/`store_global`
+>    （およびglobal atomic）を、**低32bitアドレス**をオフセットにした
+>    `UNTYPED_SURFACE_READ/WRITE_LOGICAL`（surface=グローバルBTI）へ下ろす。
+>    `assert(ver>=8)`のA64分岐をGen7.5分岐に置換。
+> 3. アドレスは<2GiB（31bit PPGTT）なので32bitに収まる。範囲チェック。
+> 4. `nir_lower_global_access`相当の整合（無い場合）と、内部カーネル
+>    （compose/store/load_texels）も同じ経路で動くことを確認。
+> これが通れば、ゲストのargument buffer/device pointerも内部カーネルも
+> 一括で動く可能性が高い（SSBOコンパイラ移植より小さく、汎用）。
+> USBは`89457272`（2層・ハング版）。安定は`ee61b61c`。
+>
 > **2026-12-07 09:35 更新（調査結論：ゲストのbuffer address経路が本丸）**:
 > Boot 157（2層読み出し）は `serial=5 pending` のまま完了せず停止。
 > 単層は完了・全黒。重要なのは、`anv_GetBufferDeviceAddress`が
