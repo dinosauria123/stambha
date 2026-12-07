@@ -1,5 +1,23 @@
 # Haswellビルド再開メモ
 
+> **2026-12-07 10:50 更新（実装：Gen7.5 グローバルサーフェス＋global→SSBO）**:
+> 設計どおり実装し、Mesa をビルド成功（patch `0070-global-ppgtt-surface.patch`）。
+> - `anv_device.c`: base=0・range=0x7fffffff・STORAGE の
+>   `global_surface_state` を確保（`HASVK DEV global surface offset=...`）。
+> - `anv_private.h`: `ANV_DESCRIPTOR_SET_GLOBAL` と field。
+> - `genX_cmd_buffer.c::emit_binding_table`: GLOBAL の BTI を
+>   `global_surface_state.offset` に。
+> - `anv_nir_apply_pipeline_layout.c`: Gen7.5 で **BTI を1つ予約**し、
+>   `nir_load_global`/`store_global`/global atomic を
+>   `nir_load_ssbo`/`store_ssbo`（`bti`, 低32bit offset）へ書き換える
+>   `stela_lower_global_to_ssbo` を追加（ELK 変更不要。`load_ssbo` の
+>   非A64 untyped surface 経路がそのまま使える）。
+> - ブート側: `try_present_gpu` を **Decline** にし、CPU合成で
+>   （エンコードが書いた）DART平面を読む検証に切替。
+> これで**ゲストの buffer/argument buffer** と**内部カーネル**の生
+> アドレスアクセスが一括で動く見込み。次の起動で UI が出るか確認。
+> USB は `89457272` のまま（要差し替え）。
+>
 > **2026-12-07 10:45 更新（深掘り：グローバルサーフェス実装の具体設計）**:
 > ANV hasvk の BTI/サーフェス状態の実装を調査。**BTI 0 を予約して
 > base=0 のグローバルサーフェスを常時張る**のが最小で整合的。
