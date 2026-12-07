@@ -1,5 +1,20 @@
 # Haswellビルド再開メモ
 
+> **2026-12-07 21:15 更新（Boot 158：グローバルサーフェス動作、カーソル出現）**:
+> `HASVK DEV global surface offset=64`。global→SSBO 経路で**GPUフォールト
+> なし**。約900秒で**黒画面＋マウスカーソル**（CPU合成がカーソル層を表示）。
+> ただしメイン `&b38` 層は黒のまま、`presented_60s` は 3→0（WindowServer
+> がほぼpresentせず、PerfPowerServices 再起動）。`SCANOUT present` は
+> 944秒に2回（nonblack=0→10の灰色）のみ。
+> 残る顕著なエラー: `MESA-INTEL: error: Bound a image to a descriptor
+> where the descriptor does not have NonReadable set and the image does not
+> have a corresponding SPIR-V format enum.`（
+> `genX_cmd_buffer.c:2305`、`STORAGE_IMAGE` の `surface_state.offset==0`）。
+> これは**ゲストのストレージイメージ（&b38等）の surface state が0**で、
+> 画像書き込みが届かない可能性が高い＝メイン層が黒い次の原因。
+> 次の調査対象: 画像生成の usage/format（format-free storage）と
+> `storage_surface_state` の生成条件。USBは`49dac5b0`。
+>
 > **2026-12-07 10:50 更新（実装：Gen7.5 グローバルサーフェス＋global→SSBO）**:
 > 設計どおり実装し、Mesa をビルド成功（patch `0070-global-ppgtt-surface.patch`）。
 > - `anv_device.c`: base=0・range=0x7fffffff・STORAGE の
