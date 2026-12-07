@@ -1,5 +1,16 @@
 # Haswellビルド再開メモ
 
+> **2026-12-07 19:55 更新（フレーム/シェーダ計装：clear プローブとマゼンタ強制）**:
+> 表示パスのクリア色を記録するプローブを追加。Boot 164で
+> `GPU RENDER extent=1366x768 clear=false store=true clear=[0,0,0,0]`
+> ＝表示パスは**クリアせずロード＋描画**（色は既定で無効）。
+> 決定的テストとして表示パスを**強制マゼンタでクリア**（`render.rs` の
+> `rendering()`）。Boot 165は252秒で `HASVK EXEC` のまま**ハング**し、
+> 読み出し/present/Chooser 無し。強制クリアでGPU/ゲストが固まる。
+> 結論: GPU読み出し（gather/2層）も強制クリアも**不安定でハング**。
+> 反復起動での描画デバッグは実用限界。計装（`GPU RENDER`、max passの
+> clear/load/store）は実装済み。ブランチ `haswell-wip`（PR #113 凍結）。
+>
 > **2026-12-07 18:15 更新（Boot 162：device-copy 回収もハング→パニック）**:
 > `gather_display`（コピーエンジンでデバイスコピー→ステージング）を有効化。
 > `SCANOUT gpu gather n=1..3 serial=5 pending` のまま**完了せず**、
