@@ -741,8 +741,9 @@ impl Scanout for GopScanout {
                 let bpr = bytes_per_row as usize;
                 let rows = (surface_height as usize).min(height);
                 let texel = texel_bytes as usize;
-                if texel != 8
-                    || bpr < width * texel
+                let row_texels = if texel == 0 { 4 } else { texel };
+                if !(texel == 0 || texel == 8)
+                    || bpr < width * row_texels
                     || rows.saturating_mul(bpr) as u64 > gpu.bytes()
                 {
                     if let Some(gpu) = self.gpu.as_mut() {
@@ -780,19 +781,25 @@ impl Scanout for GopScanout {
                         // row's width * texel bytes fit its pitch.
                         let source =
                             unsafe { core::slice::from_raw_parts(pointer.add(y * bpr), bpr) };
-                        for (x, pixel) in row[..row_bytes].chunks_exact_mut(4).enumerate() {
-                            let at = x * texel;
-                            let red = half_to_f32(source[at], source[at + 1]);
-                            let green = half_to_f32(source[at + 2], source[at + 3]);
-                            let blue = half_to_f32(source[at + 4], source[at + 5]);
-                            // The plane's display value, clamped and widened.
-                            let channel = |value: f32| {
-                                (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-                            };
-                            pixel[0] = channel(blue);
-                            pixel[1] = channel(green);
-                            pixel[2] = channel(red);
-                            pixel[3] = 255;
+                        if texel == 0 {
+                            // `&b38` color words decode to opaque BGRA in place.
+                            row[..row_bytes].copy_from_slice(&source[..row_bytes]);
+                            stela_soc::scanout::xr10_row(&mut row[..row_bytes]);
+                        } else {
+                            for (x, pixel) in row[..row_bytes].chunks_exact_mut(4).enumerate() {
+                                let at = x * texel;
+                                let red = half_to_f32(source[at], source[at + 1]);
+                                let green = half_to_f32(source[at + 2], source[at + 3]);
+                                let blue = half_to_f32(source[at + 4], source[at + 5]);
+                                // The plane's display value, clamped and widened.
+                                let channel = |value: f32| {
+                                    (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                                };
+                                pixel[0] = channel(blue);
+                                pixel[1] = channel(green);
+                                pixel[2] = channel(red);
+                                pixel[3] = 255;
+                            }
                         }
                         if log {
                             for (x, pixel) in row[..row_bytes].chunks_exact(4).enumerate().step_by(16)
