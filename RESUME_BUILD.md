@@ -1,5 +1,18 @@
 # Haswellビルド再開メモ
 
+> **2026-12-07 12:40 更新（Boot 159：storage error解消、平面は依然ゼロ）**:
+> `SHADER_WRITE`復活で `STORAGE_IMAGE ... NonReadable` は**0件**に。
+> Language Chooser 起動、`presented_60s` は 2667→3348→3211（約55fps）。
+> しかし `GPU DCP SURFACE ... nonzero=0/256` は**依然ゼロ**、CPU合成の
+> 非黒は26点のみ。ビーチボール（ゲストはビジー）。
+> つまり **storage書き込み自体は直ったが、エンコードが書く
+> IOSurface（Metal import）の物理ページと、DCP DART が解決する
+> physical が別**（`iova=0x0→physical=0x8a5ad8000` 等がゼロ）。
+> 残る本丸は **IOSurface平面とDART/IPAの物理ページ不一致**。
+> 次の調査: ゲストの dart-dispext0 が IOSurface の physical を指しているか、
+> 我々の DART 解決モデルと Metal import のページを比較。
+> ブランチは `haswell-wip`（PR #113 は凍結、以後 push しない）。
+>
 > **2026-12-07 21:35 更新（黒の直接原因：SHADER_WRITE除去を戻す）**:
 > `metal/resource.rs::effective_usage` が描画ターゲットの
 > `SHADER_WRITE`（Vulkan STORAGE）を**意図的に外していた**
