@@ -691,25 +691,13 @@ impl Scanout for GopScanout {
         damage: Option<Range<usize>>,
         physical: &dyn Fn(u64) -> Option<u64>,
     ) -> Result<stela_soc::scanout::GpuPresent> {
-        let width = self.mode.width;
-        let height = self.mode.height;
-        let pitch = width * 4;
-        let rows = match damage {
-            Some(rows) => rows.start as u32..rows.end as u32,
-            None => 0..height,
-        };
-        match crate::engine::gpu::display::compose_framebuffer(
-            &mut self.gpu,
-            pitch,
-            width,
-            height,
-            rows,
-            layers,
-            physical,
-        ) {
-            Ok(()) => Ok(stela_soc::scanout::GpuPresent::Taken),
-            Err(reason) => Ok(stela_soc::scanout::GpuPresent::Declined(reason)),
-        }
+        // Stela: compose on the CPU from the planes the encode writes, so the
+        // display stays up (and shows the cursor) while the magenta probe
+        // tests whether the render reaches those planes.
+        let _ = (self, layers, damage, physical);
+        Ok(stela_soc::scanout::GpuPresent::Declined(
+            "the CPU composes the display; the magenta probe is in the render",
+        ))
     }
 
     /// Whether a composition the GPU made waits for the CPU's copy to the

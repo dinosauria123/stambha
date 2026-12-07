@@ -1,5 +1,15 @@
 # Haswellビルド再開メモ
 
+> **2026-12-07 20:20 更新（強制マゼンタ→ゲストパニック、USBを安定版へ）**:
+> マゼンタ強制（CPU合成＋表示パスを強制クリア）は Boot 167 で
+> `GPU RENDER ... clear=true` の後 **228秒で GUEST PANIC → STOP**、
+> バックライトも落ちる。GPU読み出し/強制クリア/2層など**GPU操作系の
+> 計装は全て不安定**（ハング or パニック）。実装可能な計装（`GPU RENDER`
+> の clear/load/store）は残し、強制マゼンタは撤回。
+> **USB を安定版 `6f9fbb0c`（CPU合成・カーソル表示）へ復元**。
+> 描画側の黒は専用環境（GPUを止めない frame capture / シェーダ計装）が
+> 必要。ブランチ `haswell-wip`（PR #113 凍結）。
+>
 > **2026-12-07 19:55 更新（フレーム/シェーダ計装：clear プローブとマゼンタ強制）**:
 > 表示パスのクリア色を記録するプローブを追加。Boot 164で
 > `GPU RENDER extent=1366x768 clear=false store=true clear=[0,0,0,0]`
