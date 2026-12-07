@@ -1,5 +1,42 @@
 # Haswellビルド再開メモ
 
+> **2026-12-07 10:45 更新（深掘り：グローバルサーフェス実装の具体設計）**:
+> ANV hasvk の BTI/サーフェス状態の実装を調査。**BTI 0 を予約して
+> base=0 のグローバルサーフェスを常時張る**のが最小で整合的。
+> 具体手順（ファイル・関数・定数）:
+> 1. `anv_private.h`:
+>    - `struct anv_device` に `struct anv_state global_surface_state;` 追加。
+>    - `#define ANV_DESCRIPTOR_SET_GLOBAL (UINT8_MAX - 6)`（NULL=-5,
+>      PUSH=-4, DESCRIPTORS=-3, WORK_GROUPS=-2, SHADER_CONST=-1,
+>      COLOR=MAX の空き）。
+> 2. `anv_device.c`（デバイス初期化、`null_surface_state` の直後）:
+>    `global_surface_state` を surface_state_pool から確保し
+>    `anv_fill_buffer_surface_state(device, st, ISL_FORMAT_R32_UINT,
+>    ISL_SWIZZLE_IDENTITY, ISL_SURF_USAGE_STORAGE_BIT,
+>    {.bo=NULL,.offset=0}, 0x7fffffff, 4)`。
+>    （base 0 ＝ PPGTT 全体、size 2GiB-1。softpin で常駐）
+> 3. `anv_nir_apply_pipeline_layout.c`: レイアウト計算の**前**に
+>    `map->surface_count = 1; map->surface_to_descriptor[0].set =
+>    ANV_DESCRIPTOR_SET_GLOBAL;`。以後の実バインディングは BTI 1.. に
+>    割り当て（合計 ≤ MAX_BINDING_TABLE_SIZE=240）。
+> 4. `genX_cmd_buffer.c::emit_binding_table`: `case
+>    ANV_DESCRIPTOR_SET_GLOBAL:` で
+>    `bt_map[s] = device->global_surface_state.offset + state_offset;`。
+> 5. `elk_fs_nir.cpp::fs_nir_emit_global`（`load_global`/`store_global`）:
+>    `devinfo->ver < 8` なら、`nir_intrinsic_load_ssbo`/`store_ssbo` の
+>    非A64分岐をテンプレートに、
+>    `SURFACE_LOGICAL_SRC_SURFACE = elk_imm_ud(0)`（BTI 0）,
+>    `ADDRESS = アドレスの低32bit`, で
+>    `ELK_SHADER_OPCODE_UNTYPED_SURFACE_READ/WRITE_LOGICAL` を発行。
+>    `assert(ver>=8)` の A64 分岐を `ver<8` 分岐に置換。
+> 6. アドレスは 31bit PPGTT（<2GiB）なので 32bit に収まる。範囲チェックを
+>    付ける。`load_global_constant` は `load_constant`（UBO）経由なので
+>    まず不要。global atomic は後回し。
+> これで**ゲストの device pointer/argument buffer** と**内部カーネル**の
+> 両方が、既存の storage-image と同じ untyped surface 経路で動く。
+> リスク: BTI 0 予約の副作用、サーフェスサイズ上限、RAWフォーマットの
+> untyped read/write 可否。実装は次段。USBは`89457272`（実験版）。
+>
 > **2026-12-07 10:05 更新（実装方針：Gen7.5の32bitグローバルサーフェス）**:
 > ELKの`nir_intrinsic_load_global`/`store_global`は`assert(devinfo->ver >= 8)`
 > で、Gen7.5ではA64メッセージ（存在しない）を出すため実質no-op。一方、
