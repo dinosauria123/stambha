@@ -89,9 +89,14 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         {
             self.note_unlinked_varyings(&pipeline);
         }
-        let adopted = self.adopt_render_pipeline(call, made?);
-        trace("new_render_pipeline step=reply");
-        adopted
+        // Answered while its compile goes on: the log names it once more.
+        if let Ok(id) = &made
+            && self.device.render_pipeline_pending(*id)
+            && let Some(noted) = self.noted.as_mut()
+        {
+            noted.push_str(" compiling_in_background");
+        }
+        self.adopt_render_pipeline(call, made?)
     }
 
     /// Adds to the platform's log line of a pipeline whose fragment inputs

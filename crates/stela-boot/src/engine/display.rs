@@ -404,8 +404,13 @@ fn texel_channel(texel: usize, source: &[u8], at: usize, channel: usize) -> u8 {
 /// line starts `DCP `.
 pub fn print_log(entry: &DisplayLog) {
     output::arguments(format_args!("{entry}\n"));
-    if let DisplayLog::Pacing(pacing) = entry {
-        super::session::presented(pacing.presented);
+    match entry {
+        DisplayLog::Pacing(pacing) => super::session::presented(pacing.presented),
+        // Logged at every close: WindowServer exited, however it did.
+        DisplayLog::Call { name, .. } if *name == stela_soc::dcp::iomfb::CLIENT_CLOSE => {
+            super::session::display_closed();
+        }
+        _ => {}
     }
 }
 
