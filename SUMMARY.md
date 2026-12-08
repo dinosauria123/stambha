@@ -1,4 +1,8 @@
-# Stambha Haswell Port — Current Status (`haswell-port`)
+# Stambha Haswell Port — Current Status
+
+Branch `haswell-wip`, HEAD `9c248ea00`, build version **0.6.5**. This file
+describes the tree as of 2026-12-09: the stable magenta baseline. The
+boot-by-boot record from the bring-up is kept in §8.
 
 ## 1. Goal
 
@@ -12,75 +16,163 @@ composition.
 
 - The macOS guest boots and reaches **WindowServer / MenuBarAgent / Language
   Chooser** (about 290–300 s warm, about 950 s cold).
-- The guest keeps presenting tens of frames per second (`presented_60s` in the
-  thousands).
-- The host screen is still **black** (the cursor does not appear either).
-  Depending on the path, an i915 context reset may occur at about 300 s
-  (composition through the device copy).
+- The display path is proven end to end **when a diagnostic fallback fills
+  every fragment shader with magenta**: the working image of IOSurface
+  `surface=11`, texture `10` (`R32G32B32A32Sfloat`, 1366x768, layer 0) is read
+  back by the GPU on the read-back queue and presented through `GopScanout`.
+  The first full magenta screen appears at ~367 s.
+- Boot 198 (the stable build) ran 26 minutes with WindowServer, MenuBarAgent,
+  Language Chooser and VTDecoderXPCService alive: no panic, no CPU watchdog,
+  backlight on.
+- With the guest's real fragment shaders the same storage stays black. The
+  composite is `fixed_frag_lph_cpf`, which takes ~37 s to compile and whose
+  `spc` specialization used to fail the trivial allocator outright, which
+  hasvk reported as out-of-memory and WindowServer took as fatal (§4).
+- The **encode** (working image to IOSurface planes / device copy) still does
+  not write anything on Haswell, so the plane-based CPU composer path remains
+  unusable. The presentation above deliberately bypasses it.
+
+The stable baseline is therefore: 0.6.5, the global magenta fallback in
+`elk_fs.cpp` (`magenta_all = true`, no long compile), working-image
+presentation at 1 Hz, the 1 s working-image probe, the descriptor heap
+`[78, 78, 78, 2, 2]`, and the USB `stela.cfg` restored.
 
 ## 3. Display path in the current source
 
-- `engine/display.rs`: `GopScanout` presents DCP frames to the firmware
-  framebuffer; `Staged` writes rows into a hidden buffer and flips.
-- `engine/gpu/display.rs`: `compose_framebuffer` starts a read of the display's
-  working image into host-cached memory through the same GPU copy a managed
-  texture's `getBytes` takes; the CPU decodes the rows once it completes. A
-  non-presenting probe reads it and logs `probe=true` pixels while the CPU
-  composer stays on screen.
-- `metal/device/display.rs`: `ScanoutBuffer` (import plus a native composition
-  buffer), `compose_display` / `gather_display`, and
-  `begin_display_read_back`, which reads the working image by the
-  `getBytes` path rather than `copy_texture_to_buffer` on the display queue.
-- `resources/extended_planes.rs`: the device copy of the `&b38` surface,
-  `display_copy` / `display_image`, and tracking of the encoded copy.
-- `pass_times.rs`: records, per surface, the copy the encode actually wrote.
-- Boot `flush`: converts Rgba16Float to BGRA on the CPU (`half_to_f32`), or
-  decodes with `xr10_row`.
+`GopScanout` presents DCP frames to the firmware framebuffer; `Staged` writes
+rows into a hidden buffer and flips (`engine/display.rs:104`).
 
-## 4. Root cause (confirmed)
+- `engine/display.rs:718` `try_present_gpu` never presents: it starts a
+  non-presenting working-image probe through `compose_framebuffer` and returns
+  `GpuPresent::Declined`, so the CPU keeps the screen.
+- `engine/display.rs:759` `flush` runs on the vblank timer: every
+  `probe_every = tsc_hz` (1 s, `:560`) it starts a read-back when none is
+  pending, and decodes the rows of a completed one to BGRA for the firmware
+  framebuffer.
+- `engine/gpu/display.rs:214` `compose_framebuffer` / `start_probe` reach the
+  working image.
+- `metal/device/display.rs:315` `begin_display_read_back` resolves the
+  surface's working image (`display_image`: texture, format, base layer,
+  layers, extent) and takes the managed-texture `getBytes` copy, not
+  `copy_texture_to_buffer` on the display queue.
+- `metal/device/resources/read_back.rs:29` `READ_BACK_QUEUE = u64::MAX`; the
+  copy is committed there by `begin_image_read_back`.
+- `metal/binding.rs:1245` descriptor heap `[78, 78, 78, 2, 2]` (sampled,
+  storage, samplers, texel buffers) for the no-`descriptor_indexing` case,
+  sized from the 193/196/201 measurements in the comment above it.
+- The working image is `R32G32B32A32Sfloat` because Haswell's render-target
+  write stores 32-bit components even when the image was declared RGBA16F
+  (boot 187/188); the read-back decodes 16-byte texels as full floats.
 
-Haswell has no `bufferDeviceAddress` (`hasvk/anv_device.c`:
-`has_a64_buffer_access = ver >= 8 && softpin`, false on Gen7.5). The internal
-kernels (`metal_abi.c`: `compose`, `store_texels`, `load_texels`) read and write
-through raw `nir_load_global` / `store_global` addresses, which are **no-ops on
-Haswell**.
+## 4. Why the guest's own UI is still black
 
-- `load_texels` (encode: working image to IOSurface planes / device copy) cannot
-  write.
-- So the guest's rendered output never reaches the IOSurface, and no
-  display-side workaround can recover it.
-- Both the `direct` and `copied` paths end in this kernel.
-- The cursor (BGRA), which appeared in earlier boots, came from a different
-  path.
+Three separate problems remain, in the order they block each other.
+
+1. **`fixed_frag_lph_cpf` takes ~37 s to compile, and one specialization
+   failed it.** It is Core Animation's generic Vfx compositor and the shader
+   that actually draws the UI. ELK needs ~37 s of GPU work for its ~42k
+   instructions. That is the only fragment shader WindowServer compiles that
+   is expensive; the others are `attachment_clear_frag_lph`, `BLORP-clear` /
+   `BLORP-copy` and `SimpleTextureFragment`.
+   - The `fixed_vert_lph_spc` specialization has more live values than
+     Haswell's 128 GRFs at one virtual register each. The Stela fast path ran
+     the trivial allocator for every `fixed_frag_lph_cpf` variant and set
+     `allocated = true` even after `assign_regs_trivial()` failed. `run_fs`
+     returned false, `elk_compile_fs` returned NULL, and hasvk reported
+     `VK_ERROR_OUT_OF_HOST_MEMORY`; the service logged `GPU REFUSED out of
+     memory in operation 769` and WindowServer crashed in CoreAnimation ~14
+     times until its userspace watchdog fired. This was not device memory
+     (`GPU MEMORY ... oom=0`). The build below uses the trivial allocator only
+     when it fits and otherwise runs the scheduler's allocator (which reuses
+     and spills), and logs which path and why a fragment compile failed.
+   - Running the ~37 s compile on an AP trips XNU's `AppleARMWatchDogTimer`
+     (`WDT timeout: CPU N failed to respond`).
+   - Pinning every queued job to the boot CPU removes the CPU watchdog but the
+     compile then takes 181 s, WindowServer reconnects ~14 times, and its
+     userspace watchdog panics after 120 s. The pin is removed again: every
+     processor takes the job.
+   - Setting the shader aside (magenta) keeps the display alive and proves the
+     composite writes nothing else: no other shader fills that storage.
+2. **The real shaders' storage-image bindings are rejected.** Mesa/hasvk logs
+   `Bound a image to a descriptor ... does not have a corresponding SPIR-V
+   format enum` (`genX_cmd_buffer.c:2303`/`2305`), so the 32-bit working
+   image's raw view no longer matches the storage-image form the guest's
+   shaders expect and their draws are dropped (boot 195/197).
+3. **The internal kernels cannot write.** Haswell has no
+   `bufferDeviceAddress` (`hasvk/anv_device.c`: `has_a64_buffer_access = ver
+   >= 8 && softpin`, false on Gen7.5). `load_texels` / `store_texels` and the
+   composition kernels in `metal_abi.c` address memory through raw
+   `nir_load_global` / `store_global`, which are no-ops here, so the encode
+   never reaches the IOSurface planes or the device copy (boot 189). Both the
+   `direct` and `copied` paths end in this kernel. This is why the display
+   presents the working image directly instead of composing the planes.
 
 ## 5. Build and operation
 
 - Build: `./resume-haswell-build.sh` (`cargo xtask gpu nvk --jobs 8` then
-  `cargo xtask dist`), with `STELA_VULKAN_INTEL_HASVK=1`.
-- Write: replace `EFI/BOOT/BOOTX64.EFI` with
-  `target/boot/x86_64-unknown-uefi/release/stela-dist.efi`, and set
-  `stela_version` in `EFI/stela/setup.json` to the first 16 hex digits.
+  `cargo xtask dist`), with `STELA_VULKAN_INTEL_HASVK=1` (and
+  `STELA_VULKAN_AMD=1`). Vulkan drivers land in
+  `target/gpu/nvk/vulkan-drivers`: `nouveau`, `intel_hasvk`, `amd`.
+- Artifact: `target/boot/x86_64-unknown-uefi/release/stela-dist.efi`
+  (85,658,112 B, SHA-256 `d10384db…` for the real-shader allocator test; the
+  stable magenta baseline is `3d33c6f2…`, 85,657,600 B).
+- Write: replace `EFI/BOOT/BOOTX64.EFI` with that file, and set
+  `stela_version` in `EFI/stela/setup.json` to the first 16 hex digits of its
+  SHA-256. `stela.cfg` and `setup.json` live on the USB stick and are not in
+  the repository, so they cannot be checked from the tree.
 - Diagnostics: `./target/release/stambha log <boot.log> -o <out> -y --dry-run`.
   The log is a 16 MiB ring; find `BOOT LOG FILE ... boot=N`.
-- `--stop-on-crash` shortens cycles. Stable loaders are kept as
+  `--stop-on-crash` shortens cycles. Stable loaders are kept as
   `target/BOOTX64.EFI.<sha16>.bak`.
 
-## 6. Scope and PR
+## 6. Scope
 
-- Branch `haswell-port`: **27 commits, 68 files (+4266 / -245)**.
-- Includes the Mesa patch set, `RESUME_BUILD.md`, and
-  `resume-haswell-build.sh`.
+- Branch `haswell-wip` has upstream **v0.6.5 merged** (`dcfa9e546`). Since
+  `v0.6.5`: **51 commits, 199 files (+12967 / -1762)**.
+- The local Haswell changes kept across that merge are: 32-bit working images,
+  direct working-image presentation, the descriptor heap rebalance, backlight
+  power, fault diagnostics, and the session diagnostics from 0.6.5.
+- Mesa patch set: **92 patches** (`0001`–`0092`) in
+  `third_party/patches/mesa/`, applied by `xtask` on top of series base
+  `62733e69`; the submodule work tree is at `9d728b54` (`elk/stela: compile
+  the fixed Vfx shader when the trivial allocator runs out`), recorded in
+  `.git/modules/mesa/stela-series`.
+- The Mesa gitlink is held at the series base by `xtask`'s `hold_pin`
+  (`git update-index --assume-unchanged`, `xtask/src/gpu/fetch.rs:192`), so
+  `git status` stays clean while the submodule HEAD differs. That is
+  intentional: read the real state with `git -C third_party/mesa log -1`.
 
-## 7. Next work (main line)
+## 7. Next work
 
-- Phase 1 (done): the display read-back now takes the managed-texture
-  `getBytes` path on the read-back queue, and a self-made pattern reads back
-  exactly in a working image of the two-plane form. No
-  `copy_texture_to_buffer` remains on the display queue.
-- Phase 2 (started): a non-presenting probe reads the display working image
-  every so often and logs `nonblack` pixels while the CPU composer stays on
-  screen. A non-black result locates the problem in the display copy; black
-  moves on to fragment/vertex instrumentation.
+In order:
+
+1. Boot the real-shader allocator test (`d10384db`). Look for
+   `ELK FS fixed_frag trivial … regs: …` and `ELK FS fixed_frag_lph_cpf
+   failed: …`; if the `spc` variant now compiles, `new_render_pipeline`
+   should stop returning `out of memory` and WindowServer should stop
+   crashing. Check the probe: `SCANOUT gpu read … nonblack=` and
+   `SCANOUT present`.
+2. If the compile still trips the CPU watchdog, cache the compiled pipeline so
+   the 37 s is paid once per shader, not per boot (the Metal binary archive /
+   Mesa pipeline cache), or give AP slices a minimum pause so the guest can
+   check in.
+3. Fix the `NonReadable` storage-image bindings (`VkFormat` 0 in hasvk's
+   report) if the real shaders' draws are still rejected.
+
+Later, to stop depending on the working-image presentation, the
+encode/kernel port is still the main line:
+
+1. Port the internal kernels to **descriptor/SSBO addressing**, a runtime
+   implementation of the `BUFFER_ADDRESSES` emulation.
+2. Turn the plane/device-copy targets into linear storage images and use
+   `image_store` / `image_load`.
+3. If needed, implement the runtime for the guest's bindless /
+   argument-buffer path.
+4. Once the encode can write the planes, the existing CPU composer plus
+   `GopScanout` should be able to show the UI.
+
+## 8. Boot-by-boot history (169–199)
+
 - Boot 169 found a separate blocker: WindowServer exhausted the 118 storage
   image descriptors (`storage=113+5/118`) creating a 10-level texture, and
   the guest panicked (black screen, backlight off). Textures that did not
@@ -265,58 +357,19 @@ Haswell**.
   test is to drop the magenta fallback again: 0.6.5 sets a second long
   pipeline compile aside and backgrounds compiles, which may keep the
   WindowServer watchdog from firing where 0.6.2 did not.
-
-The encode/kernel port remains the main line:
-
-1. Port the internal kernels to **descriptor/SSBO addressing**, a runtime
-   implementation of the `BUFFER_ADDRESSES` emulation.
-2. Turn the plane/device-copy targets into linear storage images and use
-   `image_store` / `image_load`.
-3. If needed, implement the runtime for the guest's bindless /
-   argument-buffer path.
-4. Once the encode can write the planes, the existing CPU composer plus
-   `GopScanout` should be able to show the UI.
-
-## Haswell display bring-up: where it stands (2026-12-09)
-
-The display path works end to end when the diagnostic fallback fills every
-fragment shader with magenta: the working image of IOSurface `surface=11`,
-texture `10` (`R32G32B32A32Sfloat`, 1366x768, layer 0) is read back by the
-GPU on the read-back queue and presented. Boot 198/199 showed that solid
-magenta at ~367-389 s with no panic.
-
-With the real fragment shaders the same storage stays black. The only
-fragment shaders WindowServer compiles are:
-
-- `fixed_frag_lph_cpf` - Core Animation's generic Vfx compositor, ~42k
-  instructions; ELK needs ~37 s for it on Haswell.
-- `attachment_clear_frag_lph` - attachment clears.
-- `BLORP-clear` / `BLORP-copy` - Mesa internal.
-- `SimpleTextureFragment` - a texture blit.
-
-So the UI is drawn by `fixed_frag_lph_cpf`. Setting it aside (magenta) leaves
-the display storage black, which proves the composite does not write the
-storage through any other shader. Running it for real means surviving the
-single 37 s compile:
-
-- Letting the background compile run on an AP trips XNU's
-  `AppleARMWatchDogTimer` (`WDT timeout: CPU N failed to respond`).
-- Pinning every queued job to the boot CPU removes the CPU WDT, but the jobs
-  then never run (`GPU JOBS waiting=true ran=0`), WindowServer crashes ~14
-  times, and its userspace watchdog panics after 120 s.
-
-The stable baseline is therefore the 0.6.5 build with the global magenta
-fallback (no long compile), the working-image presentation, the 1 s probe,
-the descriptor heap `[78,78,78,2,2]` and the restored `stela.cfg`. Boot 198
-ran 26 minutes with WindowServer, MenuBarAgent, Language Chooser and
-VTDecoderXPCService alive and no panic.
-
-Next, in order:
-
-1. Let the single `fixed_frag_lph_cpf` compile finish on the boot CPU while
-   the APs keep taking all other jobs (pin only the long compile, not every
-   queued job), or give AP slices a minimum pause so the guest can check in.
-2. Cache the compiled pipeline so the 37 s is paid once per shader, not per
-   boot (the Metal binary archive / Mesa pipeline cache).
-3. Fix the `NonReadable` storage-image bindings (`VkFormat` 0 in hasvk's
-   report) that the real shaders hit.
+- Boots 201–211 dropped the fallback. The real `spc` variant of
+  `fixed_frag_lph_cpf` is the one that fails: every `GPU REFUSED out of
+  memory in operation 769` follows `MESA: warning: ELK FS name
+  fixed_frag_lph_cpf` and `GPU LONG TURN … vertex=fixed_vert_lph_spc
+  fragment=fixed_frag_lph_cpf`, while `GPU MEMORY` stays `oom=0`. The trivial
+  allocator refused it (`Ran out of regs on trivial allocator`) and hasvk
+  turned the NULL program into `VK_ERROR_OUT_OF_HOST_MEMORY`. Boot 211's
+  boot-CPU pin made the same compile take 181 s and WindowServer crashed 14
+  times before its 120 s userspace watchdog; boot 210's AP run compiled in
+  36.6 s (2899 slices, longest 852 ms) but the guest panicked with
+  `WDT timeout: CPU 2 failed to respond` after the compile.
+- The next build (`d10384db`, 0.6.5, `magenta_all = false`, Mesa
+  `9d728b54`, patch `0092`) makes `fixed_frag_lph_cpf` use the scheduler's
+  allocator only when the trivial one does not fit, removes the parked-job
+  boot-CPU pin again, and logs the trivial register count plus the ELK
+  failure reason. Write it to the stick and boot 212.
