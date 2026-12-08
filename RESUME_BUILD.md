@@ -638,6 +638,20 @@
 > `5b90ba3e9e530684`（85,657,600 B）、`stela_release=0.6.5`。
 > USB: 新ローダ SHA-256 `5b90ba3e9e530684ec29c7c2faae9ebd55231776478218c1493bdfc2b450e479`。
 >
+> **2026-12-09（Boot 211：CPU WDT は解消、WindowServer が飢えて panic）**:
+> boot CPU 固定で CPU WDT は出なくなったが、`GPU JOBS waiting=true ran=0` が
+> 続き、WindowServer が 14 回クラッシュ。`userspace watchdog timeout: no
+> successful checkins from WindowServer in 120 seconds` で 506 秒に panic。
+> pin が強すぎて job が実行されないのが原因。
+>
+> **2026-12-09（区切り：安定 magenta ベースラインへ）**:
+> global magenta fallback、working image 優先、1 秒 probe、heap `[78,78,78,2,2]`、
+> `stela.cfg` 復元の 0.6.5 ビルドに戻した（pin は parked のみに戻す）。
+> 作業ツリーは `f0df812a8` としてコミット。
+> USB: 新ローダ SHA-256 `3d33c6f223a5fae0883b2840026edb61476030b968de55f645d131e3fb36f634`
+> （85,657,600 B）、`setup.json` は `stela_version=3d33c6f223a5fae0`、
+> `stela_release=0.6.5`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
 > **2026-12-08（Boot 203：WDT 解消、しかし working image は黒）**:
 > `ELK FS set aside fixed_frag_lph_cpf` のみで、他の shader は実コンパイル。
 > WDT / panic なしで 444 秒まで動作。macOS は
