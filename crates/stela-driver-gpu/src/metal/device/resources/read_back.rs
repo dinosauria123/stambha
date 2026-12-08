@@ -14,12 +14,12 @@ use crate::metal::{
     device::{Device, TextureId, pins::Scope},
     error::{Error, Result},
     pixel_format::{Encoding, PixelFormat},
-    resource::CpuAccess,
+    resource::{CpuAccess, TextureDescriptor},
     shader::Compiler,
     vulkan::{
         BufferCreate, BufferUsage, MemoryProperties,
         backend::{Backend, BufferAllocation, Object},
-        object::{BufferInfo, MemoryRequest},
+        object::{BufferInfo, Image, MemoryRequest},
     },
 };
 use core::ptr::NonNull;
@@ -90,6 +90,76 @@ impl ReadBack {
 }
 
 impl<B: Backend, C: Compiler> Device<B, C> {
+    /// Starts the read of `region` of `image`, an IOSurface's working image
+    /// that no texture owns, into host-cached memory by a GPU copy that
+    /// connection `key` commits on its read-back queue. `descriptor` names
+    /// the image's format and extent, and `strides`/`length` lay the rows out
+    /// as the caller reads them; the image allows transfer-source copies.
+    /// This is the path [`Self::begin_read_back`] takes for a texture, which
+    /// the display's working image has none of.
+    pub fn begin_image_read_back(
+        &mut self,
+        key: u64,
+        image: Image,
+        descriptor: &TextureDescriptor,
+        region: &Region,
+        strides: Strides,
+        length: usize,
+    ) -> Result<ReadBack> {
+        let (copy, rows) = self.image_region(descriptor, region, strides, length)?;
+        let format = descriptor.pixel_format;
+        let description = format.describe();
+        let stored = match description.encoding() {
+            Encoding::Exact => rows.packed_bytes,
+            _ => stored_len(description, rows.packed_bytes),
+        };
+        let info = BufferInfo {
+            size: stored as u64,
+            usage: BufferUsage::TRANSFER_DST,
+            flags: BufferCreate::EMPTY,
+        };
+        let request = MemoryRequest {
+            required: MemoryProperties::HOST_VISIBLE | MemoryProperties::HOST_COHERENT,
+            preferred: MemoryProperties::HOST_CACHED,
+            mapped: true,
+        };
+        let staging = self.make_buffer(&info, request)?;
+        self.allocated += staging.allocated;
+        let Some(host) = self.backend.host_bytes(staging.memory, 0, stored as u64) else {
+            self.free_staging(staging);
+            return Err(Error::Unsupported(
+                "image reads without coherent host memory",
+            ));
+        };
+        let mut commands = self.new_command_buffer();
+        let recorded = commands
+            .begin_blit()
+            .and_then(|()| commands.read_back(image, staging.buffer, copy))
+            .and_then(|()| commands.end_encoding(&mut self.resolver()));
+        let committed = match recorded {
+            Ok(()) => self.commit_on(key, READ_BACK_QUEUE, commands),
+            Err(error) => {
+                self.discard(commands);
+                Err(error)
+            }
+        };
+        let serial = match committed {
+            Ok(serial) => serial,
+            Err(error) => {
+                self.free_staging(staging);
+                return Err(error);
+            }
+        };
+        Ok(ReadBack {
+            staging,
+            host,
+            stored,
+            format,
+            rows,
+            serial,
+        })
+    }
+
     /// Starts the read of `region` of texture `id` into `length` bytes laid
     /// out by `strides`, as [`Self::get_bytes`] reads it, by a GPU copy that
     /// connection `key` commits: `None` for a texture the CPU reaches

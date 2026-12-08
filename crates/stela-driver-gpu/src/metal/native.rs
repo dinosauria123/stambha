@@ -501,6 +501,14 @@ const IDLE_WAIT_NS: u64 = 1_000_000_000;
 /// a step counts as waited when it does.
 const IDLE_STEP_NS: u64 = 200_000_000;
 
+/// An image whose memory is at least this many bytes is allocated in the
+/// call's turn, not left to a job. A job holds the compile lock while a
+/// large image's memory is made, and a pipeline waiting behind it stalled
+/// for 25 s when WindowServer made a 3840x2159 `Managed` texture (boot 170).
+/// The turn holds another call for the few milliseconds the allocation
+/// takes instead.
+const DEFER_IMAGE_MEMORY_LIMIT: u64 = 32 << 20;
+
 /// What the idle steps proved before the backend is dropped.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum IdleProof {
@@ -1433,6 +1441,11 @@ impl NativeBackend {
             tiling: resource.tiling,
             own: resource.own,
         };
+        // A large image's memory is made in the turn, not as a job that
+        // holds the compile lock (`DEFER_IMAGE_MEMORY_LIMIT`).
+        if needs.size >= DEFER_IMAGE_MEMORY_LIMIT {
+            return false;
+        }
         let gone = self.deferral.gone();
         let job = match self
             .memories

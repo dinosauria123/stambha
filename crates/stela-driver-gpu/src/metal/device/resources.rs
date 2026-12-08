@@ -189,6 +189,11 @@ struct TestedCopyObject {
     view: AttachmentView<()>,
     aspect: ImageAspects,
     copy: TestedCopy,
+    /// Whether `copy` is a working image a render pass attached, rather than
+    /// a copy of an attachment's raw texels taken for a framebuffer read.
+    working: bool,
+    /// The format the working image was created with.
+    working_format: Option<crate::metal::vulkan::Format>,
     memory: Memory,
     bytes: u64,
     image_view: ImageView,
@@ -1751,6 +1756,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 view,
                 aspect,
                 copy,
+                working: false,
+                working_format: None,
                 memory,
                 bytes,
                 image_view,
@@ -1919,6 +1926,20 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         length: usize,
     ) -> Result<(BufferImageCopy, CpuRows)> {
         let descriptor = &self.resources.textures.get(id.0)?.descriptor;
+        self.image_region(descriptor, region, strides, length)
+    }
+
+    /// The copy of `region` of an image described by `descriptor`, of its
+    /// color aspect, and the ranges of its rows in `length` bytes laid out
+    /// by `strides`: a working image no texture object owns is read by the
+    /// same path as one that is ([`Self::begin_image_read_back`]).
+    fn image_region(
+        &self,
+        descriptor: &TextureDescriptor,
+        region: &Region,
+        strides: Strides,
+        length: usize,
+    ) -> Result<(BufferImageCopy, CpuRows)> {
         let shape = RowShape::of(descriptor, region, strides)?;
         let aspect = cpu_aspect(descriptor.pixel_format.describe())?;
         let (subresource, offset, extent) = region.resolve(descriptor, aspect)?;

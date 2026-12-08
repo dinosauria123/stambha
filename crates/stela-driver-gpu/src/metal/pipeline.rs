@@ -1091,6 +1091,14 @@ fn color_format(
     if caps.contains(FormatCapabilities::RAW_RENDER) {
         return raw_texel_format(format).ok_or(Error::Unsupported("color attachment pixel format"));
     }
+    // A two-plane extended-range surface renders in a working image of full
+    // floats: Haswell's render target write stores 32-bit components, so the
+    // image's texels are 32 bits a channel rather than half floats.
+    if let crate::metal::pixel_format::Encoding::ExtendedRange(codes) = description.encoding()
+        && codes.planes
+    {
+        return Ok(crate::metal::vulkan::Format::R32G32B32A32Sfloat);
+    }
     Ok(description
         .realization
         .map_err(|_| Error::Unsupported("color attachment pixel format"))?

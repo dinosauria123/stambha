@@ -262,6 +262,15 @@ pub(in crate::engine) fn run_job(taker: Taker) -> bool {
     if taker == Taker::Busy && now < NEXT_BUSY_JOB.load(Ordering::Relaxed) {
         return false;
     }
+    // A call parked on a job belongs on the boot processor: a guest PE's
+    // guest watchdog counts the time its processor spends away, and the
+    // generic Vfx fragment shader takes about a minute to compile. The boot
+    // processor's own Linux work is what a slice holds up, and its 100 ms
+    // pause lets that go on.
+    let parked = shared().iter().any(|service| service.job_parked());
+    if parked && taker != Taker::Boot {
+        return false;
+    }
     let older = millis * taker.after_millis();
     let resume_after = millis * taker.resume_after_millis();
     let mut ran = None;

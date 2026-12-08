@@ -349,6 +349,7 @@ fn connections_report_why_the_lost_device_did_not_reopen() {
                     REPORTED.fetch_add(1, Ordering::Relaxed);
                 }
             },
+            trace: |_| {},
             note: |_| {},
             ticks: || 0,
             served: |_| {},

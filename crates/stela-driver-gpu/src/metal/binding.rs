@@ -1231,15 +1231,18 @@ impl HeapLayout {
             // 240 entries per stage, so the heap must fit it. Its update-
             // after-bind limits still report a million images, which the
             // layout pass cannot place. 238 leaves the two entries the set
-            // places before these arrays. Sampled images take 76: the
-            // language chooser held 52 to 67 at once. Storage images take
-            // 118: it held 93 live SHADER_WRITE views and a 10-level storage
-            // texture asks for one more view per level, while a 102-slot heap
-            // left it short. Samplers take 32: the window server and chooser
-            // used at most 26, and the 56 before it wasted slots storage
-            // needed. Texel buffers keep 6 each.
+            // places before these arrays. Boot 171 ran out of sampled images
+            // at 75 of 76 (a 4K wallpaper's strips each took one) while
+            // samplers used 11 of 32 and texel buffers none. Boot 193 ran out
+            // of samplers at 27 of 28 (27 + 20 requested) once WindowServer's
+            // real fragment shaders ran, while storage images used 3 of 118.
+            // Sampled images take 78, storage images 106 (the 10-level
+            // explicit storage texture and WindowServer's real shaders need
+            // ~91), samplers 50, and texel buffers 2 each. Boot 196 then ran
+            // out of storage images at 87 of 88 when WindowServer's real
+            // shaders ran.
             if !physical.features.descriptor_indexing {
-                layout.counts = [76, 118, 32, 6, 6];
+                layout.counts = [78, 106, 50, 2, 2];
             }
         }
         layout

@@ -12,14 +12,11 @@
 //! itself, whose planes it keeps a device copy of, is composed from the
 //! copy instead: a WindowServer framebuffer's rows then never cross the bus
 //! twice.
+use super::resources::{ReadBack, Strides};
 use super::{Device, pins::Scope};
 use crate::metal::{
-    abi::BlitOption,
-    binding::{ComposeArguments, ComposeFormat, ComposeLayer, ResourceId},
-    command_buffer::{
-        BufferRef,
-        blit::{BlitTexture, BufferLayout, Region},
-    },
+    binding::{ComposeArguments, ComposeFormat, ComposeLayer},
+    command_buffer::{BufferRef, blit::Region},
     error::{Error, Result, ensure},
     pixel_format::PixelFormat,
     shader::Compiler,
@@ -107,6 +104,34 @@ pub struct DisplayFrame {
 struct Imported {
     memory: Memory,
     buffer: Buffer,
+}
+
+/// One texture over an IOSurface, for the display probe: how many
+/// attachment views the passes made, how many tested color copies and
+/// working images it keeps, and its format and extent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurfaceTexture {
+    pub id: u32,
+    pub views: u32,
+    pub colors: u32,
+    pub working: u32,
+    pub pixel_format: crate::metal::pixel_format::PixelFormat,
+    pub extent: [u32; 2],
+}
+
+/// What an IOSurface's working image holds, for the display's probe: the
+/// texture over the surface, the formats the surface and the image use, and
+/// the image's rendered array layers and extent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisplayImageInfo {
+    pub texture: u32,
+    pub attachment_views: u32,
+    pub surface_textures: Vec<SurfaceTexture>,
+    pub pixel_format: crate::metal::pixel_format::PixelFormat,
+    pub working_format: Option<crate::metal::vulkan::Format>,
+    pub base_layer: u32,
+    pub layers: u32,
+    pub extent: [u32; 2],
 }
 
 impl<B: Backend, C: Compiler> Device<B, C> {
@@ -258,87 +283,70 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
     }
 
-    /// Copies the working image of `frame`'s bottom two-plane surface, as
-    /// its passes rendered it in half floats, into `scanout` with the copy
-    /// engine, and answers the command buffer's serial, the row's bytes, the
-    /// height and a texel's bytes. The CPU converts them to BGRA, which needs
-    /// no buffer device address, unlike the plane encode.
-    pub fn read_display_image(
+    /// IOSurface `surface`'s working-image layers: the texture over it, the
+    /// first rendered layer, how many layers the passes rendered, the image's
+    /// extent, and the surface's and image's formats. The layer after the
+    /// rendered ones mirrors the encoded planes.
+    pub fn display_image_info(&self, surface: u32) -> Option<DisplayImageInfo> {
+        self.display_image(surface).map(
+            |(texture, attachment_views, working_format, _, descriptor, base_layer, layers, extent)| {
+                DisplayImageInfo {
+                    texture,
+                    attachment_views,
+                    surface_textures: self.surface_textures(surface),
+                    pixel_format: descriptor.pixel_format,
+                    working_format,
+                    base_layer: base_layer as u32,
+                    layers,
+                    extent,
+                }
+            },
+        )
+    }
+
+    /// Starts the read of the working image of `frame`'s bottom two-plane
+    /// surface, as its passes rendered it, into host-cached memory by a GPU
+    /// copy that connection `key` commits on its read-back queue. The read is
+    /// the same one `getBytes` takes for a texture, which does not hang on a
+    /// device without buffer device addresses, and the CPU converts its
+    /// texels to BGRA once it completes. Answers the read, the row's bytes,
+    /// the image's height and the bytes of one of its texels.
+    pub fn begin_display_read_back(
         &mut self,
-        scanout: &ScanoutBuffer,
-        frame: &DisplayFrame,
-    ) -> Result<(u64, u32, u32, u32)> {
+        key: u64,
+        surface: u32,
+    ) -> Result<(ReadBack, u32, u32, u32)> {
         self.ensure_admission()?;
-        let layer = frame
-            .layers
-            .iter()
-            .find(|layer| {
-                matches!(layer.format, ComposeFormat::Xr10A8) && layer.surface != 0
-            })
-            .ok_or(Error::Unsupported(
-                "a display frame without a two-plane surface",
-            ))?;
-        let (image, mut descriptor, base_layer, layers, extent) = self
-            .display_image(layer.surface)
+        let (_, _, working_format, image, mut descriptor, base_layer, layers, extent) = self
+            .display_image(surface)
             .ok_or(Error::Unsupported("the surface keeps no working image"))?;
         let [width, height] = extent;
-        let texel_bytes = 8u64;
-        let bytes_per_row = u64::from(width) * texel_bytes;
-        let bytes = bytes_per_row * u64::from(height);
-        let stacked: u64 = 1;
-        ensure(
-            bytes * stacked <= scanout.bytes,
-            "the working images fit the scanout buffer",
-        )?;
-        // The working image holds its texels as half floats whatever the
-        // surface's plane format is, in `layers + 2` array layers.
-        descriptor.pixel_format = PixelFormat::Rgba16Float;
+        // The working image holds its texels in the format it was made with,
+        // in `layers + 2` array layers.
+        let (pixel_format, texel) = match working_format {
+            Some(crate::metal::vulkan::Format::R32G32B32A32Sfloat) => {
+                (PixelFormat::Rgba32Float, 16u64)
+            }
+            _ => (PixelFormat::Rgba16Float, 8u64),
+        };
+        descriptor.pixel_format = pixel_format;
         descriptor.array_length = u64::from(layers) + 2;
-        let region = |slice: u64| Region {
-            slice,
+        let bytes_per_row = u64::from(width) * texel;
+        let region = Region {
+            slice: base_layer,
             level: 0,
             origin: [0, 0, 0],
             size: [u64::from(width), u64::from(height), 1],
         };
-        let layout = |offset: u64| BufferLayout {
-            buffer: BufferRef {
-                buffer: scanout.buffer,
-                offset: 0,
-                address: scanout.address,
-                length: scanout.bytes,
-            },
-            offset,
+        let strides = Strides {
             bytes_per_row,
             bytes_per_image: 0,
         };
-        let mut commands = self.new_command_buffer();
-        let recorded = commands
-            .begin_blit()
-            .and_then(|()| {
-                commands.copy_texture_to_buffer(
-                    &mut self.resolver(),
-                    BlitTexture {
-                        image,
-                        descriptor: &descriptor,
-                        storage: ResourceId::NULL,
-                        blocks: None,
-                    },
-                    region(base_layer),
-                    layout(0),
-                    BlitOption::EMPTY,
-                )
-            })
-            .and_then(|()| commands.end_encoding(&mut self.resolver()));
-        match recorded {
-            Ok(()) => {
-                let serial = self.commit_on(0, DISPLAY_QUEUE, commands)?;
-                Ok((serial, bytes_per_row as u32, height, texel_bytes as u32))
-            }
-            Err(error) => {
-                self.discard(commands);
-                Err(error)
-            }
-        }
+        let length = usize::try_from(bytes_per_row * u64::from(height))
+            .map_err(|_| Error::Unsupported("a working image larger than the address space"))?;
+        let read_back =
+            self.begin_image_read_back(key, image, &descriptor, &region, strides, length)?;
+        Ok((read_back, bytes_per_row as u32, height, texel as u32))
     }
 
     fn compose_layers(

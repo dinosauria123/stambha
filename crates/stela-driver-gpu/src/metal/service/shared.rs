@@ -2362,6 +2362,7 @@ mod tests {
         stack: 0x4000,
         run: |_, call| call(),
         report: |_| {},
+        trace: |_| {},
         note: |_| {},
         ticks: || 7,
         served: |_| {},

@@ -36,6 +36,499 @@
 - 経緯・実験版の SHA はこのファイルと `SUMMARY.md` に記録。
 - 再開時: `git checkout haswell-wip`、`./resume-haswell-build.sh`。
 
+> **2026-12-07（Phase 1 実装：ハングしない read-back 経路）**:
+> 表示側の `copy_texture_to_buffer`（`DISPLAY_QUEUE`）を廃止し、managed
+> texture の `getBytes` と同じ GPU コピー経路に置き換えた。
+> - `Device::begin_image_read_back`：テクスチャを持たない working image を
+>   read-back ステージングへ GPU コピー（`READ_BACK_QUEUE`）。
+> - `Device::begin_display_read_back`：`display_image(surface)` の working
+>   image を Rgba16Float として読み、色面 bpr・高さを返す。
+> - `SharedService::begin_display_read_back` /
+>   `display_read_back_complete` / `release_display_read_back`。
+> - ブート `GpuScanout` は dma-buf ステージングをやめ、`ReadBack` を保持して
+>   完了後に CPU で half float→BGRA 変換する。
+> - working image に `TRANSFER_SRC` を追加（read-back コピーのため）。
+> - 自己検証: 自前パターンを working image に置き、read-back が完全一致する
+>   ユニットテストを追加（`an_image_read_back_returns_the_pattern_the_gpu_wrote`、
+>   `a_display_working_image_reads_back_the_pattern_it_holds`）。
+> 表示の GPU 読み出しはまだ表示には使わず、CPU 合成を維持する。
+
+> **2026-12-07（Phase 2 着手：working image の非破壊 probe）**:
+> `GopScanout::try_present_gpu` は CPU 合成を続けたまま（`Declined`）、
+> - 起動後 3 present までと、その後 600 present ごとに
+> - 最下層の二平面サーフェスの working image を read-back し、
+> - 画面には書かず `SCANOUT gpu read ... nonblack=... first=... probe=true`
+>   を記録する。
+> read-back が走っている間は次の probe を開始せず、device 消失時は staging を
+> 解放する。次の起動ログで `probe=true nonblack>0` ならゲスト描画は届いており、
+> `0` なら描画側（fragment / vertex）を Phase 2 の後半で調べる。
+> CPU 合成・カーソルの挙動は変えない。
+
+> **2026-12-07（Boot 168 実機ログ確認：probe は動作、描画は黒）**:
+> 新 read-back probe はハングせず、`SCANOUT gpu read ... probe=true` が
+> 240–427s に **14 回**出たが、すべて `nonblack=0`。`GPU DCP SURFACE ...
+> nonzero=0/256` も同じ。`HASVK EXEC` で停止したのではなく、513s 時点でも
+> ゲストは動作継続（stop/panic なし）。515s から
+> `backgroundVertex/backgroundFragment`、`fadeFragment`、
+> `textVertex/textFragment` のパイプラインが起動しており、probe 時点は
+> まだ UI 描画前だった可能性が高い。
+> ただし probe は present 600 回ごとだったため、beachball で present が
+> 約 0.1fps に落ちた後は次が来ない。**vblank flush の TSC タイマで 5 秒
+> ごと**に probe するよう修正した（present 回数に依存せず、`queued()` が
+> 次回時刻を過ぎたら flush を要求する）。
+> USB: 新ローダ SHA-256 `98e1c411a43b081241d533a1099dc42cda5837cbaf6320013cd96e4239ca8c0c`
+> （84,946,944 B）、`setup.json` は `stela_version=98e1c411a43b0812`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+
+> **2026-12-08（Boot 169：カーソル後の黒/バックライト消灯は descriptor OOM）**:
+> 296 秒で GUEST PANIC（`--stop-on-crash`）。原因は描画側ではなく、
+> `GPU REFUSED out of memory ... storage=113+5/118: OutOfMemory`。
+> WindowServer が 10 level の Rgba16Float テクスチャを要求した時点で
+> storage image descriptor を使い切っており、テクスチャ作成に失敗して
+> ゲストがクラッシュ → 画面黒・バックライト消灯。
+> probe 自体は 5 秒間隔で 12 回動作し、236–290 秒のすべてが
+> `nonblack=0`（描画は黒のまま）。
+> 対処: `SHADER_WRITE` を明示していないテクスチャ（Core Animation の
+> compute 用に暗黙追加されたもの）は storage view を **level 0 だけ**に
+> する（`resource::one_storage_level`）。明示的に `SHADER_WRITE` を
+> 要求したテクスチャは従来どおり全 level。
+> USB: 新ローダ SHA-256 `caad0f8ca9270ab86970b7d36eef12350a9223fcd22340ab05a19564ac49f17c`
+> （84,946,944 B）、`setup.json` は `stela_version=caad0f8ca9270ab8`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+
+> **2026-12-08（Boot 170：descriptor OOM は解消、WindowServer は 580s で切断）**:
+> **8142 秒安定**、`GUEST PANIC` / `OutOfMemory` なし。5 秒間隔の probe は
+> 1201s まで **165 回**、すべて `nonblack=0`。
+> しかし 580s に `GPU CONNECTION CLOSED id=1 process=WindowServer[149]`。
+> 直前の 519/534s に
+> `Rgba16Unorm/Rgba16Float 3840x2159 levels=... Managed` の作成が
+> `Unsupported("a compilation deferred outside the service's lock")`、
+> `phase=cpu_copy` の 100MB が `GPU LONG TURN`、
+> `GPU JOB STALLED operation=0x301 waited_ms=25s running=true`。
+> `MESA-INTEL ... does not have a corresponding SPIR-V format enum` も 126 回。
+> 1186s に `VK_ERROR_OUT_OF_DEVICE_MEMORY`、`oom=9`（WindowServer 切断後）。
+> 次: 4K Managed texture の CPU copy、pipeline job stall、storage descriptor
+> の format enum 警告を調べる。
+
+> **2026-12-08（4K Managed texture / DEFERRED 対策）**:
+> 32 MiB 以上の image memory は **compile job にせず、その call の turn 内で
+> 確保**する（`native::DEFER_IMAGE_MEMORY_LIMIT`）。4K 3840x2159 の
+> `Rgba16Unorm`（levels=12）は約 100MB で、job として compile lock を持つと
+> 後続の pipeline job が 25 秒待った（Boot 170）。`DEFERRED` 自体は
+> NewTexture の正常な Pending 経路だが、この規模の確保を job にしない。
+> `Managed` の CPU copy（同じ約 100MB）は CPU アクセスのため残る。
+> USB: 新ローダ SHA-256 `fa80dbc3a11d4646c8a7c6b00c89cb5a8f54f57439b75d11f1f4e4a5c24ee22c`
+> （84,946,944 B）、`setup.json` は `stela_version=fa80dbc3a11d4646`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+
+> **2026-12-08（Boot 171：4K の DEFERRED/job stall は解消、sampled descriptor OOM）**:
+> 4K 単体テクスチャの `DEFERRED` と `GPU JOB STALLED` は消えた。しかし
+> 523s に **sampled image descriptor が 75/76 で枯渇**（
+> `sampled=75+43/76 ... OutOfMemory`）。Language Chooser が 3840x5xx の
+> strip を大量に作り、WindowServer（524s）と Language Chooser（528s）が
+> 切断、530s に GUEST PANIC（`--stop-on-crash`）。
+> 同時に share も `guest=930M limit=1322M` で `share_refuses=true`。
+> probe は 53 回、520s まで全て `nonblack=0`。
+> 対処: binding table を `[88, 118, 28, 2, 2]` に再配分（sampled 76→88、
+> samplers 32→28、texel buffers 6+6→2+2）。
+> USB: 新ローダ SHA-256 `581f7967dc98fdd0d4c55089c98e926c306252513078253a422f21471486d345`
+> （84,946,944 B）、`setup.json` は `stela_version=581f7967dc98fdd0`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+
+> **2026-12-08（Boot 172：sampled OOM は解消、pipeline compile job が完了しない）**:
+> `OutOfMemory` / `share_refuses` / panic なし。少なくとも **1036 秒**動作。
+> probe は 38 回、1029s まで全て `nonblack=0`。
+> しかし `GPU JOB STALLED operation=0x301` が 35 回。job は
+> `ran_us=49676024`（49.7s）、`slices=4017` と長時間走り続け、
+> `GPU LONG JOB ms=518 taker=Waiting pe=3: its guest took no interrupt`
+> も出る。WindowServer は 257/329/458/531/608/705/844/1030s に接続を閉じ、
+> 新しい PID で再起動を繰り返す。画面は黒のまま。
+> 次: `operation=0x301`（pipeline compile）が完了しない理由。job の CPU
+> 時間／PE スケジューリング（guest が interrupt を取らない）か、該当
+> pipeline の compile 時間を短縮する。
+
+> **2026-12-08（コンパイル時間対策：ELK NIR の反復上限と loop unroll 無効）**:
+> `operation=0x301` は `NewRenderPipeline`。NIR 最適化が 60〜128 秒走るため、
+> `elk_nir_optimize` の do/while を **8 回で打ち切り**、
+> `nir_opt_loop_unroll` を無効化した（`third_party/patches/mesa/0071-bound-nir-optimization.patch`）。
+> 2 秒を超えた NIR 最適化は `ELK NIR <name> stage=... took ... ms in ... iterations`
+> としてログに出す。
+> USB: 新ローダ SHA-256 `7e102974a15a0c1f62c20509182e4e4cd5bb3f6d13f09e3cff4fb04217af8efe`
+> （84,946,944 B）、`setup.json` は `stela_version=7e102974a15a0c1f`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+
+> **2026-12-08（Boot 173：NIR 上限は効いたが、ELK backend が 120 秒）**:
+> `ELK NIR fixed_frag_lph_cpf stage=4 took 2–5 s` が出るようになり、NIR 最適化は
+> 短縮された。しかし `GPU JOB STALLED operation=0x301` は残り、job は
+> `ran_us=128962829`（129s）まで走る。**NIR の後段（`elk_fs_visitor` の
+> optimize/register allocation）**が本命と判明。WindowServer は 246/309/457/
+> 527/606/692/755/830/1027/1095/1146s に再接続。probe は 44 回、1218s まで
+> すべて `nonblack=0`。
+> 対処: `elk_fs_visitor::optimize` の do/while を 8 回で打ち切り、
+> `fixed_frag_lph_cpf` は register allocation の scheduler を 1 回だけ試す。
+> 2 秒超は `ELK FS <name> took ... (postprocess ..., v8 ...)` をログ。
+> `third_party/patches/mesa/0072-bound-the-fixed.patch`。
+> USB: 新ローダ SHA-256 `65c3f381e5f1cace0bfa8179e2ad9f6d4623aea708f43d1eccdfb3cfd9c5c77c`
+> （84,947,456 B）、`setup.json` は `stela_version=65c3f381e5f1cace`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+
+> **2026-12-08（Boot 174：ELK backend の v8 が 160 秒と確定）**:
+> `ELK FS fixed_frag_lph_cpf took 166672 ms (postprocess 6606, v8 160009)`
+> など 3 回。NIR は 5–6 秒だが、`run_fs` の **v8 backend が 150–172 秒**。
+> optimize 8 回上限と scheduler 1 回では足りない。WindowServer は 242/
+> 442/642/1082s に再接続。probe は 64 回、1081s まで全て `nonblack=0`。
+> 対処: `run_fs` 内を `nir_to_elk` / `optimize` / `allocate_registers` に
+> 分けてログ（`ELK FS fixed run took ...`）。`0073-time-the-fixed.patch`。
+> USB: 新ローダ SHA-256 `0366050bd659e9722cf57d4a185abd6274d06542cb1a981820587bdaed10e788`
+> （84,947,968 B）、`setup.json` は `stela_version=0366050bd659e972`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+
+> **2026-12-08（Boot 175：150 秒の内訳は optimize 50 秒＋registers 105 秒）**:
+> `ELK FS fixed run took 158326 ms (nir_to_elk 540, optimize 49952,
+> registers 107833)` など 3 回。`nir_to_elk` は 0.5 秒で、ELK の
+> **IR 最適化 50 秒＋レジスタ割当 105 秒**が本体。`fixed_frag_lph_cpf` は
+> optimize を 2 回までにし、**`assign_regs_trivial`**（GRF を順に割り当てる
+> だけ）を使う。GRF に収まらなければ速やかに失敗する。
+> WindowServer は 255/455/643/1048s に再接続。probe は 56 回、1047s まで
+> 全て `nonblack=0`。
+> USB: 新ローダ SHA-256 `945911ed31e698ae090421271cd2ffb6d67ac3fde8fcfdb02b352d6f4903ff58`
+> （84,948,992 B）、`setup.json` は `stela_version=945911ed31e698ae`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+
+> **2026-12-08（Boot 176：trivial 割当は成功、optimize が 20–53 秒残る）**:
+> `ELK FS fixed run took 55172 ms (nir_to_elk 576, optimize 53291,
+> registers 1304)`、`22168 ms (optimize 20817, registers 1140)`。
+> **レジスタ割当は 1 秒台に短縮**したが、ELK IR 最適化が 20–53 秒残り、
+> WindowServer は 254/318s に再接続、320s に GUEST PANIC。
+> probe は 0 回（描画前に停止）。
+> 対処: `fixed_frag_lph_cpf` は **ELK IR の最適化ループを丸ごとスキップ**し、
+> 必須の lowering（pack/simd/barycentric/logical send/regioning など）だけ
+> 通す（`0075-skip-elk-ir.patch`）。
+> USB: 新ローダ SHA-256 `235aa147ad6f2c4e78d68c0da2231f7d40646747f8e9b25fb9cf6171eeddab23`
+> （84,948,992 B）、`setup.json` は `stela_version=235aa147ad6f2c4e`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+
+> **2026-12-08（Boot 177：最適化スキップでも 99 秒、WDT パニック）**:
+> `ELK FS fixed run took 99102 ms (nir_to_elk 376, optimize 97758,
+> registers 967)`。IR 最適化ループをスキップしても、必須 lowering と
+> post-loop の処理で **97 秒**残る。job が CPU2 を長時間占有し、
+> 345s に `WDT timeout: CPU 2 failed to respond` で **GUEST PANIC**、
+> ブラックアウト。probe は 0 回。
+> 原因の generic Vfx shader は巨大（`host_memory.rs`: 42,529 NAK
+> instructions、約 4,800 blocks）。ELK/Haswell のコンパイルは 100 秒規模で、
+> WindowServer のタイムアウトと guest watchdog の両方に当たる。
+> 次候補: (a) compile job を boot CPU に固定して WDT を避ける、
+> (b) `fixed_frag` の fallback shader、(c) caller が消えても compile を
+> 完走させて cache する。
+
+> **2026-12-08（Boot 177 対策：compile を boot CPU に固定＋queued compiler を保持）**:
+> `gate::run_job` は **parked job を boot CPU 以外の PE に取らせない**。
+> guest の watchdog は自 PE がゲスト外にいる時間を数えるため、CPU2 の WDT を
+> 避ける。boot CPU は 100 ms 間隔で Linux に譲りながら slice を回す。
+> `disconnect` は閉じた connection の **queued compiler job を 1 つ保持**する
+> （backend の image/buffer job は従来どおり破棄）。generic Vfx shader の
+> 約 1 分の compile を完走させ、結果を cache して次の WindowServer 再接続で
+> 使う。ELK の最適化スキップ（0075）は revert した（0076）。
+> USB: 新ローダ SHA-256 `4a81771eb6d367d3bcf9d14801fcb569f0c118d540df9cbf37cf57fd472ecd51`
+> （84,948,992 B）、`setup.json` は `stela_version=4a81771eb6d367d3`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+
+> **2026-12-08（Boot 178：WDT は消えたが WindowServer 切断直後に panic）**:
+> boot CPU 固定で `WDT timeout` は出なくなった。しかし 240.243s に
+> `GPU CONNECTION CLOSED id=1 process=WindowServer[149]`、242.764s に
+> `GUEST PANIC ... no panic header`。`ELK FS` の長時間 compile は出ず、
+> `GPU JOBS` は約 1 秒。queued compiler job を保持したことが原因の可能性が
+> あるため、candidate 2 を revert し、**boot CPU 固定だけ**を残した。
+> USB: 新ローダ SHA-256 `5bdaf5a137392206a7f23b7b8b12d366355cd35b163bf3dfde3f9099c9dee790`
+> （84,948,992 B）、`setup.json` は `stela_version=5bdaf5a137392206`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+
+> **2026-12-08（Boot 179：WDT/panic 解消、generic Vfx の compile が完走し cache 保存）**:
+> boot CPU 固定で `WDT timeout` も `GUEST PANIC` も出ず、530s に
+> `STELA RESTART`。WindowServer は 251/312/373/423/472/517s に再接続。
+> 433s に
+> `ELK FS fixed run took 173499 ms (nir_to_elk 1083, optimize 170341,
+> registers 2074)` が **完走**し、519s に
+> `PIPELINES written bytes=591660 compiles=16 groups=5` として cache を保存。
+> probe は 0。次の起動で `GPU COMPILER restored` が増え、173 秒 compile が
+> cache で置き換わるかを確認する。
+
+> **2026-12-08（Boot 180：cache は fixed_frag に効かず、181 秒 compile 再発）**:
+> `ELK FS fixed run took 181288 ms (nir_to_elk 762, optimize 178396,
+> registers 2129)`。`GPU COMPILER restored=6/18` のままで fixed_frag は
+> restore されず、`PIPELINES written` も 0。WindowServer は 250/311/372/
+> 431/477s に再接続し、483s に `GUEST PANIC ... no panic header`。probe は 0。
+> `pipeline.bin` の cache は generic Vfx shader には効かない。残る候補は
+> fixed_frag の **fallback shader** のみ。
+
+> **2026-12-08（fallback 実装：fixed_frag をマゼンタ単色に）**:
+> `elk_compile_fs` で `fixed_frag_lph_cpf` の巨大 NIR を捨て、
+> `nir_builder` で **location 0 に RGBA マゼンタを store する単純な
+> フラグメントシェーダ**をコンパイルする（`0077-magenta-fallback-for.patch`）。
+> 42k 命令の ELK compile を避け、pipeline 作成と表示経路が生きているかを
+> 確認する。描画内容は正しくない（マゼンタ）が、probe が `nonblack > 0` に
+> なれば表示経路は通っている。
+> USB: 新ローダ SHA-256 `d49de7a84594020b520523075fb9de528777bfe6f7b41e6235c1f2a4297525aa`
+> （84,949,504 B）、`setup.json` は `stela_version=d49de7a84594020b`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+
+> **2026-12-08（fallback 後：カーソルは出るが probe は黒、全 fragment magenta 診断）**:
+> fixed_frag fallback で `ELK FS` の 180 秒 compile は消え、panic なしで
+> 530 秒まで動作。WindowServer は 253/343/423s に再接続し、probe は 14 回
+> 動いたが **すべて `nonblack=0`**（464–530s）。fallback のマゼンタは
+> display working image には出ていない。
+> 診断として **全 fragment shader をマゼンタ単色に置換**した
+> （`0078-diagnostic-magenta-fallback.patch`）。これで main layer の
+> fragment 出力が表示面に届くかを確認する。
+> USB: 新ローダ SHA-256 `bebf426fa7cea8d064e2f91b0cf231a296b7072d4ad6820288b3e0a16bcd9be8`
+> （84,949,504 B）、`setup.json` は `stela_version=bebf426fa7cea8d0`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+
+> **2026-12-08（全 fragment magenta：非黒到達、画面は灰色縦縞）**:
+> `ELK FS magenta fallback active`。probe は 39 回、すべて
+> `nonblack=66048 first=Some((0,0,[0,0,0,255]))`。
+> `SCANOUT present n=1 ... nonblack=66048
+> first=Some((0,0,[0,0,255,255]))`、
+> `GPU DCP SURFACE ... word=0x0000ffff nonzero=256/256`。
+> **fragment → working image → DCP plane まで色が届いた**（従来の全黒ではない）。
+> 画面が灰色の縦縞なのは channel/format/stride の不一致。
+> panic/WDT なしで 704s まで動作。次は working image の画素値、CPU の
+> `xr10_row` デコード、scanout の形式を突き合わせる。
+
+> **2026-12-08（pixel 診断ログ追加）**:
+> working image の R/G/B を half-float のビットで、CPU 合成後のフレームを
+> BGRA で、それぞれ `x=0..3, y=0..1` についてログする。
+> - `GPU READ PIXEL n=... x=... y=... r=0x... g=0x... b=0x... a=0x...`
+> - `SCANOUT PIXEL n=... x=... y=... bgra=[...]`
+> これで、どの段でマゼンタ・縦縞・チャネル入れ替えが起きるかを特定する。
+> USB: 新ローダ SHA-256 `3252bb5cf08811c9ac79e523f5673b56ad4985d065b9ad0fae77254dc7b75dfd`
+> （84,951,040 B）、`setup.json` は `stela_version=3252bb5cf08811c9`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+
+> **2026-12-08（Boot 183：縞は CPU 合成フレーム内で発生）**:
+> `SCANOUT PIXEL n=1 x=0 bgra=[255,0,0,255]`（青）、
+> `x=1 bgra=[255,255,255,255]`（白）が交互。`SCANOUT present
+> nonblack=66048`、DCP `word=0x0000ffff nonzero=256/256`。
+> つまり縞はファームウェア側ではなく、**CPU composer / `xr10_row` の
+> デコード時点で既に生成**されている。`GPU READ PIXEL` は最初の完了 probe が
+> `n=4` だったため出ていなかった（`n<=8` に修正）。
+> USB: 新ローダ SHA-256 `4c2827bd672fe751d79581287639ec3f59175f1de03e81dbb56c1feffad97ade`
+> （84,951,040 B）、`setup.json` は `stela_version=4c2827bd672fe751`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（Boot 185：working image の正体と half 変換のバグ）**:
+> `GPU READ surface=4 base_layer=0 layers=1 extent=1366x768`。
+> `GPU READ PIXEL` の生 half bits は
+> `r=0x0000 g=0x3f80 b=0x0000 a=0x0000/0x3f80`（列ごとに alpha 0/1）。
+> `0x3f80` は half の 1.875 であり magenta ではない。さらに
+> `half_to_f32` が exponent のシフトを誤っており（`<<23` に入れる前に
+> `>>10` していない）、probe の `first=[0,0,0,255]` 表示も CPU present の
+> 変換も壊れていた。修正済み。
+> 重要: `display_image` は `tested_copies` の *最初の* COLOR オブジェクトを
+> 選んでいた。`color_copy`（framebuffer read 用の R32Uint 4B コピー）が
+> 先に作られていると、8B/texel として読む probe は誤った画像を読む。
+> `TestedCopyObject.working` を追加し、`extended_working` が作った
+> working image だけを読むよう修正。`views`（attachment view 数）と
+> surface 上の全テクスチャ（views/COLOR コピー数/working 数）もログする。
+> さらに `GPU DCP SURFACE` に plane の `words[0..4]`、`size`、`stride` を追加。
+> USB: 新ローダ SHA-256 `ef69b8bd41fe10208fd41fc9102ad0da5bcc3af2e72c0c423facb2a3fbf7799c`
+> （84,957,184 B）、`setup.json` は `stela_version=ef69b8bd41fe1020`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（Boot 186：fallback の即値が half として書かれていた）**:
+> `GPU READ surface=4 texture=10 views=1 pixel_format=Rgb10A8_2pXr10
+> working=Some(R16G16B16A16Sfloat) base_layer=0 layers=1 extent=1366x768
+> textures=[(1,1,1,1),(10,1,1,1)]`。probe は正しい working image を読んでいる。
+> `GPU READ PIXEL` は `r=0x0000 g=0x3f80 b=0x0000 a=0x0000/0x3f80`。
+> これは `0x3f800000`（= 1.0f）のビットを **2 つの half**（0x0000, 0x3f80）
+> として書いたもの。つまり fallback の即値 magenta が、16-bit render target
+> への store で f32→f16 変換されず、ビットが分割されていた
+> （0x3f80 は half の 1.875）。
+> `GPU DCP SURFACE ... words=[0x0000ffff,0xffffffff,0x0000ffff,0xffffffff]
+> size=1366x768 stride=5504`。これは magenta (1,0,1,1) を **RGBA16_UNORM**
+> として書いたバイト列 (ffff 0000 ffff ffff) と同じで、plane も即値ビットの
+> 影響を受けている。
+> 対策: fallback を即値ではなく **fragment 座標から作る runtime 値**に変更
+> （x=0 で magenta、x とともに green が増える）。`0079-runtime-fill-for.patch`。
+> これで f32→f16 変換が正しく挿入されるかを確認する。
+> USB: 新ローダ SHA-256 `7e9eb1ecc7bc51e051d4ab292fa97e6191bf2a4e6558425630da9067b63150f4`
+> （84,957,184 B）、`setup.json` は `stela_version=7e9eb1ecc7bc51e0`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（Boot 187：runtime fill で画面が帯状のグラデーションに）**:
+> 画面は 1px 縞から青/桃/水色の **広い縦帯**に変化。fragment 出力が表示まで
+> 届いている。`GPU READ PIXEL`（8B/texel で読んだ場合）は
+> `x=0: 00 00 80 3f 00 00 00 00`、`x=1: 00 00 80 3f 00 00 80 3f`、
+> `x=2: 00 20 80 3f 00 00 80 3a`、`x=3: 00 20 80 3f 00 20 80 3f`。
+> これを **RGBA32F** として読むと
+> texel0=(1.0, 0.0, 1.0, 1.0)、texel1=(1.00098, 0.00098, 1.00098,
+> 1.00098) で、まさに runtime fill のグラデーション。
+> つまり working image は実際には **R32G32B32A32_SFLOAT (16B/texel)** で、
+> ログの `R16G16B16A16Sfloat` は作られたときの想定と食い違っている。
+> GPU read-back は working image の実際の format を使い、texel 16B を
+> f32 としてデコードするよう修正。`display_image` は実際の working
+> format も返す。これで probe / present が正しい値で読める。
+> USB: 新ローダ SHA-256 `88c22f687aa52129b2570591c5a7ebd49de94a187fbfccc308d40349e8f922f4`
+> （84,957,184 B）、`setup.json` は `stela_version=88c22f687aa52129`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（Boot 188：working image は実は 32F、32F に揃える）**:
+> `GPU READ surface=4 texture=10 views=1 pixel_format=Rgb10A8_2pXr10
+> working=Some(R16G16B16A16Sfloat)` と出るのに、テクセルは 32-bit float の
+> 並び（`00 00 80 3f` = 1.0f）。read-back を 16B/texel として解くと
+> texel0=(1.0,0,1.0,1.0)、texel1=(1.00098,0.00098,1.00098,1.00098) で
+> runtime fill と一致。つまり Haswell の render target write は 32-bit
+> 成分を書き、宣言した 16F と食い違ってメモリは実質 32F になっていた
+> （そのため plane encode が half として読んで壊れていた）。
+> 対策: working image を **R32G32B32A32Sfloat**、raw view を
+> **R32G32B32A32Uint** にし、attach view も 32F、pipeline の color format も
+> 拡張プレーンでは 32F にした。texel kernel（encode/decode）は working
+> image を 4 つの 32-bit 成分（f32）として読み書きするよう変更。
+> Boot 188 のローダは SHA `88c22f687aa52129b2570591c5a7ebd49de94a187fbfccc308d40349e8f922f4`。
+> 次のローダ SHA-256 `635f8046acab88f0c513692de2aa9e389065f086870b32a1d836e65738d7ffc6`
+> （84,957,184 B）、`setup.json` は `stela_version=635f8046acab88f0`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+
+> **2026-12-08（Boot 189：working image は正しい、device copy に encode 済み）**:
+> `GPU READ surface=15 texture=10 ... working=Some(R32G32B32A32Sfloat) base_layer=0
+> layers=1 extent=1366x768`、`GPU READ PIXEL texel=16`:
+> x=0 `(1.0,0,1.0,1.0)`、x=1 `(1.00098,0.00098,...)`、x=2 `(1.00195,...)`、
+> x=3 `(1.00293,...)`。probe の `first=[255,0,255,255]` = magenta。
+> `GPU EXTENDED ... copied=1/1049088 ... copy=true encode_stores=true` で
+> encode は device copy に書いている。しかし DCP が読む guest RAM の plane は
+> `words=[0x0000ffff,0xffffffff,0x0040ffff,0xffffffff]` のまま（raw shader
+> store が Haswell で guest RAM に届かない、または stale）。
+> `IOMFB composes on the CPU`。画面は firmware framebuffer（GopScanout）なので
+> GPU 合成経路（device copy を使う）は使われていない。
+> 対策: 正しい **working image を GPU read-back で読み、staged frame に
+> present** するようにした（5 秒ごと）。plane/CPU 合成を迂回して、ゲストの
+> fragment 出力を直接画面に出す。カーソル層はこの経路では合成されないため、
+> 次の段で合成する。
+> USB: 新ローダ SHA-256 `7f02f6d649c8f6945e5a310a4340675566de4c8be69fa900210febc4af6c4645`
+> （84,957,184 B）、`setup.json` は `stela_version=7f02f6d649c8f694`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（Boot 190：working image の 5 秒表示を確認、常時化へ）**:
+> 画面に 5 秒おきに working image が表示される（青系グラデーションの繰り返し）。
+> グラデーションの繰り返しはゲストがタイル単位で描くため `gl_FragCoord` が
+> タイル内でリセットされる診断柄の性質。表示経路自体は動作している。
+> 対策:
+> - working image の present を 5 秒 → **0.1 秒**（10 Hz）に
+> - CPU 合成（guest plane）がフレームを上書きしないよう、GPU 表示中は
+>   `present` / `try_present_rows` を無視
+> - fallback を **solid magenta の即値**に戻す（working image が 32F になった
+>   ので即値の half 分割バグは起きない想定）
+> これで画面が **一様な magenta** になれば working image → 画面の経路が確定。
+> USB: 新ローダ SHA-256 `1b4a3065c7491d5fbee5ad832f8afbb7f245cc144873ef38b0756d472a54b034`
+> （84,956,672 B）、`setup.json` は `stela_version=1b4a3065c7491d5f`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（Boot 191：一様マゼンタ成功 → fallback を外す）**:
+> 400 秒付近で **一様な magenta** が表示された。working image → GPU read-back
+> → 画面の経路が確定。カーソルはこの経路では合成していないため出ない。
+> 次: 診断用の全 fragment magenta fallback を削除し、ゲスト本来の shader を
+> コンパイルさせる（`fixed_frag_lph_cpf` は従来 ~180 秒。cap は維持）。
+> 実コンテンツが working image に出れば、同じ経路で macOS の画面が出る。
+> USB: 新ローダ SHA-256 `15e515969860cc72a45d0c19fc5a918c40cbbf7d1f60928792f849b1cdf8046e`
+> （84,956,672 B）、`setup.json` は `stela_version=15e515969860cc72`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（Boot 192：fallback 無しで 400 秒付近に停止）**:
+> `fixed_frag_lph_cpf` の再コンパイル（`0x301`）が 30 秒以上 GPU サービスを
+> 占有し、さらに 10 Hz の working-image read-back（16 MB）がブート CPU を
+> 奪い合ってコンパイルが進まず、WindowServer が落ちて停止。
+> `GPU JOB STALLED operation=0x301 ... running=true` が継続、
+> `GPU JOBS ran=1 total_us=36183795`。
+> 対策: read-back を **1 Hz** に落としてコンパイルに CPU を譲る。
+> fallback は外したまま（実 shader をコンパイル）。
+> USB: 新ローダ SHA-256 `38baa7ddb1b9e2881955ea37b917993fa2ea25c6aa0f835d74703b46ac6cf068`
+> （84,956,672 B）、`setup.json` は `stela_version=38baa7ddb1b9e288`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（Boot 193：実 shader で sampler ヒープ枯渇 → パニック）**:
+> 1 Hz で `fixed_frag_lph_cpf` のコンパイルは完了（`GPU JOBS ran=1
+> total_us=36523836`）したが、その後
+> `GPU REFUSED out of memory in operation 520 ... samplers=27+20/28`、
+> `WindowServer[304] a sampler: out of memory`、続いて
+> `GUEST PANIC no panic header` → `STELA STOPPED code=0x15; power off`
+> （バックライト消灯の黒画面）。
+> sampled=7+4/88、storage=3/118 は余っているので、storage を削って sampler を
+> 増やす: heap を `[88,118,28,2,2]` → **`[88,88,58,2,2]`**。
+> USB: 新ローダ SHA-256 `f4ca65350aaa00a1b0f6d4fa61142a8b2f30f39c226242bbd5b778d7459b07a5`
+> （84,956,672 B）、`setup.json` は `stela_version=f4ca65350aaa00a1`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（Boot 194：sampler 修正は有効、巨大 shader の compile で WDT）**:
+> `samplers=28+20/58` で sampler OOM は解消。しかし fallback 無しでは
+> `fixed_frag_lph_cpf` のコンパイルが `GPU JOBS ran=7 total_us=37188588`
+> （約 37 秒）かかり、その間に
+> `WDT timeout: CPU 2 failed to respond` → パニック。
+> 対策: **`fixed_frag` だけ** magenta fallback に戻す（他の fragment shader は
+> 実物をコンパイル）。Vfx レイヤーは magenta になるが、それ以外の UI が出るか
+> 確認する。`0082-fixed-vfx-shader.patch`。
+> USB: 新ローダ SHA-256 `c4b993933e1cad915d6eb3bb84f994528457f8eb64044da1dad5ee86059796a0`
+> （84,957,184 B）、`setup.json` は `stela_version=c4b993933e1cad91`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（Boot 195：パニックなし、ただし画面は黒）**:
+> `fixed_frag` のみ fallback で WDT/パニックなし、485 秒まで動作。しかし
+> 画面は黒（バックライトあり）。`GPU DCP SURFACE ... nonzero=0/256`（guest
+> plane はゼロ）、`GPU RENDER ... clear=true clear=[0,0,0,0]`。
+> `MESA-INTEL: error: Bound a image to a descriptor ... does not have a
+> corresponding SPIR-V format enum` が 361 秒以降に多発。32F working image の
+> raw uint view を guest shader が storage image として読む際の不一致で、実
+> shader の読み出しが失敗している可能性。
+> 診断: present の結果を n<=40 まで常時ログ（`SCANOUT gpu read ... first=...`）
+> して、working image に実コンテンツが入っているかを見る。
+> USB: 新ローダ SHA-256 `3a3251ea1d2c543730fd724568f108c6940b4949ef63b6103ebfcd8d1416adc6`
+> （84,957,184 B）、`setup.json` は `stela_version=3a3251ea1d2c5437`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（Boot 196：storage image ヒープ枯渇）**:
+> `samplers=8/58` は余る一方、
+> `storage=87+4/88 ... storage image descriptors in_use=87 count=88: OutOfMemory`
+> で WindowServer が texture を作れず描画停止（黒）。working image の probe は
+> 236〜239 秒時点で `nonblack=0`（描画開始前）。
+> 対策: heap を `[78,106,50,2,2]` に（storage 88→106、samplers 58→50、
+> sampled 88→78）。`fixed_frag` のみ fallback は継続。
+> USB: 新ローダ SHA-256 `f5f6744071755addfd9eaf9a83c4dbdff1dce4c2263b41d331232a2a1d166c50`
+> （84,957,184 B）、`setup.json` は `stela_version=f5f6744071755add`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（Boot 197：storage OOM 解消、実 shader の draw が拒否され黒）**:
+> `GPU REFUSED out of memory` は解消、パニック/WDT なし。しかし working image は
+> `nonblack=0 first=None`（完全な黒）。`MESA-INTEL: error: Bound a image to a
+> descriptor where the descriptor does not have NonReadable set and the image
+> does not have a corresponding SPIR-V format enum` が多発し、実 shader の draw が
+> 拒否されている。32F working image の raw view を storage image として読む
+> 形式の不一致が原因。Mesa/hasvk 側の修正が必要。
+> いったん global magenta fallback に戻して安定表示を回復（sampler/storage の
+> ヒープ修正は維持）。`0083-solid-magenta-again.patch`。
+> USB: 新ローダ SHA-256 `0b05552177dbc5c6a311eb5312a8f01638ff08b9ec8688f80848ae3047422443`
+> （84,956,672 B）、`setup.json` は `stela_version=0b05552177dbc5c6`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+
+> **2026-12-08（Boot 184：working image は magenta ではなく緑/alpha の縞）**:
+> `GPU READ PIXEL` の実測:
+> `x=0 r=0x0000 g=0x3f80 b=0x0000 a=0x0000`、
+> `x=1 r=0x0000 g=0x3f80 b=0x0000 a=0x3f80` が交互。
+> `g=0x3f80` は half-float 1.0 で、全 fragment magenta fallback の色
+> （R=1,B=1）ではない。CPU present の青/白縞はこの緑/alpha 縞を
+> encode/CPU decode した結果。つまり：
+> - display surface は fragment fallback が効かない経路（compute/encode）
+>   で書かれている、または
+> - probe が読む array layer が rendered layer ではなく mirror/encoded layer
+> の可能性。次は `base_layer` と surface を書くパスを確認する。
+
+> **2026-12-08（layer 情報ログ追加）**:
+> `display_image(surface)` の `base_layer` / `layers` / `extent` を
+> `GPU READ surface=... base_layer=... layers=... extent=...` として出す。
+> working image が緑/alpha の縞なので、probe が rendered layer を読んでいるか
+> mirror/encoded layer を読んでいるかを切り分ける。
+> USB: 新ローダ SHA-256 `19901f6ca8ab6dd8f75ff7234bedaefa4621ea231f5499ce3fb1bf63a09e242d`
+> （84,952,576 B）、`setup.json` は `stela_version=19901f6ca8ab6dd8`、
+> `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+
 ---
 
 

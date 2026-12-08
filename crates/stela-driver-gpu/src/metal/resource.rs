@@ -336,14 +336,17 @@ pub fn texture(capabilities: &Capabilities, descriptor: &TextureDescriptor) -> R
         image.flags |= ImageCreate::SAMPLE_LOCATIONS_COMPATIBLE_DEPTH;
     }
     let range = full_range(descriptor, description);
-    let views = shader_views(
-        view_type(descriptor.texture_type),
-        descriptor.pixel_format,
-        realization,
-        descriptor.swizzle,
-        range,
-        image.usage,
-        0.0,
+    let views = one_storage_level(
+        descriptor,
+        shader_views(
+            view_type(descriptor.texture_type),
+            descriptor.pixel_format,
+            realization,
+            descriptor.swizzle,
+            range,
+            image.usage,
+            0.0,
+        ),
     );
     attachment_storage(capabilities, descriptor, usage, &mut image);
     Ok(TexturePlan {
@@ -562,9 +565,9 @@ fn effective_usage(
     );
     // Stela: a kernel that writes a texture made without SHADER_WRITE (Core
     // Animation's compute passes do) must gain the bit, or its storage writes
-    // go to the null descriptor and the display stays black. This gives a
-    // storage view per level of every render target, which costs binding
-    // table entries; Haswell's 240-entry table is the limit to watch.
+    // go to the null descriptor and the display stays black. A texture that
+    // did not ask for it views only its base level (`one_storage_level`), so
+    // a mipmapped render target does not take one table entry per level.
     let usage = usage.with(TextureUsage::SHADER_WRITE, format.contains(C::WRITE));
     // No shader writes a multisampled texture, which the shading language
     // reads alone; a driver without multisampled storage images makes no
@@ -887,6 +890,19 @@ fn shader_views(
     }
 }
 
+/// Stela: a texture made without `SHADER_WRITE` gains it for Core Animation's
+/// compute passes, which write level 0. Its storage views stop at the first
+/// level: one per mip level of every render target exhausted hasvk's
+/// 240-entry binding table (a 10-level texture asked for ten).
+fn one_storage_level(descriptor: &TextureDescriptor, mut views: ShaderViews) -> ShaderViews {
+    if !descriptor.usage.contains(TextureUsage::SHADER_WRITE)
+        && let Some(storage) = views.storage.as_mut()
+    {
+        storage.range.level_count = 1;
+    }
+    views
+}
+
 /// `newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextureViewDescriptor {
@@ -980,14 +996,17 @@ pub fn texture_view(
     } else {
         range.base_mip_level as f32 + view.min_lod
     };
-    Ok(shader_views(
-        view_type(view.texture_type),
-        view.pixel_format,
-        realization,
-        view.swizzle,
-        range,
-        usage,
-        min_lod,
+    Ok(one_storage_level(
+        parent,
+        shader_views(
+            view_type(view.texture_type),
+            view.pixel_format,
+            realization,
+            view.swizzle,
+            range,
+            usage,
+            min_lod,
+        ),
     ))
 }
 

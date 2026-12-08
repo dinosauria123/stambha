@@ -23,7 +23,7 @@ use crate::Result;
 use crate::handoff::Handoff;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::ops::Range;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use stela_contracts::dma::{DmaError, Memory};
 
 /// Stela: the last present's main layer, its I/O address resolved to a
@@ -32,29 +32,41 @@ use stela_contracts::dma::{DmaError, Memory};
 /// composes from the same memory. Taken by the boot's report.
 static RES_IOVA: AtomicU64 = AtomicU64::new(0);
 static RES_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
-static RES_WORD: AtomicU64 = AtomicU64::new(0);
 static RES_REACHED: AtomicU64 = AtomicU64::new(0);
 static RES_VALID: AtomicU64 = AtomicU64::new(0);
 static RES_SAMPLED: AtomicU64 = AtomicU64::new(0);
 static RES_NONZERO: AtomicU64 = AtomicU64::new(0);
 static RES_SURFACE: AtomicU64 = AtomicU64::new(0);
+static RES_WIDTH: AtomicU64 = AtomicU64::new(0);
+static RES_HEIGHT: AtomicU64 = AtomicU64::new(0);
+static RES_STRIDE: AtomicU64 = AtomicU64::new(0);
+static RES_WORDS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
-/// Notes where the main layer's first word resolved and what it held, and
-/// how many of a grid of its color words were not zero, and the IOSurface
-/// ID the layer named.
+/// Notes where the main layer's first word resolved and what it held, the
+/// first words after it, the plane's geometry, and how many of a grid of its
+/// color words were not zero, and the IOSurface ID the layer named.
+#[allow(clippy::too_many_arguments)]
 fn note_resolution(
     iova: u64,
     physical: Option<u64>,
     reached: bool,
-    word: u32,
+    words: [u32; 4],
+    width: u32,
+    height: u32,
+    stride: u32,
     sampled: u32,
     nonzero: u32,
     surface: u32,
 ) {
     RES_IOVA.store(iova, Ordering::Relaxed);
     RES_PHYSICAL.store(physical.unwrap_or(u64::MAX), Ordering::Relaxed);
-    RES_WORD.store(u64::from(word), Ordering::Relaxed);
+    for (word, at) in words.iter().zip(&RES_WORDS) {
+        at.store(*word, Ordering::Relaxed);
+    }
     RES_REACHED.store(u64::from(reached), Ordering::Relaxed);
+    RES_WIDTH.store(u64::from(width), Ordering::Relaxed);
+    RES_HEIGHT.store(u64::from(height), Ordering::Relaxed);
+    RES_STRIDE.store(u64::from(stride), Ordering::Relaxed);
     RES_SAMPLED.store(u64::from(sampled), Ordering::Relaxed);
     RES_NONZERO.store(u64::from(nonzero), Ordering::Relaxed);
     RES_SURFACE.store(u64::from(surface), Ordering::Relaxed);
@@ -72,12 +84,20 @@ pub fn take_resolution_line() -> alloc::string::String {
     } else {
         alloc::format!("{physical:#x}")
     };
+    let words = RES_WORDS.each_ref().map(|word| word.load(Ordering::Relaxed));
     alloc::format!(
-        "surface={} iova={:#x} physical={physical} reached={} word={:#010x} nonzero={}/{}",
+        "surface={} iova={:#x} physical={physical} reached={} \
+         words=[{:#010x},{:#010x},{:#010x},{:#010x}] size={}x{} stride={} nonzero={}/{}",
         RES_SURFACE.load(Ordering::Relaxed),
         RES_IOVA.load(Ordering::Relaxed),
         RES_REACHED.load(Ordering::Relaxed) != 0,
-        RES_WORD.load(Ordering::Relaxed) as u32,
+        words[0],
+        words[1],
+        words[2],
+        words[3],
+        RES_WIDTH.load(Ordering::Relaxed),
+        RES_HEIGHT.load(Ordering::Relaxed),
+        RES_STRIDE.load(Ordering::Relaxed),
         RES_NONZERO.load(Ordering::Relaxed),
         RES_SAMPLED.load(Ordering::Relaxed),
     )
@@ -252,8 +272,21 @@ impl Compose {
         if let Some(layer) = layers.first() {
             let iova = layer.surface.iova;
             let physical = pages.physical(iova);
-            let mut word = [0u8; 4];
-            let reached = matches!(pages.read(memory, iova, &mut word), Ok(true));
+            let mut words = [0u32; 4];
+            let mut reached = false;
+            for (index, word) in words.iter_mut().enumerate() {
+                let mut pixel = [0u8; 4];
+                let ok = matches!(
+                    pages.read(memory, iova + index as u64 * 4, &mut pixel),
+                    Ok(true)
+                );
+                if index == 0 {
+                    reached = ok;
+                }
+                if ok {
+                    *word = u32::from_le_bytes(pixel);
+                }
+            }
             let mut sampled = 0u32;
             let mut nonzero = 0u32;
             let stride = u64::from(layer.surface.stride);
@@ -275,7 +308,10 @@ impl Compose {
                 iova,
                 physical,
                 reached,
-                u32::from_le_bytes(word),
+                words,
+                layer.surface.width,
+                layer.surface.height,
+                layer.surface.stride,
                 sampled,
                 nonzero,
                 layer.id,

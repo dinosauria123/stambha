@@ -25,164 +25,177 @@ use super::client;
 use crate::console::{self, Framebuffer};
 use crate::engine::host;
 use crate::{Result, output};
+use alloc::sync::Arc;
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use core::{cell::UnsafeCell, ffi::c_int, ffi::c_void, ptr::NonNull};
-use alloc::sync::Arc;
 use stela_contracts::refuse;
-use stela_drivers::bus::dma::memory::{CacheAttribute, PageSource};
-use stela_drivers::gpu::metal::device::display::DisplayFrame;
+use stela_drivers::gpu::metal::binding::ComposeFormat;
 use stela_drivers::gpu::metal::kms::{self, Display, Drm, Error as DisplayError, Watched};
-use stela_drivers::gpu::metal::service::DisplayTarget;
-use stela_linux::client::Run;
 use stela_soc::machine::{MonitorId, Scanout, ScanoutFormat, ScanoutMode};
 use stela_soc::scanout::{GpuPresent, GpuStats, Layer};
 
 mod composition;
 pub(in crate::engine) use composition::set_hybrid as set_hybrid_scanout;
 
-/// The GPU's gathering of the guest's rendered surface into a staging buffer
-/// it owns: the buffer's pages, the service that imported it, and the copy
-/// still waiting for the CPU to decode it.
+/// The GPU's read of the guest's rendered surface into memory it owns: the
+/// service that started it, the device generation then, and the read the CPU
+/// has yet to decode.
 ///
 /// Haswell has no device addresses, so the compose kernel's raw-address
-/// writes reach nothing. The guest's `&b38` surface, though, is written by
-/// the copy engine, which does work: the display has the copy engine gather
-/// its color plane into ordinary system pages the CPU reads, then decodes
-/// them to BGRA and hands the rows to the firmware framebuffer.
+/// writes reach nothing. The guest's rendered surface, though, lives in a
+/// working image the copy engine reaches: the display reads it with the same
+/// GPU copy a managed texture's `getBytes` takes, which does not hang on this
+/// device, then decodes it to BGRA and hands the rows to the firmware
+/// framebuffer.
 pub(in crate::engine) struct GpuScanout {
     service: &'static Arc<super::gate::Shared>,
-    target: DisplayTarget,
-    _pages: stela_drivers::bus::dma::memory::PinnedPages,
-    pointer: *const u8,
-    bytes: u64,
-    /// The read whose rows the CPU has yet to decode: its command buffer's
-    /// serial, the row's bytes, the height and a texel's bytes.
-    pending: Option<(u64, u32, u32, u32)>,
+    epoch: u64,
+    pending: Option<DisplayRead>,
+    /// The two-plane IOSurface the last frame's bottom layer named, whose
+    /// working image a later probe reads.
+    surface: Option<u32>,
+}
+
+/// A display read whose command buffer's completion makes its rows readable:
+/// the read-back, the color plane's bytes per row, the surface's height, and
+/// whether the rows are decoded into the screen or only logged.
+pub(in crate::engine) struct DisplayRead {
+    pub(in crate::engine) read_back: stela_drivers::gpu::metal::device::resources::ReadBack,
+    pub(in crate::engine) bytes_per_row: u32,
+    pub(in crate::engine) height: u32,
+    /// The bytes of one texel of the working image.
+    pub(in crate::engine) texel: u32,
+    pub(in crate::engine) present: bool,
 }
 
 impl GpuScanout {
-    /// The read still waiting for the CPU's decode.
-    pub(in crate::engine) fn pending(&self) -> Option<(u64, u32, u32, u32)> {
+    /// The read still waiting for the CPU's decode: its command buffer's
+    /// serial, the row's bytes and the surface's height.
+    pub(in crate::engine) fn pending(&self) -> Option<(u64, u32, u32)> {
         self.pending
+            .as_ref()
+            .map(|read| (read.read_back.serial(), read.bytes_per_row, read.height))
     }
 
-    /// Whether composition `serial` completed: `None` once the device that
-    /// shared the buffer was lost or replaced.
-    pub(in crate::engine) fn composed(&self, serial: u64) -> Option<bool> {
-        self.service.display_composed(&self.target, serial)
+    /// Whether the pending read completed: `None` once the device that made
+    /// it was lost or replaced.
+    pub(in crate::engine) fn completed(&self) -> Option<bool> {
+        self.pending.as_ref().and_then(|read| {
+            self.service
+                .display_read_back_complete(self.epoch, &read.read_back)
+        })
     }
 
-    /// The first byte of the gathered surface, which rows are read from.
-    pub(in crate::engine) fn base(&self) -> *const u8 {
-        self.pointer
+    /// Takes the completed read for the CPU to decode.
+    pub(in crate::engine) fn take(&mut self) -> Option<DisplayRead> {
+        self.pending.take()
     }
 
-    /// The bytes the gather's buffer holds.
-    pub(in crate::engine) fn bytes(&self) -> u64 {
-        self.bytes
+    /// Frees `read`'s staging memory once nothing reads it.
+    pub(in crate::engine) fn release(&self, read: DisplayRead) {
+        self.service
+            .release_display_read_back(self.epoch, read.read_back);
     }
 
-    /// Forget the composition whose rows were copied (or whose device went).
-    pub(in crate::engine) fn clear_pending(&mut self) {
-        self.pending = None;
+    /// Whether a probe can start now: none is pending and a two-plane
+    /// surface is known.
+    pub(in crate::engine) fn can_probe(&self) -> bool {
+        self.pending.is_none() && self.surface.is_some()
     }
-}
 
-fn runs(pages: &[u64], size: u64) -> Vec<Run> {
-    let mut runs: Vec<Run> = Vec::new();
-    for &physical in pages {
-        match runs.last_mut() {
-            Some(last) if last.physical + last.bytes == physical => last.bytes += size,
-            _ => runs.push(Run { physical, bytes: size }),
+    /// Starts a read of the known surface's working image; `present` decodes
+    /// it into the screen, else it is only logged.
+    pub(in crate::engine) fn start_probe(
+        &mut self,
+        present: bool,
+    ) -> core::result::Result<(), &'static str> {
+        if self.pending.is_some() {
+            return Ok(());
+        }
+        let surface = self.surface.ok_or("no two-plane surface is known")?;
+        match self.service.begin_display_read_back(0, surface) {
+            Ok((read_back, bytes_per_row, height, texel)) => {
+                self.pending = Some(DisplayRead {
+                    read_back,
+                    bytes_per_row,
+                    height,
+                    texel,
+                    present,
+                });
+                Ok(())
+            }
+            Err(error) => {
+                static REFUSED: AtomicU32 = AtomicU32::new(0);
+                if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+                    output::arguments(format_args!("GPU READ refused: {error:?}\n"));
+                }
+                Err("the GPU refused the display read")
+            }
         }
     }
-    runs
 }
 
-/// Gathers `layers`' bottom two-plane surface into a staging buffer with the
-/// GPU's copy engine, or why it declined. The copy is asynchronous: the
-/// caller decodes its rows to the screen once [`GpuScanout::composed`] shows
-/// it complete.
-#[allow(clippy::too_many_arguments)]
+/// Notes `layers`' bottom two-plane surface, and, when `start`, starts a read
+/// of its working image into host-cached memory by the GPU's read-back path.
+/// The read is asynchronous: the caller decodes its rows once
+/// [`GpuScanout::completed`] shows it complete, and presents them only when
+/// `present`, else logs them and leaves the CPU's frame on screen.
 pub(in crate::engine) fn compose_framebuffer(
     state: &mut Option<GpuScanout>,
-    pitch: u32,
-    width: u32,
-    height: u32,
-    _rows: Range<u32>,
     layers: &[Layer],
     physical: &dyn Fn(u64) -> Option<u64>,
+    present: bool,
+    start: bool,
 ) -> core::result::Result<(), &'static str> {
     let layers = composition::display_layers(layers, physical, true)?;
+    let surface = layers
+        .iter()
+        .find(|layer| matches!(layer.format, ComposeFormat::Xr10A8) && layer.surface != 0)
+        .map(|layer| layer.surface)
+        .ok_or("the display frame has no two-plane surface")?;
     if state.is_none() {
-        // The working image's rows are half floats, eight bytes a texel: the
-        // staging holds a quarter more than twice a BGRA frame.
-        let frame = u64::from(pitch)
-            .checked_mul(u64::from(height))
-            .ok_or("the firmware framebuffer is too large")?;
-        let bytes = frame
-            .checked_mul(5)
-            .ok_or("the firmware framebuffer is too large")?;
-        let pages = crate::native_memory::DRIVER_PAGES
-            .allocate(
-                usize::try_from(bytes).map_err(|_| "the firmware framebuffer is too large")?,
-                super::PAGE as usize,
-                CacheAttribute::WriteBack,
-            )
-            .map_err(|_| "no memory for the GPU's display gather")?;
-        let size = 1u64 << pages.page_shift();
-        let runs = runs(pages.physical_pages(), size);
-        let (fd, pointer) = super::client::export(&runs)
-            .ok_or("the gather buffer could not be exported")?;
         let service = super::gate::shared().first().ok_or("no GPU service")?;
-        let scanout_bytes = pages.bytes() as u64;
-        let target = match service.share_scanouts(&[(fd, scanout_bytes)]) {
-            Ok(target) => target,
-            Err(_) => {
-                super::client::close_descriptor(fd);
-                return Err("the GPU refused the gather buffer");
-            }
-        };
         output::arguments(format_args!(
-            "GPU READ staging bytes={scanout_bytes} pages={} pointer={:#x}\n",
-            pages.physical_pages().len(),
-            pointer.as_ptr() as usize,
+            "GPU READ read-back host-cached generation={} surface={surface}\n",
+            service.generation()
         ));
+        match service.display_image_info(surface) {
+            Ok(Some(info)) => output::arguments(format_args!(
+                "GPU READ surface={surface} texture={} views={} pixel_format={:?} working={:?} \
+                 base_layer={} layers={} extent={}x{} textures={:?}\n",
+                info.texture,
+                info.attachment_views,
+                info.pixel_format,
+                info.working_format,
+                info.base_layer,
+                info.layers,
+                info.extent[0],
+                info.extent[1],
+                info.surface_textures
+            )),
+            Ok(None) => output::arguments(format_args!(
+                "GPU READ surface={surface} has no working image\n"
+            )),
+            Err(error) => output::arguments(format_args!(
+                "GPU READ surface={surface} info refused: {error:?}\n"
+            )),
+        }
         *state = Some(GpuScanout {
             service,
-            target,
-            _pages: pages,
-            pointer: pointer.as_ptr(),
-            bytes: scanout_bytes,
+            epoch: service.generation(),
             pending: None,
+            surface: Some(surface),
         });
     }
     let gpu = state.as_mut().ok_or("the read buffer is not shared")?;
-    let frame = DisplayFrame {
-        pitch,
-        width,
-        rows: 0..height,
-        layers,
-    };
-    let (serial, bytes_per_row, surface_height, texel_bytes) = match gpu
-        .service
-        .read_display_image(&gpu.target, 0, &frame)
-    {
-        Ok(read) => read,
-        Err(error) => {
-            static REFUSED: AtomicU32 = AtomicU32::new(0);
-            if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
-                output::arguments(format_args!("GPU READ refused: {error:?}\n"));
-            }
-            return Err("the GPU refused the display read");
-        }
-    };
-    gpu.pending = Some((serial, bytes_per_row, surface_height, texel_bytes));
-    Ok(())
+    gpu.surface = Some(surface);
+    match start {
+        true => gpu.start_probe(present),
+        false => Ok(()),
+    }
 }
-
 
 /// A GPU's primary node, the DRM master.
 struct Node(c_int);
