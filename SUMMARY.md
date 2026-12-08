@@ -249,6 +249,22 @@ Haswell**.
   longer matches the storage-image form the guest's shaders expect. The
   solid magenta fallback is restored for a stable display until that form is
   fixed in hasvk.
+- A size-budget fallback replaces only fragment shaders above 12000 NIR
+  instructions (and `fixed_frag_lph_cpf`) with the magenta fill; every
+  smaller shader compiles as the guest wrote it. The log names each set-aside
+  shader, so the threshold can be tuned.
+- Boot 198: the stable fallback build shows a full magenta screen at 367 s
+  with no panic, confirming the display path and a usable baseline.
+- Upstream v0.6.5 is merged into `haswell-wip`: it brings the background /
+  set-aside long pipeline compiles (the fix for the 30 s compile stall that
+  tripped WindowServer's watchdog), backlight properties, and the session
+  diagnostics. The local Haswell changes (32-bit working images, direct
+  working-image presentation, descriptor heap rebalance, backlight power,
+  fault diagnostics) are kept.
+- The merged tree builds as 0.6.5 (`e5a4177375ae53f0` on the stick). The next
+  test is to drop the magenta fallback again: 0.6.5 sets a second long
+  pipeline compile aside and backgrounds compiles, which may keep the
+  WindowServer watchdog from firing where 0.6.2 did not.
 
 The encode/kernel port remains the main line:
 
@@ -260,3 +276,47 @@ The encode/kernel port remains the main line:
    argument-buffer path.
 4. Once the encode can write the planes, the existing CPU composer plus
    `GopScanout` should be able to show the UI.
+
+## Haswell display bring-up: where it stands (2026-12-09)
+
+The display path works end to end when the diagnostic fallback fills every
+fragment shader with magenta: the working image of IOSurface `surface=11`,
+texture `10` (`R32G32B32A32Sfloat`, 1366x768, layer 0) is read back by the
+GPU on the read-back queue and presented. Boot 198/199 showed that solid
+magenta at ~367-389 s with no panic.
+
+With the real fragment shaders the same storage stays black. The only
+fragment shaders WindowServer compiles are:
+
+- `fixed_frag_lph_cpf` - Core Animation's generic Vfx compositor, ~42k
+  instructions; ELK needs ~37 s for it on Haswell.
+- `attachment_clear_frag_lph` - attachment clears.
+- `BLORP-clear` / `BLORP-copy` - Mesa internal.
+- `SimpleTextureFragment` - a texture blit.
+
+So the UI is drawn by `fixed_frag_lph_cpf`. Setting it aside (magenta) leaves
+the display storage black, which proves the composite does not write the
+storage through any other shader. Running it for real means surviving the
+single 37 s compile:
+
+- Letting the background compile run on an AP trips XNU's
+  `AppleARMWatchDogTimer` (`WDT timeout: CPU N failed to respond`).
+- Pinning every queued job to the boot CPU removes the CPU WDT, but the jobs
+  then never run (`GPU JOBS waiting=true ran=0`), WindowServer crashes ~14
+  times, and its userspace watchdog panics after 120 s.
+
+The stable baseline is therefore the 0.6.5 build with the global magenta
+fallback (no long compile), the working-image presentation, the 1 s probe,
+the descriptor heap `[78,78,78,2,2]` and the restored `stela.cfg`. Boot 198
+ran 26 minutes with WindowServer, MenuBarAgent, Language Chooser and
+VTDecoderXPCService alive and no panic.
+
+Next, in order:
+
+1. Let the single `fixed_frag_lph_cpf` compile finish on the boot CPU while
+   the APs keep taking all other jobs (pin only the long compile, not every
+   queued job), or give AP slices a minimum pause so the guest can check in.
+2. Cache the compiled pipeline so the 37 s is paid once per shader, not per
+   boot (the Metal binary archive / Mesa pipeline cache).
+3. Fix the `NonReadable` storage-image bindings (`VkFormat` 0 in hasvk's
+   report) that the real shaders hit.

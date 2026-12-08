@@ -19,11 +19,12 @@ use crate::metal::{
     command_buffer::{BufferRef, blit::Region},
     error::{Error, Result, ensure},
     pixel_format::PixelFormat,
+    resource::TextureDescriptor,
     shader::Compiler,
     vulkan::{
         BufferCreate, BufferUsage, MemoryProperties,
         backend::{Backend, Object},
-        object::{Buffer, BufferInfo, Memory, MemoryRequest},
+        object::{Buffer, BufferInfo, Image, Memory, MemoryRequest},
     },
 };
 use alloc::{format, vec::Vec};
@@ -310,16 +311,62 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// the same one `getBytes` takes for a texture, which does not hang on a
     /// device without buffer device addresses, and the CPU converts its
     /// texels to BGRA once it completes. Answers the read, the row's bytes,
-    /// the image's height and the bytes of one of its texels.
+    /// the image's height, the bytes of one of its texels and its texture.
     pub fn begin_display_read_back(
         &mut self,
         key: u64,
         surface: u32,
-    ) -> Result<(ReadBack, u32, u32, u32)> {
-        self.ensure_admission()?;
-        let (_, _, working_format, image, mut descriptor, base_layer, layers, extent) = self
+    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
+        let (texture, _, working_format, image, descriptor, base_layer, layers, extent) = self
             .display_image(surface)
             .ok_or(Error::Unsupported("the surface keeps no working image"))?;
+        self.begin_working_read_back(
+            key,
+            texture,
+            working_format,
+            image,
+            descriptor,
+            base_layer,
+            layers,
+            extent,
+        )
+    }
+
+    /// [`Self::begin_display_read_back`] for texture `texture` over the
+    /// surface, whether or not the last encode named it.
+    pub fn begin_display_read_back_of(
+        &mut self,
+        key: u64,
+        surface: u32,
+        texture: u32,
+    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
+        let (texture, _, working_format, image, descriptor, base_layer, layers, extent) = self
+            .display_image_of(surface, texture)
+            .ok_or(Error::Unsupported("the texture keeps no working image"))?;
+        self.begin_working_read_back(
+            key,
+            texture,
+            working_format,
+            image,
+            descriptor,
+            base_layer,
+            layers,
+            extent,
+        )
+    }
+
+    fn begin_working_read_back(
+        &mut self,
+        key: u64,
+        texture: u32,
+        working_format: Option<crate::metal::vulkan::Format>,
+        image: Image,
+        mut descriptor: TextureDescriptor,
+        base_layer: u64,
+        layers: u32,
+        extent: [u32; 2],
+    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
+        self.ensure_admission()?;
         let [width, height] = extent;
         // The working image holds its texels in the format it was made with,
         // in `layers + 2` array layers.
@@ -346,7 +393,30 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .map_err(|_| Error::Unsupported("a working image larger than the address space"))?;
         let read_back =
             self.begin_image_read_back(key, image, &descriptor, &region, strides, length)?;
-        Ok((read_back, bytes_per_row as u32, height, texel as u32))
+        Ok((
+            read_back,
+            bytes_per_row as u32,
+            height,
+            texel as u32,
+            texture,
+        ))
+    }
+
+    /// Starts the read of the device copy of `surface`'s color plane — the
+    /// codes its encode wrote, which the host cannot reach through the guest
+    /// planes on a GPU without device addresses — into host-cached memory.
+    /// Answers the read, the codes' bytes per row and the plane's height.
+    pub fn begin_display_planes_read_back(
+        &mut self,
+        key: u64,
+        surface: u32,
+    ) -> Result<(ReadBack, u32, u32)> {
+        self.ensure_admission()?;
+        let (source, offset, bytes_per_row, height) = self
+            .display_copy(surface)
+            .ok_or(Error::Unsupported("the surface keeps no device copy"))?;
+        let read = self.begin_buffer_read_back(key, source, offset, bytes_per_row, height)?;
+        Ok((read, bytes_per_row, height))
     }
 
     fn compose_layers(

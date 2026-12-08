@@ -798,7 +798,10 @@ impl Scanout for GopScanout {
                 // The working image's texel: half floats (eight bytes) or
                 // full floats (sixteen), as the image was made.
                 let texel = read.texel as usize;
-                if bpr < width * texel {
+                let surface = read.surface;
+                let texture = read.texture;
+                let codes = read.codes;
+                if !codes && bpr < width * texel {
                     gpu.release(read);
                     return Err(refuse!(
                         "the read surface's rows are narrower than the screen"
@@ -823,8 +826,8 @@ impl Scanout for GopScanout {
                                     let at = x * texel;
                                     let raw = &source[at..at + texel];
                                     crate::output::arguments(format_args!(
-                                        "GPU READ PIXEL n={n} x={x} y={y} texel={texel} \
-                                         raw={raw:02x?}\n"
+                                        "GPU READ PIXEL n={n} surface={surface} texture={texture} x={x} y={y} \
+                                         texel={texel} raw={raw:02x?}\n"
                                     ));
                                 }
                             }
@@ -854,8 +857,9 @@ impl Scanout for GopScanout {
                     gpu.release(read);
                     decoded?;
                     crate::output::arguments(format_args!(
-                        "SCANOUT gpu read n={n} serial={serial} bpr={bpr} height={rows} \
-                         sampled={sampled} nonblack={nonblack} first={first:?} probe=true\n"
+                        "SCANOUT gpu read n={n} serial={serial} surface={surface} texture={texture} \
+                         bpr={bpr} height={rows} sampled={sampled} nonblack={nonblack} \
+                         first={first:?} probe=true\n"
                     ));
                     return Ok(());
                 }
@@ -876,12 +880,22 @@ impl Scanout for GopScanout {
                                         "the read-back holds fewer rows than the screen"
                                     ));
                                 };
-                                for (x, pixel) in row[..row_bytes].chunks_exact_mut(4).enumerate() {
-                                    let at = x * texel;
-                                    pixel[0] = texel_channel(texel, source, at, 2);
-                                    pixel[1] = texel_channel(texel, source, at, 1);
-                                    pixel[2] = texel_channel(texel, source, at, 0);
-                                    pixel[3] = 255;
+                                if codes {
+                                    // The device copy holds XR10 codes, four
+                                    // bytes a pixel: decode them to BGRA.
+                                    let n = source.len().min(row_bytes) & !3;
+                                    row[..n].copy_from_slice(&source[..n]);
+                                    stela_soc::scanout::xr10_row(&mut row[..n]);
+                                } else {
+                                    for (x, pixel) in
+                                        row[..row_bytes].chunks_exact_mut(4).enumerate()
+                                    {
+                                        let at = x * texel;
+                                        pixel[0] = texel_channel(texel, source, at, 2);
+                                        pixel[1] = texel_channel(texel, source, at, 1);
+                                        pixel[2] = texel_channel(texel, source, at, 0);
+                                        pixel[3] = 255;
+                                    }
                                 }
                                 if log {
                                     for (x, pixel) in
@@ -908,8 +922,9 @@ impl Scanout for GopScanout {
                 decoded?;
                 if log {
                     crate::output::arguments(format_args!(
-                        "SCANOUT gpu read n={n} serial={serial} bpr={bpr} height={rows} \
-                         sampled={sampled} nonblack={nonblack} first={first:?}\n"
+                        "SCANOUT gpu read n={n} serial={serial} surface={surface} texture={texture} \
+                         bpr={bpr} height={rows} sampled={sampled} nonblack={nonblack} \
+                         first={first:?}\n"
                     ));
                 }
                 Ok(())

@@ -152,8 +152,33 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         &self,
         key: u64,
         surface: u32,
-    ) -> Result<(ReadBack, u32, u32, u32)> {
+    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
         self.in_turn(|service| service.device().begin_display_read_back(key, surface))?
+    }
+
+    /// [`Self::begin_display_read_back`] for texture `texture` over the
+    /// surface, whether or not the last encode named it.
+    pub fn begin_display_read_back_of(
+        &self,
+        key: u64,
+        surface: u32,
+        texture: u32,
+    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
+        self.in_turn(|service| {
+            service
+                .device()
+                .begin_display_read_back_of(key, surface, texture)
+        })?
+    }
+
+    /// Starts the read of the device copy of `surface`'s color plane, whose
+    /// codes the host cannot reach through the guest planes.
+    pub fn begin_display_planes_read_back(
+        &self,
+        key: u64,
+        surface: u32,
+    ) -> Result<(ReadBack, u32, u32)> {
+        self.in_turn(|service| service.device().begin_display_planes_read_back(key, surface))?
     }
 
     /// Whether display read-back `read_back` of the device of generation

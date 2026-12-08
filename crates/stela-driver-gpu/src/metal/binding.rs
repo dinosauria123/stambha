@@ -1236,13 +1236,13 @@ impl HeapLayout {
             // samplers used 11 of 32 and texel buffers none. Boot 193 ran out
             // of samplers at 27 of 28 (27 + 20 requested) once WindowServer's
             // real fragment shaders ran, while storage images used 3 of 118.
-            // Sampled images take 78, storage images 106 (the 10-level
-            // explicit storage texture and WindowServer's real shaders need
-            // ~91), samplers 50, and texel buffers 2 each. Boot 196 then ran
-            // out of storage images at 87 of 88 when WindowServer's real
-            // shaders ran.
+            // Boot 196 then ran out of storage images at 87 of 88; giving
+            // storage 106 left samplers at 50, which boot 201 exhausted again
+            // at 38 + 30 requested. Sampled images, storage images and
+            // samplers each take 78 now (the real shaders use ~16 sampled,
+            // ~3 storage and ~68 samplers), and texel buffers 2 each.
             if !physical.features.descriptor_indexing {
-                layout.counts = [78, 106, 50, 2, 2];
+                layout.counts = [78, 78, 78, 2, 2];
             }
         }
         layout

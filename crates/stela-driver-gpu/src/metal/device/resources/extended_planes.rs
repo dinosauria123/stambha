@@ -607,6 +607,44 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .collect()
     }
 
+    /// The working image texture `texture` over IOSurface `surface` keeps,
+    /// whether or not it is the one the last encode named: for a probe that
+    /// tries each texture over a surface.
+    pub(in crate::metal::device) fn display_image_of(
+        &self,
+        surface: u32,
+        texture: u32,
+    ) -> Option<(
+        u32,
+        u32,
+        Option<crate::metal::vulkan::Format>,
+        Image,
+        TextureDescriptor,
+        u64,
+        u32,
+        [u32; 2],
+    )> {
+        let state = self.resources.extended_planes.get(&texture)?;
+        if !state.surface.is_some_and(|(id, _)| id == surface) {
+            return None;
+        }
+        let body = self.resources.textures.get(texture).ok()?;
+        let object = body
+            .tested_copies
+            .iter()
+            .find(|object| object.aspect == ImageAspects::COLOR && object.working)?;
+        Some((
+            texture,
+            body.attachment_views.len() as u32,
+            object.working_format,
+            object.copy.image,
+            body.descriptor,
+            u64::from(object.copy.base_layer),
+            object.copy.layers,
+            object.copy.extent,
+        ))
+    }
+
     /// IOSurface `surface`'s working image, where its passes rendered it as
     /// half floats, with the texture descriptor, the first rendered layer and
     /// the extent: the image the display copies when no device address lets

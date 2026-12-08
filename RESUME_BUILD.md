@@ -507,6 +507,150 @@
 > USB: 新ローダ SHA-256 `0b05552177dbc5c6a311eb5312a8f01638ff08b9ec8688f80848ae3047422443`
 > （84,956,672 B）、`setup.json` は `stela_version=0b05552177dbc5c6`、
 > `stela_release=0.6.2`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（Boot 198：367 秒で全面マゼンタ、安定ベースライン確認）**:
+> global magenta fallback + sampler/storage ヒープ修正 + working image 直接表示
+> で、367 秒付近に全面マゼンタ。パニック・黒画面なし。以降の実 shader 作業の
+> ベースラインとする。
+>
+> **2026-12-08（upstream v0.6.5 をマージ）**:
+> upstream `v0.6.5`（0.6.2 から 305 commits）を haswell-wip にマージ
+> （merge commit `dcfa9e546`、workspace version 0.6.5）。
+> 主な取り込み: 長い pipeline compile の background 化 / set_aside、backlight
+> props、guest session の display_closed、task_stop 診断など。ローカルの
+> Haswell 変更（32F working image、working image の直接表示、ヒープ再配分、
+> BacklightPower、fault 診断）は維持。Mesa の submodule pointer は upstream と
+> 同じ `ddaf85e` で、patches 0071–0083 はそのまま適用。
+> 0.6.5 のビルド成功（workspace version 0.6.5）。
+> USB: 新ローダ SHA-256 `e5a4177375ae53f094b236769116e8ea5a356302156dd5c3af28d6e505c40b7a`
+> （85,650,432 B）、`setup.json` は `stela_version=e5a4177375ae53f0`、
+> `stela_release=0.6.5`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（0.6.5 + 実 shader、fallback 解除）**:
+> 0.6.5 の background / set_aside compile を使い、全 fragment shader の
+> magenta fallback を削除（`0084-compile-the-real.patch`）。
+> 長い `fixed_frag_lph_cpf` は background で走り、WindowServer の watchdog と
+> 競合しない想定。working image の直接表示（1 Hz）は維持。
+> USB: 新ローダ SHA-256 `77514bfe8de16f32893bba4cd8616f8bb2d25d187dc6d0e7e0b8ddbc729fea6a`
+> （85,650,432 B）、`setup.json` は `stela_version=77514bfe8de16f32`、
+> `stela_release=0.6.5`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（起動失敗：stela.cfg が 0xFF で破損）**:
+> 0.6.5 のローダが `stela.cfg is not UTF-8` で停止。ESP の `stela.cfg`
+> （134 B）と `choices.cfg`（495 B）が **全バイト 0xFF** に化けていた
+> （`disk.cfg` と `setup.json` は無事）。`setup.json` の `options`
+> （`--system --storage @disk ... --guest-pes 8`）を `stela.cfg` に書き戻して
+> 復元。`choices.cfg` は壊れたままだが、メニューが使えないだけで起動は
+> 続行する（`CHOICES refused` ログ）。再発時は `stambha repair`（要 TTY/sudo）
+> で record から両方書き戻すのが確実。
+>
+> **2026-12-08（0.6.5 実 shader：sampler を 78 に再配分）**:
+> Boot 201（実 shader）で `samplers=38+30/50` が枯渇し、WindowServer が
+> 313/330/349/366 秒に再接続を繰り返して panic。sampled/storage はそれぞれ
+> ~16 / 3 しか使っていないため、heap を **`[78,78,78,2,2]`** に均等化。
+> USB: 新ローダ SHA-256 `8d77843a7f02f2efbc8de955da1eec567eb359f3d28b2b7e5e0f66253ea203be`
+> （85,650,432 B）、`setup.json` は `stela_version=8d77843a7f02f2ef`、
+> `stela_release=0.6.5`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（Boot 202：0.6.5 background でも 37 秒単発 compile で WDT）**:
+> `GPU JOBS ran=6 total_us=37155758`（37 秒）→
+> `WDT timeout: CPU 1 failed to respond` → panic。0.6.5 の background /
+> set_aside は「2 本目の長い compile」を逃がす仕組みで、単発の
+> `fixed_frag_lph_cpf` には効かない。sampler は容量内
+> （`38+30/78` は in_use+retiring/count）。global magenta fallback を復帰し、
+> 0.6.5 のマージとヒープ修正 `[78,78,78,2,2]` は維持。
+> `0085-keep-the-magenta.patch`。
+>
+> **2026-12-08（超大 shader だけ set aside、他は実コンパイル）**:
+> 単発 37 秒 compile を避けるため、`fixed_frag_lph_cpf` と
+> **NIR 命令数 > 12000** の fragment shader だけを magenta fill に置換。
+> それ以外は実物をコンパイルする。`ELK FS set aside <name>` を最大 16 件
+> ログに出す。`0086-set-aside-oversized.patch`。
+> USB: 新ローダ SHA-256 `cc2dfcdb22417aee1720229f6f562db6d5f187a76564ce5b0c34c5bf3ec8d397`
+> （85,650,944 B）、`setup.json` は `stela_version=cc2dfcdb22417aee`、
+> `stela_release=0.6.5`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（Boot 204：全 surface を巡回 probe）**:
+> macOS は `presented_60s=2969`、`[WindowServer, MenuBarAgent, Language
+> Chooser]` で活発に描画。しかし最下層 surface の working image は黒。
+> 表示は複数レイヤー（ウィンドウ＋カーソル）なので、フレーム内の **全 Xr10
+> surface** とその全テクスチャを巡回して probe するよう変更。ログは
+> `SCANOUT gpu read ... surface=<id> texture=<id> ... nonblack=<n>`。
+> USB: 新ローダ SHA-256 `cf9dbba0391ca2b9ec372c4dbf9c48ef6da4ddaa47b3493344985903de169d71`
+> （85,655,552 B）、`setup.json` は `stela_version=cf9dbba0391ca2b9`、
+> `stela_release=0.6.5`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（Boot 205：全 surface でも黒 → device copy を読む）**:
+> `presented_60s=891`、`[WindowServer, MenuBarAgent, Language Chooser]` で
+> 描画中だが、全 surface/texture の working image は `nonblack=0`。
+> そこで **encode が書く device copy（XR10 codes）** を GPU の buffer copy で
+> host に読み出し、`xr10_row` で BGRA にデコードして表示する経路を追加。
+> `begin_buffer_read_back` / `begin_display_planes_read_back`。
+> 読み出しフレームは `codes=true` として flush でデコード・提示する。
+> USB: 新ローダ SHA-256 `309be7c0995e6d704b388f67ee3b761efdd880af5d60f778954c28339cf85285`
+> （85,657,600 B）、`setup.json` は `stela_version=309be7c0995e6d70`、
+> `stela_release=0.6.5`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（診断：shader 名と storage image 形式）**:
+> `ELK FS name <shader>` を最大 64 件、`NonReadable` エラーに VkFormat を
+> 追加（`0087-log-fragment-shader.patch`）。表示 surface 11 / texture 10 を
+> 書く shader と、hasvk が拒否する storage image の形式を特定する。
+> USB: 新ローダ SHA-256 `b6568d87579db24a4d33a6b458d9b7f738f554971c26638630b0660c226518e1`
+> （85,657,600 B）、`setup.json` は `stela_version=b6568d87579db24a`、
+> `stela_release=0.6.5`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（診断：attachment clear を magenta に）**:
+> コンパイルされた fragment shader は `fixed_frag_lph_cpf`（set aside）、
+> `attachment_clear_frag_lph`、`BLORP-clear/copy`、`SimpleTextureFragment` のみ。
+> `NonReadable` の形式は VkFormat 0（UNDEFINED）。
+> 表示 storage（surface 11/texture 10）の書き手を切り分けるため、
+> `attachment_clear_frag` だけ magenta に（`0088-fill-attachment-clears.patch`）。
+> 画面が magenta なら表示は「クリア」、黒のままなら
+> `SimpleTextureFragment` のサンプル元が黒。
+> USB: 新ローダ SHA-256 `809b85e4c2493263d6db4a67d41d36eb4079403bafd62d73f9c90780c5d6c596`
+> （85,658,112 B）、`setup.json` は `stela_version=809b85e4c2493263`、
+> `stela_release=0.6.5`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（Boot 208：clear を magenta にしても device copy は 0）**:
+> `attachment_clear_frag_lph` を set aside したが、device copy 経路の
+> `nonblack=0` のまま。device copy を優先したため **working image を読まなく
+> なっていた**のが原因。working image 優先に戻し、device copy は
+> フォールバックに変更。clear の magenta が working image に出るか確認する。
+> USB: 新ローダ SHA-256 `12c9ba1b3f1d23f12cabbc9ab5b4e277392c37c59488c46bcd494bf3993e37fb`
+> （85,658,112 B）、`setup.json` は `stela_version=12c9ba1b3f1d23f1`、
+> `stela_release=0.6.5`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08（実 shader をコンパイル + probe を 180 秒遅延）**:
+> set aside を全部外して実 shader（`fixed_frag_lph_cpf` 含む）をコンパイル。
+> 単発 37 秒 compile にマシンを独占させるため、**DCP 初回提示から 180 秒間は
+> display probe を開始しない**（`GpuScanout.start_after`）。
+> これで WDT を避けつつ、実 UI が working image に出るか確認する。
+> `0089-compile-the-real.patch` / `0090-keep-fixed-frag.patch`。
+> USB: 新ローダ SHA-256 `4d8e9dc46ea2c571a38143354129f62624bb2154b094a96729342f56393e28ca`
+> （85,657,600 B）、`setup.json` は `stela_version=4d8e9dc46ea2c571`、
+> `stela_release=0.6.5`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
+>
+> **2026-12-08/09（compile を boot CPU に固定）**:
+> Boot 210 で probe 遅延中でも 36.6 秒 compile 後に
+> `WDT timeout: CPU 2 failed to respond`。0.6.5 の background compile が AP で
+> 走り、その AP の guest が数秒間戻れないため。`run_job` の pin を
+> 「parked な call のみ」から **「job が待っている間は boot CPU のみ」** に拡大。
+> `5b90ba3e9e530684`（85,657,600 B）、`stela_release=0.6.5`。
+> USB: 新ローダ SHA-256 `5b90ba3e9e530684ec29c7c2faae9ebd55231776478218c1493bdfc2b450e479`。
+>
+> **2026-12-08（Boot 203：WDT 解消、しかし working image は黒）**:
+> `ELK FS set aside fixed_frag_lph_cpf` のみで、他の shader は実コンパイル。
+> WDT / panic なしで 444 秒まで動作。macOS は
+> `clients=[WindowServer, MenuBarAgent] presented_60s=25` と描画中。
+> しかし probe の working image は `nonblack=0 first=None`、DCP plane も
+> `nonzero=0/256`。同じ IOSurface 上に複数テクスチャ（id 3 と 10）があり、
+> probe が読む working image と WindowServer の描画先が別人の可能性。
+> 対策: surface 上の全テクスチャの working image を 1 秒ごとに切り替えて
+> read-back し、`SCANOUT gpu read ... texture=<id> ... nonblack=<n>` を出す。
+> 読み出したフレームはそのまま表示する。
+> USB: 新ローダ SHA-256 `faf08069a228c7d8be62df7bce3ec90c0b35916b03c42ea88a8756926857bb09`
+> （85,654,016 B）、`setup.json` は `stela_version=faf08069a228c7d8`、
+> `stela_release=0.6.5`。安定版は `target/BOOTX64.EFI.6f9fbb0c.bak`。
 
 > **2026-12-08（Boot 184：working image は magenta ではなく緑/alpha の縞）**:
 > `GPU READ PIXEL` の実測:

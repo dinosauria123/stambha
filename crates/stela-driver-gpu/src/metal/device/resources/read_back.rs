@@ -10,7 +10,7 @@
 //! copy completes, which the device need not be held for.
 use super::{CpuRows, Strides, gpu_read, stored_len};
 use crate::metal::{
-    command_buffer::blit::Region,
+    command_buffer::{BufferRef, blit::Region},
     device::{Device, TextureId, pins::Scope},
     error::{Error, Result},
     pixel_format::{Encoding, PixelFormat},
@@ -156,6 +156,88 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             stored,
             format,
             rows,
+            serial,
+        })
+    }
+
+    /// Starts the read of `height` rows of `bytes_per_row` bytes from
+    /// `source` (a device copy of a surface's plane) into host-cached memory
+    /// by a GPU buffer copy that connection `key` commits on its read-back
+    /// queue. The CPU decodes the codes the copy holds; nothing formats them.
+    pub fn begin_buffer_read_back(
+        &mut self,
+        key: u64,
+        source: BufferRef,
+        source_offset: u64,
+        bytes_per_row: u32,
+        height: u32,
+    ) -> Result<ReadBack> {
+        let length = u64::from(bytes_per_row) * u64::from(height);
+        if length == 0 {
+            return Err(Error::Invalid("an empty buffer read-back"));
+        }
+        let info = BufferInfo {
+            size: length,
+            usage: BufferUsage::TRANSFER_DST,
+            flags: BufferCreate::EMPTY,
+        };
+        let request = MemoryRequest {
+            required: MemoryProperties::HOST_VISIBLE | MemoryProperties::HOST_COHERENT,
+            preferred: MemoryProperties::HOST_CACHED,
+            mapped: true,
+        };
+        let staging = self.make_buffer(&info, request)?;
+        self.allocated += staging.allocated;
+        let Some(host) = self.backend.host_bytes(staging.memory, 0, length) else {
+            self.free_staging(staging);
+            return Err(Error::Unsupported(
+                "buffer reads without coherent host memory",
+            ));
+        };
+        let destination = BufferRef {
+            buffer: staging.buffer,
+            offset: 0,
+            address: 0,
+            length,
+        };
+        let mut commands = self.new_command_buffer();
+        let recorded = commands
+            .begin_blit()
+            .and_then(|()| {
+                commands.copy_buffer(source, source_offset, destination, 0, length)
+            })
+            .and_then(|()| commands.end_encoding(&mut self.resolver()));
+        let committed = match recorded {
+            Ok(()) => self.commit_on(key, READ_BACK_QUEUE, commands),
+            Err(error) => {
+                self.discard(commands);
+                Err(error)
+            }
+        };
+        let serial = match committed {
+            Ok(serial) => serial,
+            Err(error) => {
+                self.free_staging(staging);
+                return Err(error);
+            }
+        };
+        let stored = usize::try_from(length)
+            .map_err(|_| Error::Unsupported("a buffer read-back larger than the address space"))?;
+        Ok(ReadBack {
+            staging,
+            host,
+            stored,
+            format: PixelFormat::Rgba8Unorm,
+            rows: CpuRows {
+                strides: Strides {
+                    bytes_per_row: u64::from(bytes_per_row),
+                    bytes_per_image: 0,
+                },
+                row_bytes: u64::from(bytes_per_row),
+                rows: u64::from(height),
+                images: 1,
+                packed_bytes: stored,
+            },
             serial,
         })
     }

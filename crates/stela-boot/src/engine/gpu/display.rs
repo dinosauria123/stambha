@@ -53,9 +53,16 @@ pub(in crate::engine) struct GpuScanout {
     service: &'static Arc<super::gate::Shared>,
     epoch: u64,
     pending: Option<DisplayRead>,
-    /// The two-plane IOSurface the last frame's bottom layer named, whose
-    /// working image a later probe reads.
-    surface: Option<u32>,
+    /// The two-plane IOSurfaces the last frame's layers named, whose working
+    /// images later probes read.
+    surfaces: Vec<u32>,
+    /// The surface whose working image the next probe reads, and the texture
+    /// over it; both are tried in turn.
+    next_surface: usize,
+    next_texture: usize,
+    /// TSC ticks before the first probe; zero starts at once. Set to hold
+    /// probes back while a long shader compile runs.
+    start_after: u64,
 }
 
 /// A display read whose command buffer's completion makes its rows readable:
@@ -67,6 +74,12 @@ pub(in crate::engine) struct DisplayRead {
     pub(in crate::engine) height: u32,
     /// The bytes of one texel of the working image.
     pub(in crate::engine) texel: u32,
+    /// The surface and the texture over it that this read's image belongs to.
+    pub(in crate::engine) surface: u32,
+    pub(in crate::engine) texture: u32,
+    /// The read is of the device copy's XR10 codes, not of a working image's
+    /// texels.
+    pub(in crate::engine) codes: bool,
     pub(in crate::engine) present: bool,
 }
 
@@ -102,7 +115,7 @@ impl GpuScanout {
     /// Whether a probe can start now: none is pending and a two-plane
     /// surface is known.
     pub(in crate::engine) fn can_probe(&self) -> bool {
-        self.pending.is_none() && self.surface.is_some()
+        self.pending.is_none() && !self.surfaces.is_empty()
     }
 
     /// Starts a read of the known surface's working image; `present` decodes
@@ -114,26 +127,82 @@ impl GpuScanout {
         if self.pending.is_some() {
             return Ok(());
         }
-        let surface = self.surface.ok_or("no two-plane surface is known")?;
-        match self.service.begin_display_read_back(0, surface) {
-            Ok((read_back, bytes_per_row, height, texel)) => {
-                self.pending = Some(DisplayRead {
-                    read_back,
-                    bytes_per_row,
-                    height,
-                    texel,
-                    present,
-                });
-                Ok(())
-            }
-            Err(error) => {
-                static REFUSED: AtomicU32 = AtomicU32::new(0);
-                if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
-                    output::arguments(format_args!("GPU READ refused: {error:?}\n"));
+        if host::rdtsc() < self.start_after {
+            return Ok(());
+        }
+        if self.surfaces.is_empty() {
+            return Err("no two-plane surface is known");
+        }
+        let mut last = None;
+        // Try every surface and every texture over it in turn: WindowServer
+        // may render into one while the last encode names another.
+        for _ in 0..self.surfaces.len() {
+            let at = self.next_surface % self.surfaces.len();
+            self.next_surface = self.next_surface.wrapping_add(1);
+            let surface = self.surfaces[at];
+            let candidates: Vec<u32> = match self.service.display_image_info(surface) {
+                Ok(Some(info)) => info
+                    .surface_textures
+                    .iter()
+                    .filter(|texture| texture.working != 0)
+                    .map(|texture| texture.id)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let chosen = if candidates.is_empty() {
+                None
+            } else {
+                let at = self.next_texture % candidates.len();
+                self.next_texture = self.next_texture.wrapping_add(1);
+                Some(candidates[at])
+            };
+            let started = match chosen {
+                Some(texture) => self.service.begin_display_read_back_of(0, surface, texture),
+                None => self.service.begin_display_read_back(0, surface),
+            };
+            match started {
+                Ok((read_back, bytes_per_row, height, texel, texture)) => {
+                    self.pending = Some(DisplayRead {
+                        read_back,
+                        bytes_per_row,
+                        height,
+                        texel,
+                        surface,
+                        texture,
+                        codes: false,
+                        present,
+                    });
+                    return Ok(());
                 }
-                Err("the GPU refused the display read")
+                Err(error) => {
+                    // The device copy holds the codes the encode wrote; on
+                    // this GPU the guest planes the CPU can reach stay zero.
+                    if let Ok((read_back, bytes_per_row, height)) =
+                        self.service.begin_display_planes_read_back(0, surface)
+                    {
+                        self.pending = Some(DisplayRead {
+                            read_back,
+                            bytes_per_row,
+                            height,
+                            texel: 4,
+                            surface,
+                            texture: 0,
+                            codes: true,
+                            present,
+                        });
+                        return Ok(());
+                    }
+                    last = Some(error);
+                }
             }
         }
+        if let Some(error) = last {
+            static REFUSED: AtomicU32 = AtomicU32::new(0);
+            if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+                output::arguments(format_args!("GPU READ refused: {error:?}\n"));
+            }
+        }
+        Err("the GPU refused the display read")
     }
 }
 
@@ -150,15 +219,25 @@ pub(in crate::engine) fn compose_framebuffer(
     start: bool,
 ) -> core::result::Result<(), &'static str> {
     let layers = composition::display_layers(layers, physical, true)?;
-    let surface = layers
-        .iter()
-        .find(|layer| matches!(layer.format, ComposeFormat::Xr10A8) && layer.surface != 0)
-        .map(|layer| layer.surface)
+    // Every two-plane surface the frame's layers name; the window and the
+    // cursor may sit on different surfaces, and the display surface itself
+    // can stay black while a window's holds the content.
+    let mut surfaces: Vec<u32> = Vec::new();
+    for layer in &layers {
+        if matches!(layer.format, ComposeFormat::Xr10A8)
+            && layer.surface != 0
+            && !surfaces.contains(&layer.surface)
+        {
+            surfaces.push(layer.surface);
+        }
+    }
+    let surface = *surfaces
+        .first()
         .ok_or("the display frame has no two-plane surface")?;
     if state.is_none() {
         let service = super::gate::shared().first().ok_or("no GPU service")?;
         output::arguments(format_args!(
-            "GPU READ read-back host-cached generation={} surface={surface}\n",
+            "GPU READ read-back host-cached generation={} surface={surface} surfaces={surfaces:?}\n",
             service.generation()
         ));
         match service.display_image_info(surface) {
@@ -186,11 +265,14 @@ pub(in crate::engine) fn compose_framebuffer(
             service,
             epoch: service.generation(),
             pending: None,
-            surface: Some(surface),
+            surfaces: surfaces.clone(),
+            next_surface: 0,
+            next_texture: 0,
+            start_after: 0,
         });
     }
     let gpu = state.as_mut().ok_or("the read buffer is not shared")?;
-    gpu.surface = Some(surface);
+    gpu.surfaces = surfaces;
     match start {
         true => gpu.start_probe(present),
         false => Ok(()),
