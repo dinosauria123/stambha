@@ -687,3 +687,18 @@ encode/kernel port is still the main line:
   null again. Build `f60f1f9d` admits the raw view for single-sample
   render targets at image creation (`resource.rs`), keeping the
   gradient diagnostic. Boot 236 recompiles; boot 237 is the test.
+- Boot 236 (`f60f1f9d`, compile boot): cache hits from boot 235 (Rust-only
+  change, same Mesa identity), one new specialization saved generation
+  49 at 265.300 s; `STAMBHA FATAL` at 289.861 s (`image+0x26d1928`),
+  `STAMBHA STOPPED` at 291.463 s. User powered off at 296.818 s.
+- Boot 237 (`f60f1f9d`, cache hit): no OOM, WindowServer/MenuBarAgent/
+  Language Chooser up, `presented_60s=871` at 354.596 s and `=2187` at
+  414.593 s, but every working-image read still `nonzero=0/256` — no
+  gradient from the output-only diagnostic, mutable raw views notwithstanding.
+  `STAMBHA FATAL` at 418.786 s (same rip), `STAMBHA STOPPED` at
+  420.709 s (~7 min; the user's backlight-off blackout; no later lines fit
+  the ring).
+- Build `87c9893d` adds a rate-limited hasvk log of the storage surface
+  chosen per binding (chosen/lowered/typed offsets) to split "descriptor
+  still null" from "ELK access mismatch". Boot 238 recompiles; boot 239
+  is the measured run.
