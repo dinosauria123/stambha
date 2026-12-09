@@ -888,3 +888,15 @@ encode/kernel port is still the main line:
   unchanged, display.rs is boot code — pipeline store key is the Mesa
   build identity, so cache hits are expected); boot 254 may present
   from cache directly. Watch for the UI from ~240 s.
+- Boot 254 (`58a57af3`, cache hit, read-back give-up): still black.
+  Only two working read-backs completed (232.957 s serial 5, 235.069 s
+  serial 9, both zero); every later read stays pending in the log
+  (n=600 at 279.940 s, n=1200 at 325.117 s, n=1800, n=2400) even with
+  the 300-probe give-up, and no `SCANOUT present` line ever appears —
+  presents keep coming from the zero planes copy. Session itself was
+  healthy (`presented_60s=3343` at 414.388 s) to 672.542 s.
+- Build `ee42816a` disables the HASWELL storage bypass again (the
+  global-surface copy was only ever tested with it on, boots 253-254),
+  keeping the copy, the null-on-release fix, the heap rebalance and
+  the read-back give-up. Boot 255 recompiles (Rust change, same Mesa
+  identity — cache hits expected); boot 255/256 watch for the UI.
