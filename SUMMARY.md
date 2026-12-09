@@ -512,3 +512,13 @@ encode/kernel port is still the main line:
   gone, it is the store's serialization plan (`Store::update`/`plan`, whose
   `BTreeMap` collects are the nearest `do_merge`); if it remains, it is the
   GPU-side `Store::compiled`/cache merge. Write it to the stick and boot 218.
+- Boot 218/219 (the store-writer diagnostic and the stable magenta) both
+  faulted at 228.009 s (`cr2=0x8` in the same Rust BTreeMap) because the
+  USB's `stela/store/pipeline.bin` held entries from the crashed
+  real-shader boots. The file was renamed to
+  `pipeline.bin.corrupt-<time>` and the stable magenta loader `3d33c6f2`
+  restored.
+- Boot 220 (stable magenta, fresh store): ran to 401 s with no
+  `STAMBHA FATAL`, `SCANOUT gpu read ... nonblack=66048`,
+  `GPU DCP SURFACE ... nonzero=256/256`, and the user powered off. The
+  228 s fault is gone; it was the corrupt store, not the stable code.
