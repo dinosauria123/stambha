@@ -548,3 +548,25 @@ encode/kernel port is still the main line:
   `nir_trim_vector()` built malformed NIR and ELK wrote the texel into a
   zero-size destination, corrupting the host heap. The fix is commit
   `06a488e2a`; build `2702a398` is on the USB for boot 224.
+- Boot 224 (`2702a398`, real shaders): the 228 s fault is gone. The first
+  real `fixed_frag_lph_cpf` compile took 331 s (`ELK FS fixed run took
+  331247 ms` at 601.494 s, `fixed_frag` 348391 ms); a host GP fault then
+  hit at 606.990 s in `record::segment` -> hasvk `genX_cmd_buffer.c`
+  (`image+0x26d165d`, `rax=0`), `STAMBHA STOPPED code=0x11` at 608.257 s.
+- Boot 225 (`8458e662`, output-only gradient): `WindowServer` opened the
+  accelerator at 211.080 s, but `presented_60s=0` at every 10 s sample
+  (118 s to 358 s). The real compiles took 53-58 s each (NIR 5-7 s, ELK
+  optimize 25-30 s, registers 20-28 s); `WindowServer` waited, then exited
+  at 298.925 s — the ~300 s blackout the user saw. The gradient compiled
+  but never presented, so the screen stayed black. `WindowServer`
+  relaunched, and at 354.590 s a host GP fault hit in the same hasvk caller
+  (`image+0x26d187d`, `rax=0`) just after `GPU REFUSED ... texture usage
+  0x10005`; `STAMBHA STOPPED code=0x11` at 356.826 s.
+- The output-only gradient cannot answer the black question until a frame
+  presents. Build `ea49653c` replaces the whole fragment shader with a
+  screen-space gradient in ELK (the fast path the magenta fallback uses),
+  so it compiles at once and `WindowServer` can present. A visible gradient
+  means the present/read-back path works and the real shader's output is
+  the problem; black means the present path itself is broken. The zeroed
+  `pipeline.bin` is renamed `pipeline.bin.zero-*` so the boot compiles
+  fresh rather than reading a corrupt store.
