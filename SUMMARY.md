@@ -56,6 +56,15 @@ composition.
   `de370faa` build stops advertising Metal imageblocks/tile functions, so
   CoreAnimation should take a non-tile path that needs no BGRA8 storage
   read (and may not compile the 400 s Vfx shader at all).
+- Boot 217 (config `157df4f5`) made the tile/framebuffer-fetch reads go
+  through sampled views; the `format 44` refusals disappeared and the
+  `fixed_frag` shader stayed at 22/112 regs, but at 226.985 s Stela itself
+  stopped with `STAMBHA FATAL unexpected x86 exception in the system engine:
+  vector=14 error=0x2 ... cr2=0x8` at `image+0x21d169f` (a null BTreeMap
+  node write, near `alloc::collections::btree::node::...do_merge`). The
+  `STAMBHA STOPPED code=0x11` path then turned the backlight off. The
+  sampled-attachment change is reverted and the USB is back on the stable
+  magenta baseline `3d33c6f2`.
 - The **encode** (working image to IOSurface planes / device copy) still does
   not write anything on Haswell, so the plane-based CPU composer path remains
   unusable. The presentation above deliberately bypasses it.
@@ -134,10 +143,12 @@ Three separate problems remain, in the order they block each other.
    `ACCESS_RESTRICT`, so a write-only storage image takes hasvk's raw
    storage surface (no readable format needed). Boot 215 showed the remaining
    refusals are the imageblock/tile paths, which genuinely read the BGRA8
-   attachment; `de370faa` therefore stops advertising imageblocks and tile
-   functions, so the guest should choose a path without them. If it still
-   sends one, the same sampled-read split has to be applied to `tile_load`
-   and `load_plane` in `air_to_nir.c`.
+   attachment. Boot 216's imageblock gap did not remove them. Boot 217's
+   `157df4f5` applied the sampled split to `tile_load`/`load_plane` too: the
+   `format 44` refusals disappeared and the shader stayed at 22/112 regs,
+   but the system engine then faulted at 226.985 s in a Rust BTreeMap write
+   (`cr2=0x8`, `image+0x21d169f`) and Stela stopped. The change is reverted;
+   the host fault must be understood before the attachment split returns.
 3. **The internal kernels cannot write.** Haswell has no
    `bufferDeviceAddress` (`hasvk/anv_device.c`: `has_a64_buffer_access = ver
    >= 8 && softpin`, false on Gen7.5). `load_texels` / `store_texels` and the
@@ -154,11 +165,12 @@ Three separate problems remain, in the order they block each other.
   `STELA_VULKAN_AMD=1`). Vulkan drivers land in
   `target/gpu/nvk/vulkan-drivers`: `nouveau`, `intel_hasvk`, `amd`.
 - Artifact: `target/boot/x86_64-unknown-uefi/release/stela-dist.efi`
-  (85,657,600 B, SHA-256 `de370faa…` for the no-imageblock test; the
-  per-binding access test is `969f550f…`; the sampled-read test is
-  `ab549a74…`; the storage-format test is `a98ab6c5…`, 85,658,624 B; the
-  allocator test is `d10384db…`, 85,658,112 B; the stable magenta baseline is
-  `3d33c6f2…`).
+  (85,656,064 B, SHA-256 `157df4f5…` for the tile sampled-read test, which
+  faults at 226.985 s and is reverted; the no-imageblock test is
+  `de370faa…`; the per-binding access test is `969f550f…`; the sampled-read
+  test is `ab549a74…`; the storage-format test is `a98ab6c5…`, 85,658,624 B;
+  the allocator test is `d10384db…`, 85,658,112 B; the stable magenta
+  baseline is `3d33c6f2…`, 85,657,600 B, which the USB carries now).
 - Write: replace `EFI/BOOT/BOOTX64.EFI` with that file, and set
   `stela_version` in `EFI/stela/setup.json` to the first 16 hex digits of its
   SHA-256. `stela.cfg` and `setup.json` live on the USB stick and are not in
@@ -189,13 +201,17 @@ Three separate problems remain, in the order they block each other.
 
 In order:
 
-1. Boot the no-imageblock test (`de370faa`). Check whether the guest still
-   sends a tile/imageblock shader (look for `format 44` and
-   `fixed_frag_lph_cpf`), whether the 400 s compile is gone, and whether
-   `SCANOUT gpu read … nonblack=` becomes non-zero.
-2. If the guest still uses imageblocks, apply the sampled-read split to
-   `tile_load`/`load_plane` in `air_to_nir.c`, or bind the tile attachment's
-   sampled view for its reads.
+1. Understand the boot 217 host fault before retrying the attachment
+   sampled-read. It is a page fault in a Rust BTreeMap write (`cr2=0x8`,
+   `image+0x21d169f`, near `alloc::collections::btree::node::...do_merge`)
+   at 226.985 s, just as `fixed_frag` starts compiling and `PIPELINES saved`
+   runs. Resolve the exact codegen unit from the PDB section contributions
+   (the contribution list has a gap at that address) or run the same build
+   under a debugger; check whether it is the pipeline store's BTreeMap
+   merge racing a save, or heap corruption from the new NIR.
+2. If the attachment split is sound, retry it; otherwise apply it only to
+   the texture path (`read_texture_deref`) and leave `tile_load`/`load_plane`
+   on the storage image until the BTreeMap fault is fixed.
 3. Cache the VkPipelineCache entry for `fixed_frag_lph_cpf`: the store saves
    it (`PIPELINES saved bytes=1432004` in boot 214) but the next boot still
    misses (`GPU STORE miss_us=406s` in boot 215). Find why the saved blob's
@@ -473,3 +489,19 @@ encode/kernel port is still the main line:
   functions (`compiler.rs` `FEATURES`), so the guest should take a path that
   needs no BGRA8 storage read, and perhaps no 400 s Vfx compile. Write it to
   the stick and boot 216.
+- Boot 216: no panic, and WindowServer with MenuBarAgent is up by 296 s
+  (`presented_60s=9`), but `format 44` still refuses and the `fixed_frag`
+  shader grew (`ELK FS fixed_frag trivial 509/112 regs: register
+  allocation`) and compiled again. Every `SCANOUT` was `nonblack=0`; the
+  user powered off at 313.8 s. Imageblocks were not the whole story.
+- The next build (`157df4f5`) restores imageblocks and applies the
+  sampled-read split to `tile_load`/`load_plane`: the attachment's sampled
+  view is resolved beside its storage image and reads go through it, so only
+  stores use the storage image. Boot 217: the `format 44` refusals are gone
+  and `fixed_frag trivial 22/112 regs: used` is back, but at 226.985 s Stela
+  stops with `STAMBHA FATAL unexpected x86 exception in the system engine:
+  vector=14 error=0x2 rip=... (image+0x21d169f) ... cr2=0x8`, a null write
+  in a Rust BTreeMap (`do_merge` is the nearest PDB function), just as
+  `PIPELINES saved` runs. `STAMBHA STOPPED code=0x11` cuts the backlight.
+  The sampled-attachment commit is reverted (`e2cdd5732`) and the USB is back
+  on the stable magenta baseline `3d33c6f2`.
