@@ -165,7 +165,8 @@ Three separate problems remain, in the order they block each other.
   `STELA_VULKAN_AMD=1`). Vulkan drivers land in
   `target/gpu/nvk/vulkan-drivers`: `nouveau`, `intel_hasvk`, `amd`.
 - Artifact: `target/boot/x86_64-unknown-uefi/release/stela-dist.efi`
-  (85,654,528 B, SHA-256 `c2b3415e…` for the store-writer isolation test;
+  (85,651,968 B, SHA-256 `c59b1eba…` for the store-adopt isolation test;
+  the store-writer isolation test is `c2b3415e…`, also 85,654,528 B;
   the tile sampled-read test is `157df4f5…`, which faults at 226.985 s and
   is reverted; the no-imageblock test is
   `de370faa…`; the per-binding access test is `969f550f…`; the sampled-read
@@ -522,3 +523,12 @@ encode/kernel port is still the main line:
   `STAMBHA FATAL`, `SCANOUT gpu read ... nonblack=66048`,
   `GPU DCP SURFACE ... nonzero=256/256`, and the user powered off. The
   228 s fault is gone; it was the corrupt store, not the stable code.
+- Boot 221 (`c2b3415e`, fresh store, writer disabled): `format 44` is gone
+  and no `PIPELINES saved` appears, but the same host fault returns at
+  230.243 s (`cr2=0x8`, `image+0x21d122f`). The store file was fresh, so the
+  trigger is the GPU-side `Store::compiled`/VkPipelineCache merge during the
+  `fixed_frag` compile, not the writer.
+- The next build (`c59b1eba`) disables `Persisted::adopt` for one boot (no
+  store insert, no cache merge). If the fault goes away, the store insert is
+  the culprit; if it stays, the attachment sampled-read NIR or the compiler
+  is. Write it to the stick and boot 222.

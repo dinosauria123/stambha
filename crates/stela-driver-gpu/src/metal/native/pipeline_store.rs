@@ -1333,6 +1333,15 @@ impl Persisted {
         data: Option<Vec<u8>>,
         cost: Cost,
     ) {
+        // Stela diagnostic: the boot 217/218 fault at 226–230 s lands near
+        // the store's BTreeMap insert during a compile's adopt. Keep
+        // nothing for this isolation boot: no store insert, no cache merge.
+        const KEEP: bool = false;
+        if !KEEP {
+            // SAFETY: the caller's live, unused cache.
+            unsafe { device.destroy_pipeline_cache(scratch, None) };
+            return;
+        }
         // SAFETY: the caller's live, unused cache.
         let data = data.or_else(|| unsafe { device.get_pipeline_cache_data(scratch) }.ok());
         if let (Some(claim), Some(data)) = (&self.claim, &data) {
