@@ -765,3 +765,17 @@ encode/kernel port is still the main line:
   words at recording (rate-limited; Mesa patch `0099`) to split a bad
   state fill/relocation from a bad ELK access. Boot 244 recompiles;
   boot 245 is the measured run (gradient still in).
+- Boot 244 (`87ad88b2`, compile boot, user checked after this boot):
+  the `STELA surf` log shows sane surface states for every storage
+  binding (plausible base addresses, widths/heights in the pitch words,
+  formats as bound) — the state fill is not the bug. No FATAL/OOM;
+  WindowServer exited and relaunched during compiles (exits to 7 by
+  959.721 s), still no gradient on screen.
+- Build `eb416701` drops the surface log (Mesa patch `0100`) and, on
+  HASWELL architecture only, makes no storage attachments
+  (`pipeline::storage_attachments` returns all-None): fragment outputs
+  go to the framebuffer with blend-unit blending (the boot-226-proven
+  path), and [[color(n)]] reads return zero as a missing attachment
+  does. The output-only gradient diagnostic stays in, so boot 246
+  (compile) / 247 (cache) should show the gradient if the bypass
+  works. Tile pipelines keep their storage attachments.

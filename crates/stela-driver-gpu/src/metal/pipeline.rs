@@ -744,6 +744,16 @@ pub fn storage_attachments(
     if !targets.rasterization_enabled {
         return Ok(attachments);
     }
+    // Stela (Haswell): no storage attachments. Their writes never reach
+    // the working image here (boots 237-244: hasvk records real surfaces
+    // for every binding, yet the working image the host reads back stays
+    // zero, gradient outputs included), while the same shaders' direct
+    // framebuffer outputs do reach it (boot 226). Fragment outputs go to
+    // the framebuffer and blend in the blend unit; [[color(n)]] reads
+    // then read as zero, as a missing attachment does in Metal.
+    if capabilities.architecture == "HASWELL" {
+        return Ok(attachments);
+    }
     // Attachments rendering through their raw texels are written as storage
     // whether or not the function reads them.
     let raw = targets
