@@ -30,6 +30,13 @@ composition.
   still black: `fixed_frag_lph_cpf` now compiles (one specialization takes
   343 s of slices), and the real shaders' formatless storage-image reads are
   rejected by hasvk (`format 0`), so their draws are dropped (§4).
+- Boot 213 (config `a98ab6c5`) names the 32-bit storage format, and the
+  format-0 refusal disappears. The guest now renders and presents:
+  `presented_60s=73`, 142 timed `fixed_frag_lph_cpf` draws, a 64-frame
+  10-second burst at ~770 s, and WindowServer/MenuBarAgent/Language Chooser
+  all up. The host read-back still sees `nonblack=0` because the
+  CoreAnimation tiles are BGRA8 read-write storage images, which Haswell
+  cannot read (`format 44`).
 - The **encode** (working image to IOSurface planes / device copy) still does
   not write anything on Haswell, so the plane-based CPU composer path remains
   unusable. The presentation above deliberately bypasses it.
@@ -92,16 +99,17 @@ Three separate problems remain, in the order they block each other.
      (boot 211); the pin is removed and every processor takes the job.
    - Setting the shader aside (magenta) keeps the display alive and proves the
      composite writes nothing else: no other shader fills that storage.
-2. **Formatless storage-image reads are rejected by hasvk.** Mesa logs
-   `Bound a image to a descriptor ... does not have a corresponding SPIR-V
-   format enum (format 0, lowered 0)` (`genX_cmd_buffer.c`), so the real
-   shaders' draws are dropped and the working image stays `nonblack=0`.
-   `metal_abi.c` names its storage-image heap variables `PIPE_FORMAT_NONE`;
-   Haswell has `shaderStorageImageReadWithoutFormat = false`, so a shader
-   that reads such an image has no surface. The `a98ab6c5` build names the
-   raw 32-bit format those descriptors hold
-   (`PIPE_FORMAT_R32G32B32A32_FLOAT`/`_UINT`/`_SINT`) and runs
-   `nir_opt_access` so write-only images keep the raw surface.
+2. **8-bit read-write storage images cannot be read.** Haswell has
+   `shaderStorageImageReadWithoutFormat = false`, so a formatless storage
+   read has no surface (boot 212: `format 0`). Naming the raw 32-bit format
+   fixed the 32F working image (boot 213), but CoreAnimation's tiles are
+   `B8G8R8A8_UNORM` (`format 44`), and `isl_is_storage_image_format` is false
+   for it: its lowered storage surface is the null state, so the tile reads
+   return nothing and the composite output is black. The `ab549a74` build
+   routes every read of a read-write texture through its **sampled view**
+   (`air_texture.c` `read_texture_deref`: a texel fetch), which any format
+   reaches; writes keep the storage image and `nir_opt_access` marks them
+   write-only, so hasvk uses the raw storage surface.
 3. **The internal kernels cannot write.** Haswell has no
    `bufferDeviceAddress` (`hasvk/anv_device.c`: `has_a64_buffer_access = ver
    >= 8 && softpin`, false on Gen7.5). `load_texels` / `store_texels` and the
@@ -118,9 +126,9 @@ Three separate problems remain, in the order they block each other.
   `STELA_VULKAN_AMD=1`). Vulkan drivers land in
   `target/gpu/nvk/vulkan-drivers`: `nouveau`, `intel_hasvk`, `amd`.
 - Artifact: `target/boot/x86_64-unknown-uefi/release/stela-dist.efi`
-  (85,658,624 B, SHA-256 `a98ab6c5…` for the storage-format test; the
-  allocator test is `d10384db…`, 85,658,112 B; the stable magenta baseline is
-  `3d33c6f2…`, 85,657,600 B).
+  (85,657,600 B, SHA-256 `ab549a74…` for the sampled-read test; the
+  storage-format test is `a98ab6c5…`, 85,658,624 B; the allocator test is
+  `d10384db…`, 85,658,112 B; the stable magenta baseline is `3d33c6f2…`).
 - Write: replace `EFI/BOOT/BOOTX64.EFI` with that file, and set
   `stela_version` in `EFI/stela/setup.json` to the first 16 hex digits of its
   SHA-256. `stela.cfg` and `setup.json` live on the USB stick and are not in
@@ -151,17 +159,17 @@ Three separate problems remain, in the order they block each other.
 
 In order:
 
-1. Boot the storage-format test (`a98ab6c5`). Check whether
-   `MESA-INTEL ... does not have a corresponding SPIR-V format enum` is gone,
-   then whether `SCANOUT gpu read … nonblack=` and `SCANOUT present` become
-   non-zero. If any remain, the extended detail on the line names the image's
-   view/image format, extent, usages and binding.
-2. Make the 330 s specialization cheaper: try one scheduling pass with
+1. Boot the sampled-read test (`ab549a74`). Check that the `format 44`
+   refusals are gone and that `SCANOUT gpu read … nonblack=` becomes non-zero
+   and the screen shows the UI. The text `MESA-INTEL ... format` names any
+   image still refused.
+2. If the sampled read works but the display read is stale, the destination
+   framebuffer fetch is now reading the surface (RGB10) rather than the 32F
+   working image; give the working image a sampled 32F view and bind it for
+   that read.
+3. Make the ~400 s specialization cheaper: try one scheduling pass with
    spilling before the four-mode loop, and/or cache the compiled pipeline so
    the compile is paid once (the Metal binary archive / Mesa pipeline cache).
-3. If the probe is still black after the format fix, compare the presented
-   working image with the surface the guest actually draws (the probe cycles
-   several textures over `surface=11`/`12`).
 
 Later, to stop depending on the working-image presentation, the
 encode/kernel port is still the main line:
@@ -391,3 +399,16 @@ encode/kernel port is still the main line:
   32-bit storage-image format in `metal_abi.c`, runs `nir_opt_access` on the
   AIR shader, and logs the image/view format, extent, usages and binding on a
   refused storage image. Write it to the stick and boot 213.
+- Boot 213: the format-0 refusals are gone and WindowServer renders and
+  presents (`presented_60s=73`, `GPU TIMES timed=142`, a 64-frame burst at
+  ~770 s, MenuBarAgent and Language Chooser up, no panic). The compile takes
+  longer this boot (`optimize 126 s + registers 266 s`, finished 677 s). The
+  host read-back still logs `nonblack=0`: the remaining refusals are the
+  CoreAnimation tiles' BGRA8 read-write storage images (`format 44,
+  lowered 1, view 1, image format 44, 1408x128x1, image usage 0x1f, set 0
+  index 80`). The 700 s blackout is the boot logo giving way to a
+  WindowServer whose host-presented working image is still zero; the user
+  pressed the power button at 777 s.
+- The next build (`ab549a74`) reads a read-write texture through its sampled
+  view (`air_texture.c` `read_texture_deref`) and keeps the storage image for
+  writes. Write it to the stick and boot 214.
