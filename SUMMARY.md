@@ -916,3 +916,11 @@ encode/kernel port is still the main line:
   (Mesa patch `0105`) to compare message surface/sampler indices
   against the recorded binding table. Boot 256 (compile) suffices;
   power off after ~700 s.
+- Boot 256 (`784bac9a`, compile boot, sends-only dumps): fixed_frag
+  variants captured are small (19-444 instructions, 1-17 sends, no
+  spills); their sends are untyped surface reads at constant
+  Surface 81/82 (argument/global reads under those placements) and RT
+  writes — structurally sane, no texture sampler sends in them. The
+  large 300 s-class fixed compile had not finished by power-off at
+  980.413 s (mid-dump of a later shader). No FATAL/OOM in captured
+  lines; screen stayed black.
