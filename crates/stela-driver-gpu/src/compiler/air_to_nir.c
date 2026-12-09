@@ -182,6 +182,11 @@ struct translator {
    unsigned storage_attachments;
    nir_variable *attachment_heaps[AIR_MAX_RENDER_TARGETS];
    nir_def *attachment_indices[AIR_MAX_RENDER_TARGETS];
+   /* The attachment's sampled heap image and index, through which its reads
+    * go: the storage image stays for writes, where Haswell cannot read an
+    * 8-bit format. NULL where the slot has no sampled view. */
+   nir_variable *attachment_sampled_heaps[AIR_MAX_RENDER_TARGETS];
+   nir_def *attachment_sampled_indices[AIR_MAX_RENDER_TARGETS];
    nir_variable *attachment_outputs[AIR_MAX_RENDER_TARGETS];
    /* Storage attachment 0's second blend source, color(0) index(1). */
    nir_variable *attachment_source1;
@@ -3400,6 +3405,46 @@ attachment_image(struct translator *t, unsigned n)
    return attachment_plane(t, n, 0);
 }
 
+/* The attachment's sampled heap image at `plane`. */
+static nir_deref_instr *
+attachment_sampled(struct translator *t, unsigned n, unsigned plane)
+{
+   nir_builder *b = &t->b;
+   return nir_build_deref_array(b, nir_build_deref_var(b, t->attachment_sampled_heaps[n]),
+                                nir_iadd_imm(b, t->attachment_sampled_indices[n], plane));
+}
+
+/* The attachment's texel at `coord`, read through its sampled view: any
+ * format reaches a sampled image, where a BGRA8 storage image has no
+ * readable surface on Haswell. The write path keeps the storage image. */
+static nir_def *
+sampled_attachment_texel(struct translator *t, unsigned n, unsigned plane, nir_def *coord,
+                         nir_def *sample)
+{
+   nir_builder *b = &t->b;
+   const bool multisample = t->stage_options->samples > 1;
+   nir_deref_instr *deref = attachment_sampled(t, n, plane);
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 3);
+   tex->op = multisample ? nir_texop_txf_ms : nir_texop_txf;
+   tex->sampler_dim = multisample ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
+   tex->is_array = true;
+   tex->coord_components = 3;
+   tex->dest_type = nir_type_uint32;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                     nir_trim_vector(b, coord, 3));
+   tex->src[2] = multisample
+                    ? nir_tex_src_for_ssa(nir_tex_src_ms_index,
+                                          sample ? sample : nir_imm_int(b, 0))
+                    : nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+   /* nir_tex_instr_create() leaves the destination undefined; a zero-component
+    * def makes the caller's nir_trim_vector() build malformed NIR and corrupt
+    * the host heap. Initialize it as nir_build_tex() does. */
+   nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return &tex->def;
+}
+
 /* The texel under the fragment: its pixel, the layer it renders to and, of
  * multisampled attachments, its sample. */
 static void
@@ -3421,11 +3466,15 @@ load_plane(struct translator *t, unsigned n, unsigned plane, enum pipe_format fo
    nir_def *coord, *sample;
    attachment_texel(t, &coord, &sample);
    bool multisample = t->stage_options->samples > 1;
-   nir_def *texel = nir_image_deref_load(b, 4, 32, &attachment_plane(t, n, plane)->def, coord, sample,
-                                         nir_imm_int(b, 0),
-                                         .image_dim = multisample ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D,
-                                         .image_array = true, .format = PIPE_FORMAT_NONE,
-                                         .access = ACCESS_COHERENT, .dest_type = nir_type_uint32);
+   nir_def *texel;
+   if (t->attachment_sampled_heaps[n])
+      texel = sampled_attachment_texel(t, n, plane, coord, sample);
+   else
+      texel = nir_image_deref_load(b, 4, 32, &attachment_plane(t, n, plane)->def, coord, sample,
+                                   nir_imm_int(b, 0),
+                                   .image_dim = multisample ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D,
+                                   .image_array = true, .format = PIPE_FORMAT_NONE,
+                                   .access = ACCESS_COHERENT, .dest_type = nir_type_uint32);
    return nir_trim_vector(b, texel, DIV_ROUND_UP(util_format_get_blocksizebits(format), 32));
 }
 
@@ -4518,6 +4567,20 @@ attachment_binding(struct translator *t, unsigned n, bool multisample)
       return fail(t, STELA_AIR_ARGUMENT, "render target %u is not a heap image", n);
    t->attachment_heaps[n] = parent->var;
    t->attachment_indices[n] = image->arr.index.ssa;
+   /* The same attachment through its sampled view, for reads. The slot may
+    * have no sampled descriptor (its low half is null), in which case reads
+    * see zero rather than a refused storage image. */
+   const struct glsl_type *sampled_type =
+      glsl_texture_type(multisample ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D, true, GLSL_TYPE_UINT);
+   nir_deref_instr *sampled =
+      t->options->bind_attachment(&t->b, n, sampled_type, t->options->binding_data);
+   nir_deref_instr *sampled_parent = sampled && sampled->deref_type == nir_deref_type_array ?
+      nir_deref_instr_parent(sampled) : NULL;
+   if (sampled_parent && sampled_parent->deref_type == nir_deref_type_var &&
+       glsl_type_is_texture(sampled->type)) {
+      t->attachment_sampled_heaps[n] = sampled_parent->var;
+      t->attachment_sampled_indices[n] = sampled->arr.index.ssa;
+   }
    return true;
 }
 
@@ -5633,10 +5696,14 @@ tile_load(struct translator *t, unsigned n, nir_deref_instr *image, nir_def *coo
 {
    nir_builder *b = &t->b;
    enum pipe_format format = t->options->tile->formats[n];
-   nir_def *texel = nir_image_deref_load(b, 4, 32, &image->def, coord, sample, nir_imm_int(b, 0),
-                                         .image_dim = tile_dim(t), .image_array = true,
-                                         .format = PIPE_FORMAT_NONE, .access = ACCESS_COHERENT,
-                                         .dest_type = nir_type_uint32);
+   nir_def *texel;
+   if (t->attachment_sampled_heaps[n])
+      texel = sampled_attachment_texel(t, n, 0, coord, sample);
+   else
+      texel = nir_image_deref_load(b, 4, 32, &image->def, coord, sample, nir_imm_int(b, 0),
+                                   .image_dim = tile_dim(t), .image_array = true,
+                                   .format = PIPE_FORMAT_NONE, .access = ACCESS_COHERENT,
+                                   .dest_type = nir_type_uint32);
    return nir_trim_vector(b, texel, DIV_ROUND_UP(util_format_get_blocksizebits(format), 32));
 }
 
