@@ -723,3 +723,33 @@ encode/kernel port is still the main line:
   diagnostic log (Mesa patch `0098`), and rebalances the heap to
   sampled 80, storage 112, samplers 40. Boot 240 recompiles; boot 241
   is the measured run (gradient still in).
+- Boot 240 (`8b9af059`, compile boot): **no `STAMBHA FATAL`** — nulling
+  freed descriptors on release (and dropping the diagnostic log) fixed
+  the recording fault. Compiles saved through generation 78 (431.907 s
+  `STAMBHA POWER-OFF code=0x17` after the user's double power-button
+  press at 429.262 s). No OOM. WindowServer/MenuBarAgent/Language
+  Chooser up by 405.490 s, `presented_60s=16` at 417.795 s. Working
+  image still zero; no gradient.
+- Boot 241 (`8b9af059`, cache hit): ran 1501.056 s to the user's power
+  button at 1498.524 s with **no FATAL and no OOM** — the stack is
+  stable. More pipelines compiled in-boot (backgroundFragment,
+  fadeFragment, textFragment at 597-599 s; glass_background_sdf at
+  636.559 s; the 420 s-class fixed compile finished 672.594 s), saved
+  through generation 102. Draws timed only at 212.407 s (3 draws to a
+  1408x128 tile) and 763.635 s (1 draw to 1366x768); WindowServer
+  presented thousands of frames with no timed draws between, exited at
+  712.214 s after Language Chooser crashed at 697.485 s, and then sat
+  idle (`presented_60s=0`) presenting the same surface to swap 10079.
+  SCANOUT working-image read-backs completed only 5 times (last at
+  333.230 s, still `nonblack=0`); later reads stay pending. Every
+  `GPU DCP SURFACE` planes read is `nonzero=0/256`. No gradient appeared
+  on screen at any point.
+- Remaining: the real (and gradient-diagnostic) fragment writes never
+  reach the working image the host reads back, and read-backs stop
+  completing after ~333 s. Next candidates: ELK lowered-storage access
+  format vs bound view format mismatch discarded by the GPU, binding
+  table offset mismatch for heap arrays, or the encode/read-back queue
+  stalling behind compile work. The framebuffer-output path (whole-shader
+  replacement, boot 226) is proven good; a Haswell-only bypass that
+  forces direct outputs (no storage attachments) is the fallback if the
+  storage access itself is at fault.
