@@ -110,7 +110,13 @@ const FEATURES: ShaderFeatures = ShaderFeatures::COMPUTE
     .union(ShaderFeatures::FUNCTION_POINTERS)
     .union(ShaderFeatures::DYNAMIC_LIBRARIES)
     .union(ShaderFeatures::RASTER_ORDER_GROUPS)
-    .union(ShaderFeatures::IMAGEBLOCKS)
+    /* Stela: Haswell has no formatless or 8-bit storage-image read, and
+     * Metal lowers imageblocks and tile functions through such storage
+     * images of the color attachment. Advertising the feature makes
+     * CoreAnimation's Vfx compositor use them; every tile read then returns
+     * nothing (hasvk binds a null surface), and its pipeline takes minutes
+     * to compile. Report the gap so the guest takes a non-tile path. */
+    /* .union(ShaderFeatures::IMAGEBLOCKS) */
     .union(ShaderFeatures::SIMDGROUP_MATRIX);
 
 /// LLVM instructions one compilation may lower, legalization included. Far

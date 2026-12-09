@@ -532,3 +532,9 @@ encode/kernel port is still the main line:
   store insert, no cache merge). If the fault goes away, the store insert is
   the culprit; if it stays, the attachment sampled-read NIR or the compiler
   is. Write it to the stick and boot 222.
+- Boot 222 (`c59b1eba`, fresh store, writer and adopt both disabled): the
+  fault remains at 227.974 s (`cr2=0x8`, `image+0x21d06bf`). The store is
+  not the trigger; the attachment sampled-read NIR (or the compiler path it
+  reaches) is. The attachment sampled-read and the store diagnostics are
+  reverted, and the USB is back on the stable magenta `3d33c6f2` with the
+  store reset.
