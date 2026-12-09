@@ -702,3 +702,24 @@ encode/kernel port is still the main line:
   chosen per binding (chosen/lowered/typed offsets) to split "descriptor
   still null" from "ELK access mismatch". Boot 238 recompiles; boot 239
   is the measured run.
+- Boot 238 (`87c9893d`, compile boot): the new `STELA bind` log answered
+  the descriptor question — every storage binding records with a real
+  surface (typed offsets nonzero; lowered=1 finds lowered surfaces, and
+  BGRA8 falls back to typed). Descriptors are not null. Saved through
+  generation 60 at 342.484 s; `STAMBHA FATAL` at 344.189 s was *in the
+  diagnostic log itself* (`image+0x26d3072`, vector 14): it dereferenced
+  `desc->image_view->image` for a freed view.
+- Boot 239 (`87c9893d`, cache hit): sampled descriptors ran out at
+  63 of 64 (`storage=106+85/128`, samplers 8) at 257.765 s; WindowServer
+  crashed repeatedly (restarts to 12 by 594.270 s) while descriptor
+  counts only rose. No fatal through 642.659 s; user powered off. No
+  gradient (draws timed only at 234-254 s), working image still zero.
+- The recurring record fault (boots 224/225/227/229/231/235/236/237,
+  `rax=0` in hasvk cmd-buffer recording) is the same dangling view: a
+  freed heap slot keeps its destroyed `anv_image_view` until reuse, and
+  recording a pipeline whose binding table covers the slot dereferences
+  it (in the format-44 error branch's extent reads). Build `8b9af059`
+  writes the null descriptor back on release (`device.rs`), drops the
+  diagnostic log (Mesa patch `0098`), and rebalances the heap to
+  sampled 80, storage 112, samplers 40. Boot 240 recompiles; boot 241
+  is the measured run (gradient still in).
