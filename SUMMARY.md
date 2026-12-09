@@ -796,3 +796,20 @@ encode/kernel port is still the main line:
   longer latches the display onto the planes copy — the working image
   is retried at the next present (`display.rs`). Boot 247 recompiles;
   boot 248 is the real-UI test.
+- Boot 247 (`310b2d62`, compile boot, gradient removed, bypass kept):
+  real fixed compiles saved through generation 191 (595.004 s); no
+  FATAL/OOM. Working read-back refused busy once at 576.575 s; user
+  powered off at 601.367 s. No visible output.
+- Boot 248 (`310b2d62`, cache hit): WindowServer/MenuBarAgent/
+  Language Chooser up, `presented_60s=1085` at 419.009 s, draws timed
+  at 219.167 s (tile) and 239.173 s (1366x768), but only 3 working
+  read-backs completed (237.923-241.035 s, all zero) and the screen
+  stayed black. At 616.355 s a new host fault (`image+0x1aace15`,
+  `rep stosb` bytes, `rax=0`) stopped the engine (`STAMBHA STOPPED`
+  616.399 s) — the ~9.5-minute panic the user saw.
+- Remaining suspect now: texture/sample accesses themselves. The
+  whole-shader ELK diagnostic (no texture reads) reaches the screen
+  (boot 226); every real shader, which samples textures, outputs
+  black/transparent — consistent with sampled-image/sampler binding
+  table accesses returning zero on hasvk/Gen7.5. Next: host-side ELK
+  inspection of a tex/sampler shader (no boots) before the next build.
