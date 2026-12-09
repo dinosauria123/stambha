@@ -47,6 +47,15 @@ composition.
 - The `969f550f` build marks the image heap variables `ACCESS_RESTRICT` so
   `nir_opt_access` decides access per binding; a storage image no use loads
   is then write-only and takes hasvk's raw storage surface.
+- Boot 215 (config `969f550f`) still refused the `format 44` images: the
+  reads that remain are the imageblock/tile paths (`tile_load`, `load_plane`,
+  `tile_store`), which genuinely read the BGRA8 attachment storage. The
+  compile finished at 640 s; at 700.670 s the guest panicked with
+  `WDT timeout: CPU 3 failed to respond`, `wdog: panic chipreset` turned the
+  backlight off, and the user saw a blackout at ~640 s. The
+  `de370faa` build stops advertising Metal imageblocks/tile functions, so
+  CoreAnimation should take a non-tile path that needs no BGRA8 storage
+  read (and may not compile the 400 s Vfx shader at all).
 - The **encode** (working image to IOSurface planes / device copy) still does
   not write anything on Haswell, so the plane-based CPU composer path remains
   unusable. The presentation above deliberately bypasses it.
@@ -123,7 +132,12 @@ Three separate problems remain, in the order they block each other.
    would otherwise keep every image readable unless the variable is
    `restrict`. The `969f550f` build marks the image heap variables
    `ACCESS_RESTRICT`, so a write-only storage image takes hasvk's raw
-   storage surface (no readable format needed).
+   storage surface (no readable format needed). Boot 215 showed the remaining
+   refusals are the imageblock/tile paths, which genuinely read the BGRA8
+   attachment; `de370faa` therefore stops advertising imageblocks and tile
+   functions, so the guest should choose a path without them. If it still
+   sends one, the same sampled-read split has to be applied to `tile_load`
+   and `load_plane` in `air_to_nir.c`.
 3. **The internal kernels cannot write.** Haswell has no
    `bufferDeviceAddress` (`hasvk/anv_device.c`: `has_a64_buffer_access = ver
    >= 8 && softpin`, false on Gen7.5). `load_texels` / `store_texels` and the
@@ -140,10 +154,11 @@ Three separate problems remain, in the order they block each other.
   `STELA_VULKAN_AMD=1`). Vulkan drivers land in
   `target/gpu/nvk/vulkan-drivers`: `nouveau`, `intel_hasvk`, `amd`.
 - Artifact: `target/boot/x86_64-unknown-uefi/release/stela-dist.efi`
-  (85,657,600 B, SHA-256 `969f550f…` for the per-binding access test; the
-  sampled-read test is `ab549a74…`; the storage-format test is `a98ab6c5…`,
-  85,658,624 B; the allocator test is `d10384db…`, 85,658,112 B; the stable
-  magenta baseline is `3d33c6f2…`).
+  (85,657,600 B, SHA-256 `de370faa…` for the no-imageblock test; the
+  per-binding access test is `969f550f…`; the sampled-read test is
+  `ab549a74…`; the storage-format test is `a98ab6c5…`, 85,658,624 B; the
+  allocator test is `d10384db…`, 85,658,112 B; the stable magenta baseline is
+  `3d33c6f2…`).
 - Write: replace `EFI/BOOT/BOOTX64.EFI` with that file, and set
   `stela_version` in `EFI/stela/setup.json` to the first 16 hex digits of its
   SHA-256. `stela.cfg` and `setup.json` live on the USB stick and are not in
@@ -174,16 +189,24 @@ Three separate problems remain, in the order they block each other.
 
 In order:
 
-1. Boot the per-binding access test (`969f550f`). Check that the `format 44`
-   refusals are gone, `SCANOUT gpu read … nonblack=` becomes non-zero, and the
-   screen shows the UI. The text `MESA-INTEL ... format` names any image still
-   refused.
-2. If the writes now land but the display read is stale, the destination
-   framebuffer fetch reads the surface (RGB10) rather than the 32F working
-   image; give the working image a sampled 32F view and bind it for that read.
-3. Make the ~400 s specialization cheaper: try one scheduling pass with
-   spilling before the four-mode loop, and/or cache the compiled pipeline so
-   the compile is paid once (the Metal binary archive / Mesa pipeline cache).
+1. Boot the no-imageblock test (`de370faa`). Check whether the guest still
+   sends a tile/imageblock shader (look for `format 44` and
+   `fixed_frag_lph_cpf`), whether the 400 s compile is gone, and whether
+   `SCANOUT gpu read … nonblack=` becomes non-zero.
+2. If the guest still uses imageblocks, apply the sampled-read split to
+   `tile_load`/`load_plane` in `air_to_nir.c`, or bind the tile attachment's
+   sampled view for its reads.
+3. Cache the VkPipelineCache entry for `fixed_frag_lph_cpf`: the store saves
+   it (`PIPELINES saved bytes=1432004` in boot 214) but the next boot still
+   misses (`GPU STORE miss_us=406s` in boot 215). Find why the saved blob's
+   key is not hit (backend `pipeline_store.rs` `compiled`/`cache`), so the
+   compile is paid once.
+4. Use the 0.6.5 set-aside/browser mechanisms: `0b12a119c` (two aside
+   stacks, `Jobs::startable`), `127952bb6` (`Waited`, 15 s background, draw
+   lookup), `8b9cd72e9` (retry a failed background pipeline). The boot 215
+   log shows they keep WindowServer alive but `backgrounded=1825` and
+   `parked_wait_ms=73s`: the guest goes on without its pipelines for the
+   whole compile.
 
 Later, to stop depending on the working-image presentation, the
 encode/kernel port is still the main line:
@@ -436,3 +459,17 @@ encode/kernel port is still the main line:
 - The next build (`969f550f`) adds `ACCESS_RESTRICT` to the image heap
   variables, so a storage image no use loads is write-only and takes the raw
   storage surface. Write it to the stick and boot 215.
+- Boot 215: `format 44` still refuses at 247/653 s with `lowered 1`, because
+  the remaining reads are the imageblock/tile paths (`tile_load`,
+  `load_plane`, `tile_store`), not the texture heap. The compile finishes at
+  640 s (`optimize 114 s + registers 254 s`); WindowServer is up and the
+  guest renders, but at 700.670 s it panics with `WDT timeout: CPU 3 failed
+  to respond` and `wdog: panic chipreset` turns the backlight off. The user
+  saw the blackout from ~640 s. `GPU JOBS` shows `aside_slices` growing while
+  `ran=0`, `backgrounded=1825`, `parked_wait_ms=73325`: 0.6.5's set-aside
+  and background machinery works, but a 400 s compile exceeds what it can
+  hide.
+- The next build (`de370faa`) stops advertising Metal imageblocks and tile
+  functions (`compiler.rs` `FEATURES`), so the guest should take a path that
+  needs no BGRA8 storage read, and perhaps no 400 s Vfx compile. Write it to
+  the stick and boot 216.
