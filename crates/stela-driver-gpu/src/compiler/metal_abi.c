@@ -145,32 +145,19 @@ static nir_variable *heap(nir_shader *shader, enum stela_metal_heap_array array,
    var->data.descriptor_set = STELA_METAL_HEAP_SET;
    var->data.binding = array;
    if (mode == nir_var_image) {
-      /* Stela's storage descriptors are the raw texel views Haswell writes:
-         32 bits a channel.  hasvk reads a formatless image only when nothing
-         reads it (`shaderStorageImageReadWithoutFormat` is false on this
-         device), and a fragment shader that reads its attachment or a
-         compute kernel that reads a texel is exactly what CoreAnimation
-         uses, so name the format the raw view holds instead.  The bits are
-         already the shader's (a 32-bit float's or unsigned integer's), so
-         the typed read needs no conversion.
-       *
-       * `nir_opt_access` marks a whole shader's images write-only from one
-       * flag unless the variable is `restrict`; the heap's storage images
-       * are distinct bindings, and a read-write texture reads through its
-       * sampled view, so a storage image no use loads is write-only and
-       * takes hasvk's raw storage surface, which needs no readable format. */
+      /* Stela (Haswell experiment, boot 242): leaving the format unset
+       * again. Naming the raw 32-bit format (0093) made every heap access
+       * a lowered one whose ELK image parameter (R32x4 float/uint) need
+       * not match the bound view's format (BGRA8 tiles, R32F working
+       * image), and no storage write reached the working image the host
+       * reads back (boots 237-241, gradient included), although hasvk
+       * recorded real surfaces for every binding (boot 238 bind log).
+       * Formatless, the variable is never lowered: writes take the bound
+       * view's own typed surface, as they do on ANV. Reads of storage
+       * images no longer exist on this path (sampled views above), and
+       * `nir_opt_access` marks the variable write-only besides. */
       var->data.access |= ACCESS_RESTRICT;
-      switch (glsl_get_sampler_result_type(element)) {
-      case GLSL_TYPE_UINT:
-         var->data.image.format = PIPE_FORMAT_R32G32B32A32_UINT;
-         break;
-      case GLSL_TYPE_INT:
-         var->data.image.format = PIPE_FORMAT_R32G32B32A32_SINT;
-         break;
-      default:
-         var->data.image.format = PIPE_FORMAT_R32G32B32A32_FLOAT;
-         break;
-      }
+      var->data.image.format = PIPE_FORMAT_NONE;
    }
    return var;
 }
