@@ -616,3 +616,18 @@ encode/kernel port is still the main line:
 - Because the compiler build identity changes, boot 229 recompiles (~331 s,
   black at ~300 s, possibly the 607 s fault after the save); boot 230 with
   the same loader should hit the cache and show the real UI.
+- Boot 229 (`592d53d6`, compile boot): `format 44` errors are gone (the
+  hasvk typed-surface fallback works). The long compile finished at
+  580.744 s and was saved (generation 21, 585.586 s), but `STAMBHA FATAL`
+  still hit at 585.565 s (`image+0x26d1728`, `rax=0`) just as the first
+  real draws recorded; `STAMBHA STOPPED code=0x11` at 587.643 s.
+- Boot 230 (`592d53d6`, cache hit: `stored=4040459 generation=21`): no
+  `format 44`, no fatal. The first WindowServer (pid 149) crashed at
+  235.053 s as its first pipelines were created; the second (pid 225)
+  opened the accelerator at 236.588 s. First presents at 260.700 s
+  (`GPU PRESENTS count=5` by 266.276 s) but `SCANOUT ... nonblack=0`.
+  At 259.179 s another fixed-frag specialization (`trivial 352/112 regs`)
+  was still compiling in the background when the user powered off at
+  269.595 s — about 30 s after WindowServer opened. In boot 213 the guest
+  only began presenting content at ~700 s, so boot 230 was too short to
+  judge. It needs a long run (~800 s) on the same loader.
