@@ -924,3 +924,11 @@ encode/kernel port is still the main line:
   large 300 s-class fixed compile had not finished by power-off at
   980.413 s (mid-dump of a later shader). No FATAL/OOM in captured
   lines; screen stayed black.
+- Boot 257 (`784bac9a`, cache boot): WindowServer cycled through 10
+  exits waiting for two large fixed compiles (403913 ms and 419720 ms,
+  finished 1054.378 s and 1070.588 s); only tile/fullscreen initial
+  draws timed, working image still zero, screen black. The sends
+  dumps for those compiles were thinned out of the 16 MiB ring
+  (NIR printing flooded it). Build `b5ae37ce` keeps NIR out of the
+  sends dump (Mesa patch `0106`). Boot 258 (compile) should capture
+  the large variant's sends; power off after ~1100 s.
