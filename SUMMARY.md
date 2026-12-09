@@ -165,12 +165,13 @@ Three separate problems remain, in the order they block each other.
   `STELA_VULKAN_AMD=1`). Vulkan drivers land in
   `target/gpu/nvk/vulkan-drivers`: `nouveau`, `intel_hasvk`, `amd`.
 - Artifact: `target/boot/x86_64-unknown-uefi/release/stela-dist.efi`
-  (85,656,064 B, SHA-256 `157df4f5…` for the tile sampled-read test, which
-  faults at 226.985 s and is reverted; the no-imageblock test is
+  (85,654,528 B, SHA-256 `c2b3415e…` for the store-writer isolation test;
+  the tile sampled-read test is `157df4f5…`, which faults at 226.985 s and
+  is reverted; the no-imageblock test is
   `de370faa…`; the per-binding access test is `969f550f…`; the sampled-read
   test is `ab549a74…`; the storage-format test is `a98ab6c5…`, 85,658,624 B;
   the allocator test is `d10384db…`, 85,658,112 B; the stable magenta
-  baseline is `3d33c6f2…`, 85,657,600 B, which the USB carries now).
+  baseline is `3d33c6f2…`, 85,657,600 B).
 - Write: replace `EFI/BOOT/BOOTX64.EFI` with that file, and set
   `stela_version` in `EFI/stela/setup.json` to the first 16 hex digits of its
   SHA-256. `stela.cfg` and `setup.json` live on the USB stick and are not in
@@ -505,3 +506,9 @@ encode/kernel port is still the main line:
   `PIPELINES saved` runs. `STAMBHA STOPPED code=0x11` cuts the backlight.
   The sampled-attachment commit is reverted (`e2cdd5732`) and the USB is back
   on the stable magenta baseline `3d33c6f2`.
+- The next build (`c2b3415e`) restores the attachment sampled-read and stops
+  `pipelines::step()`: the boot no longer serializes the store, so no
+  `PIPELINES saved` line appears. If the 226.985 s system-engine fault is
+  gone, it is the store's serialization plan (`Store::update`/`plan`, whose
+  `BTreeMap` collects are the nearest `do_merge`); if it remains, it is the
+  GPU-side `Store::compiled`/cache merge. Write it to the stick and boot 218.

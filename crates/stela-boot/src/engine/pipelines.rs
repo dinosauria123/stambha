@@ -345,6 +345,13 @@ impl Writer {
 /// writing what the device added, or queue the next piece of the write in
 /// flight and take finished ones. Never waits for the disk.
 pub fn step() {
+    // Stela diagnostic: the boot 217 system-engine fault occurs just as
+    // this writer serializes the store and logs `PIPELINES saved`. Leave
+    // the store unwritten for the isolation boot; no line appears.
+    const WRITE: bool = false;
+    if !WRITE {
+        return;
+    }
     let now = super::host::fresh_counter();
     try_writer(|writer| {
         if writer.running.is_none() && now < writer.quiet_until {
