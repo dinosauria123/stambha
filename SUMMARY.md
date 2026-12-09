@@ -56,15 +56,6 @@ composition.
   `de370faa` build stops advertising Metal imageblocks/tile functions, so
   CoreAnimation should take a non-tile path that needs no BGRA8 storage
   read (and may not compile the 400 s Vfx shader at all).
-- Boot 216 (config `de370faa`) did not panic and reached
-  `clients=[WindowServer, MenuBarAgent]` with `presented_60s=9`, but the
-  imageblock gap did not remove the `format 44` reads: the shader changed
-  anyway (`ELK FS fixed_frag trivial 509/112 regs: register allocation`) and
-  the 400 s compile started again. The screen stayed black; the user powered
-  off at 313.8 s. The `157df4f5` build puts imageblocks back and applies the
-  sampled-read split to the tile/framebuffer-fetch paths themselves
-  (`air_to_nir.c` `attachment_sampled`, `tile_load`, `load_plane`), so their
-  storage image is write-only and only the writes go through it.
 - The **encode** (working image to IOSurface planes / device copy) still does
   not write anything on Haswell, so the plane-based CPU composer path remains
   unusable. The presentation above deliberately bypasses it.
@@ -142,12 +133,11 @@ Three separate problems remain, in the order they block each other.
    `restrict`. The `969f550f` build marks the image heap variables
    `ACCESS_RESTRICT`, so a write-only storage image takes hasvk's raw
    storage surface (no readable format needed). Boot 215 showed the remaining
-   refusals are the imageblock/tile paths (`tile_load`, `load_plane`), which
-   genuinely read the BGRA8 attachment; disabling imageblocks
-   (`de370faa`, boot 216) did not remove them. The `157df4f5` build applies
-   the same split there: `attachment_binding` also resolves the attachment's
-   sampled view, and `tile_load`/`load_plane` read through it, so only the
-   stores use the storage image.
+   refusals are the imageblock/tile paths, which genuinely read the BGRA8
+   attachment; `de370faa` therefore stops advertising imageblocks and tile
+   functions, so the guest should choose a path without them. If it still
+   sends one, the same sampled-read split has to be applied to `tile_load`
+   and `load_plane` in `air_to_nir.c`.
 3. **The internal kernels cannot write.** Haswell has no
    `bufferDeviceAddress` (`hasvk/anv_device.c`: `has_a64_buffer_access = ver
    >= 8 && softpin`, false on Gen7.5). `load_texels` / `store_texels` and the
@@ -164,11 +154,11 @@ Three separate problems remain, in the order they block each other.
   `STELA_VULKAN_AMD=1`). Vulkan drivers land in
   `target/gpu/nvk/vulkan-drivers`: `nouveau`, `intel_hasvk`, `amd`.
 - Artifact: `target/boot/x86_64-unknown-uefi/release/stela-dist.efi`
-  (85,656,064 B, SHA-256 `157df4f5…` for the tile sampled-read test; the
-  no-imageblock test is `de370faa…`; the per-binding access test is
-  `969f550f…`; the sampled-read test is `ab549a74…`; the storage-format test
-  is `a98ab6c5…`, 85,658,624 B; the allocator test is `d10384db…`,
-  85,658,112 B; the stable magenta baseline is `3d33c6f2…`).
+  (85,657,600 B, SHA-256 `de370faa…` for the no-imageblock test; the
+  per-binding access test is `969f550f…`; the sampled-read test is
+  `ab549a74…`; the storage-format test is `a98ab6c5…`, 85,658,624 B; the
+  allocator test is `d10384db…`, 85,658,112 B; the stable magenta baseline is
+  `3d33c6f2…`).
 - Write: replace `EFI/BOOT/BOOTX64.EFI` with that file, and set
   `stela_version` in `EFI/stela/setup.json` to the first 16 hex digits of its
   SHA-256. `stela.cfg` and `setup.json` live on the USB stick and are not in
@@ -199,20 +189,18 @@ Three separate problems remain, in the order they block each other.
 
 In order:
 
-1. Boot the tile sampled-read test (`157df4f5`). Check that the `format 44`
-   refusals are gone, `SCANOUT gpu read … nonblack=` becomes non-zero, and
-   the screen shows the UI. The attachment's sampled view may be null if its
-   table entry carries no low half; if the errors are gone but the read is
-   still zero, give `AttachmentInputs.textures` a sampled descriptor of the
-   attachment (a D2Array sampled view, allocated and cached with the raw
-   storage view).
-2. Cache the VkPipelineCache entry for `fixed_frag_lph_cpf`: the store saves
+1. Boot the no-imageblock test (`de370faa`). Check whether the guest still
+   sends a tile/imageblock shader (look for `format 44` and
+   `fixed_frag_lph_cpf`), whether the 400 s compile is gone, and whether
+   `SCANOUT gpu read … nonblack=` becomes non-zero.
+2. If the guest still uses imageblocks, apply the sampled-read split to
+   `tile_load`/`load_plane` in `air_to_nir.c`, or bind the tile attachment's
+   sampled view for its reads.
+3. Cache the VkPipelineCache entry for `fixed_frag_lph_cpf`: the store saves
    it (`PIPELINES saved bytes=1432004` in boot 214) but the next boot still
    misses (`GPU STORE miss_us=406s` in boot 215). Find why the saved blob's
    key is not hit (backend `pipeline_store.rs` `compiled`/`cache`), so the
    compile is paid once.
-3. Use the 0.6.5 set-aside/background mechanisms: `0b12a119c` (two aside
-   stacks, `Jobs::startable`), `127952bb6` (`Waited`, 15 s background, draw
 4. Use the 0.6.5 set-aside/browser mechanisms: `0b12a119c` (two aside
    stacks, `Jobs::startable`), `127952bb6` (`Waited`, 15 s background, draw
    lookup), `8b9cd72e9` (retry a failed background pipeline). The boot 215
@@ -485,13 +473,3 @@ encode/kernel port is still the main line:
   functions (`compiler.rs` `FEATURES`), so the guest should take a path that
   needs no BGRA8 storage read, and perhaps no 400 s Vfx compile. Write it to
   the stick and boot 216.
-- Boot 216: no panic; WindowServer and MenuBarAgent are up by 296 s with
-  `presented_60s=9`, but `format 44` still refuses and the `fixed_frag`
-  shader became larger (`ELK FS fixed_frag trivial 509/112 regs: register
-  allocation`) and compiled again. Every `SCANOUT` was `nonblack=0`; the
-  user powered off at 313.8 s. Imageblocks were not the whole story.
-- The next build (`157df4f5`) restores imageblocks and applies the
-  sampled-read split to `tile_load`/`load_plane` in `air_to_nir.c`: the
-  attachment's sampled view is resolved beside its storage image, and reads
-  go through it, so only stores use the storage image. Write it to the stick
-  and boot 217.
