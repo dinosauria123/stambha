@@ -10134,6 +10134,14 @@ translate(const void *bitcode, size_t size, const char *entry,
       }
    }
 
+   /* A storage image the function only writes takes hasvk's raw storage
+    * surface, which needs no SPIR-V format (and Haswell cannot read a
+    * formatless one).  The pass names that access after the uses; the heap
+    * variables start read-write for every texture. */
+   {
+      const nir_opt_access_options access_options = {.is_vulkan = true};
+      nir_opt_access(t.b.shader, &access_options);
+   }
    if (stage || t.shared_resources || t.shared_barriers)
       nir_shader_gather_info(t.b.shader, nir_shader_get_entrypoint(t.b.shader));
    nir_validate_shader(t.b.shader, stage ? "AIR bounded render translation" : "AIR bounded compute translation");

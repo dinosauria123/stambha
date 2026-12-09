@@ -144,8 +144,27 @@ static nir_variable *heap(nir_shader *shader, enum stela_metal_heap_array array,
    nir_variable *var = nir_variable_create(shader, mode, type, "stela_metal_heap");
    var->data.descriptor_set = STELA_METAL_HEAP_SET;
    var->data.binding = array;
-   if (mode == nir_var_image)
-      var->data.image.format = PIPE_FORMAT_NONE;
+   if (mode == nir_var_image) {
+      /* Stela's storage descriptors are the raw texel views Haswell writes:
+         32 bits a channel.  hasvk reads a formatless image only when nothing
+         reads it (`shaderStorageImageReadWithoutFormat` is false on this
+         device), and a fragment shader that reads its attachment or a
+         compute kernel that reads a texel is exactly what CoreAnimation
+         uses, so name the format the raw view holds instead.  The bits are
+         already the shader's (a 32-bit float's or unsigned integer's), so
+         the typed read needs no conversion. */
+      switch (glsl_get_sampler_result_type(element)) {
+      case GLSL_TYPE_UINT:
+         var->data.image.format = PIPE_FORMAT_R32G32B32A32_UINT;
+         break;
+      case GLSL_TYPE_INT:
+         var->data.image.format = PIPE_FORMAT_R32G32B32A32_SINT;
+         break;
+      default:
+         var->data.image.format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+         break;
+      }
+   }
    return var;
 }
 

@@ -24,10 +24,12 @@ composition.
 - Boot 198 (the stable build) ran 26 minutes with WindowServer, MenuBarAgent,
   Language Chooser and VTDecoderXPCService alive: no panic, no CPU watchdog,
   backlight on.
-- With the guest's real fragment shaders the same storage stays black. The
-  composite is `fixed_frag_lph_cpf`, which takes ~37 s to compile and whose
-  `spc` specialization used to fail the trivial allocator outright, which
-  hasvk reported as out-of-memory and WindowServer took as fatal (§4).
+- Boot 212 (config `d10384db`) dropped the magenta fallback and compiled the
+  guest's own shaders. The out-of-memory refusal is gone and WindowServer
+  survives (`crashes=0`, no CPU or userspace watchdog), but the screen is
+  still black: `fixed_frag_lph_cpf` now compiles (one specialization takes
+  343 s of slices), and the real shaders' formatless storage-image reads are
+  rejected by hasvk (`format 0`), so their draws are dropped (§4).
 - The **encode** (working image to IOSurface planes / device copy) still does
   not write anything on Haswell, so the plane-based CPU composer path remains
   unusable. The presentation above deliberately bypasses it.
@@ -68,36 +70,38 @@ rows into a hidden buffer and flips (`engine/display.rs:104`).
 
 Three separate problems remain, in the order they block each other.
 
-1. **`fixed_frag_lph_cpf` takes ~37 s to compile, and one specialization
-   failed it.** It is Core Animation's generic Vfx compositor and the shader
-   that actually draws the UI. ELK needs ~37 s of GPU work for its ~42k
-   instructions. That is the only fragment shader WindowServer compiles that
-   is expensive; the others are `attachment_clear_frag_lph`, `BLORP-clear` /
-   `BLORP-copy` and `SimpleTextureFragment`.
-   - The `fixed_vert_lph_spc` specialization has more live values than
-     Haswell's 128 GRFs at one virtual register each. The Stela fast path ran
-     the trivial allocator for every `fixed_frag_lph_cpf` variant and set
-     `allocated = true` even after `assign_regs_trivial()` failed. `run_fs`
+1. **`fixed_frag_lph_cpf` is the UI compositor and compiles slowly.** It is
+   Core Animation's generic Vfx compositor and the shader that actually draws
+   the UI. ELK takes tens of seconds for its ~42k instructions; the others are
+   `attachment_clear_frag_lph`, `BLORP-clear` / `BLORP-copy` and
+   `SimpleTextureFragment`.
+   - The old fast path ran the trivial allocator for every
+     `fixed_frag_lph_cpf` variant and set `allocated = true` even after
+     `assign_regs_trivial()` failed. One specialization has more live values
+     than Haswell's 128 GRFs at one virtual register each, so `run_fs`
      returned false, `elk_compile_fs` returned NULL, and hasvk reported
-     `VK_ERROR_OUT_OF_HOST_MEMORY`; the service logged `GPU REFUSED out of
-     memory in operation 769` and WindowServer crashed in CoreAnimation ~14
-     times until its userspace watchdog fired. This was not device memory
-     (`GPU MEMORY ... oom=0`). The build below uses the trivial allocator only
-     when it fits and otherwise runs the scheduler's allocator (which reuses
-     and spills), and logs which path and why a fragment compile failed.
-   - Running the ~37 s compile on an AP trips XNU's `AppleARMWatchDogTimer`
-     (`WDT timeout: CPU N failed to respond`).
-   - Pinning every queued job to the boot CPU removes the CPU watchdog but the
-     compile then takes 181 s, WindowServer reconnects ~14 times, and its
-     userspace watchdog panics after 120 s. The pin is removed again: every
-     processor takes the job.
+     `VK_ERROR_OUT_OF_HOST_MEMORY`: `GPU REFUSED out of memory in operation
+     769`, and WindowServer crashed in CoreAnimation until its userspace
+     watchdog fired (boots 201–211; `GPU MEMORY ... oom=0`). The `d10384db`
+     build uses the trivial allocator only when it fits and otherwise the
+     scheduler's allocator, so the OOM is gone (boot 212).
+   - The remaining cost: the specialization that does not fit takes
+     `optimize 113 s + registers 216 s = 330 s` of slices (boot 212). It is
+     backgrounded, so WindowServer survives, but the UI waits ~10 minutes.
+   - A compile pinned to the boot CPU took 181 s and starved WindowServer
+     (boot 211); the pin is removed and every processor takes the job.
    - Setting the shader aside (magenta) keeps the display alive and proves the
      composite writes nothing else: no other shader fills that storage.
-2. **The real shaders' storage-image bindings are rejected.** Mesa/hasvk logs
+2. **Formatless storage-image reads are rejected by hasvk.** Mesa logs
    `Bound a image to a descriptor ... does not have a corresponding SPIR-V
-   format enum` (`genX_cmd_buffer.c:2303`/`2305`), so the 32-bit working
-   image's raw view no longer matches the storage-image form the guest's
-   shaders expect and their draws are dropped (boot 195/197).
+   format enum (format 0, lowered 0)` (`genX_cmd_buffer.c`), so the real
+   shaders' draws are dropped and the working image stays `nonblack=0`.
+   `metal_abi.c` names its storage-image heap variables `PIPE_FORMAT_NONE`;
+   Haswell has `shaderStorageImageReadWithoutFormat = false`, so a shader
+   that reads such an image has no surface. The `a98ab6c5` build names the
+   raw 32-bit format those descriptors hold
+   (`PIPE_FORMAT_R32G32B32A32_FLOAT`/`_UINT`/`_SINT`) and runs
+   `nir_opt_access` so write-only images keep the raw surface.
 3. **The internal kernels cannot write.** Haswell has no
    `bufferDeviceAddress` (`hasvk/anv_device.c`: `has_a64_buffer_access = ver
    >= 8 && softpin`, false on Gen7.5). `load_texels` / `store_texels` and the
@@ -114,8 +118,9 @@ Three separate problems remain, in the order they block each other.
   `STELA_VULKAN_AMD=1`). Vulkan drivers land in
   `target/gpu/nvk/vulkan-drivers`: `nouveau`, `intel_hasvk`, `amd`.
 - Artifact: `target/boot/x86_64-unknown-uefi/release/stela-dist.efi`
-  (85,658,112 B, SHA-256 `d10384db…` for the real-shader allocator test; the
-  stable magenta baseline is `3d33c6f2…`, 85,657,600 B).
+  (85,658,624 B, SHA-256 `a98ab6c5…` for the storage-format test; the
+  allocator test is `d10384db…`, 85,658,112 B; the stable magenta baseline is
+  `3d33c6f2…`, 85,657,600 B).
 - Write: replace `EFI/BOOT/BOOTX64.EFI` with that file, and set
   `stela_version` in `EFI/stela/setup.json` to the first 16 hex digits of its
   SHA-256. `stela.cfg` and `setup.json` live on the USB stick and are not in
@@ -132,10 +137,10 @@ Three separate problems remain, in the order they block each other.
 - The local Haswell changes kept across that merge are: 32-bit working images,
   direct working-image presentation, the descriptor heap rebalance, backlight
   power, fault diagnostics, and the session diagnostics from 0.6.5.
-- Mesa patch set: **92 patches** (`0001`–`0092`) in
+- Mesa patch set: **93 patches** (`0001`–`0093`) in
   `third_party/patches/mesa/`, applied by `xtask` on top of series base
-  `62733e69`; the submodule work tree is at `9d728b54` (`elk/stela: compile
-  the fixed Vfx shader when the trivial allocator runs out`), recorded in
+  `62733e69`; the submodule work tree is at `42c192d6` (`hasvk: name the
+  storage image's format and report a refused binding's image`), recorded in
   `.git/modules/mesa/stela-series`.
 - The Mesa gitlink is held at the series base by `xtask`'s `hold_pin`
   (`git update-index --assume-unchanged`, `xtask/src/gpu/fetch.rs:192`), so
@@ -146,18 +151,17 @@ Three separate problems remain, in the order they block each other.
 
 In order:
 
-1. Boot the real-shader allocator test (`d10384db`). Look for
-   `ELK FS fixed_frag trivial … regs: …` and `ELK FS fixed_frag_lph_cpf
-   failed: …`; if the `spc` variant now compiles, `new_render_pipeline`
-   should stop returning `out of memory` and WindowServer should stop
-   crashing. Check the probe: `SCANOUT gpu read … nonblack=` and
-   `SCANOUT present`.
-2. If the compile still trips the CPU watchdog, cache the compiled pipeline so
-   the 37 s is paid once per shader, not per boot (the Metal binary archive /
-   Mesa pipeline cache), or give AP slices a minimum pause so the guest can
-   check in.
-3. Fix the `NonReadable` storage-image bindings (`VkFormat` 0 in hasvk's
-   report) if the real shaders' draws are still rejected.
+1. Boot the storage-format test (`a98ab6c5`). Check whether
+   `MESA-INTEL ... does not have a corresponding SPIR-V format enum` is gone,
+   then whether `SCANOUT gpu read … nonblack=` and `SCANOUT present` become
+   non-zero. If any remain, the extended detail on the line names the image's
+   view/image format, extent, usages and binding.
+2. Make the 330 s specialization cheaper: try one scheduling pass with
+   spilling before the four-mode loop, and/or cache the compiled pipeline so
+   the compile is paid once (the Metal binary archive / Mesa pipeline cache).
+3. If the probe is still black after the format fix, compare the presented
+   working image with the surface the guest actually draws (the probe cycles
+   several textures over `surface=11`/`12`).
 
 Later, to stop depending on the working-image presentation, the
 encode/kernel port is still the main line:
@@ -171,7 +175,7 @@ encode/kernel port is still the main line:
 4. Once the encode can write the planes, the existing CPU composer plus
    `GopScanout` should be able to show the UI.
 
-## 8. Boot-by-boot history (169–199)
+## 8. Boot-by-boot history (169–212)
 
 - Boot 169 found a separate blocker: WindowServer exhausted the 118 storage
   image descriptors (`storage=113+5/118`) creating a 10-level texture, and
@@ -373,3 +377,17 @@ encode/kernel port is still the main line:
   allocator only when the trivial one does not fit, removes the parked-job
   boot-CPU pin again, and logs the trivial register count plus the ELK
   failure reason. Write it to the stick and boot 212.
+- Boot 212: the out-of-memory refusal is gone and WindowServer survives
+  (`crashes=0`, no WDT, no userspace watchdog). `ELK FS fixed_frag trivial
+  22/112 regs: used` names the fitting specialization; the other takes
+  `ELK FS fixed run ... optimize 113023, registers 216096` and finishes at
+  583 s. WindowServer and the display probes are up by 622 s. The screen is
+  still black because 15 `MESA-INTEL: ... format 0, lowered 0` errors reject
+  the real shaders' formatless storage-image reads; every probe is
+  `nonblack=0` and `GPU DCP SURFACE ... nonzero=0/256`. The "blackout at
+  600 s" is the boot logo giving way to the (still black) WindowServer
+  framebuffer; the host keeps running.
+- The next build (`a98ab6c5`, Mesa `42c192d6`, patch `0093`) names the raw
+  32-bit storage-image format in `metal_abi.c`, runs `nir_opt_access` on the
+  AIR shader, and logs the image/view format, extent, usages and binding on a
+  refused storage image. Write it to the stick and boot 213.
