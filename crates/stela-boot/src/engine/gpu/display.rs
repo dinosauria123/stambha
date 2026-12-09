@@ -32,6 +32,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use core::{cell::UnsafeCell, ffi::c_int, ffi::c_void, ptr::NonNull};
 use stela_contracts::refuse;
 use stela_drivers::gpu::metal::binding::ComposeFormat;
+use stela_drivers::gpu::metal::error::Error;
 use stela_drivers::gpu::metal::kms::{self, Display, Drm, Error as DisplayError, Watched};
 use stela_soc::machine::{MonitorId, Scanout, ScanoutFormat, ScanoutMode};
 use stela_soc::scanout::{GpuPresent, GpuStats, Layer};
@@ -175,6 +176,17 @@ impl GpuScanout {
                     return Ok(());
                 }
                 Err(error) => {
+                    // A busy service turn is transient (a compile holds
+                    // the service) and the image is still there to read:
+                    // retry the working image at the next present instead
+                    // of settling for the device copy's codes, which the
+                    // encode never fills on this device (boots 241-246:
+                    // one busy refusal at the first present kept every
+                    // later present on the zero planes).
+                    if matches!(&error, Error::Unsupported(m) if m.contains("busy GPU service")) {
+                        last = Some(error);
+                        continue;
+                    }
                     // The device copy holds the codes the encode wrote; on
                     // this GPU the guest planes the CPU can reach stay zero.
                     if let Ok((read_back, bytes_per_row, height)) =

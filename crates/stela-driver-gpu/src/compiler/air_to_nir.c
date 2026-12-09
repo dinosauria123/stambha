@@ -18,7 +18,6 @@
 #include "llvm-c/Error.h"
 #include "llvm-c/Transforms/PassBuilder.h"
 #include "util/hash_table.h"
-#include "util/log.h"
 #include "util/ralloc.h"
 #include "util/set.h"
 #include <inttypes.h>
@@ -3739,23 +3738,6 @@ clamp_extended_range(struct translator *t, unsigned location, nir_def *value)
    return nir_vec(b, channels, value->num_components);
 }
 
-/* Diagnostic: the fragment's position as a visible color. A boot whose
- * output is this gradient shows that the translated fragment shader's
- * writes reach the screen; a black screen then comes from the presentation
- * path or from the shader not running, not from its inputs being zero. */
-static nir_def *
-diagnostic_gradient(struct translator *t, unsigned components)
-{
-   nir_builder *b = &t->b;
-   nir_def *coord = nir_build_frag_coord(b, 2);
-   nir_def *red = nir_build_alu1(b, nir_op_ffract,
-                                 nir_fmul_imm(b, nir_channel(b, coord, 0), 1.0 / 256.0));
-   nir_def *green = nir_build_alu1(b, nir_op_ffract,
-                                   nir_fmul_imm(b, nir_channel(b, coord, 1), 1.0 / 256.0));
-   nir_def *channels[4] = {red, green, nir_imm_float(b, 0.25f), nir_imm_float(b, 1.0f)};
-   return nir_vec(b, channels, components);
-}
-
 /* Writes storage attachment n with the function's output: blended, written
  * where its mask allows, the rest of the texel kept. */
 static void
@@ -3798,10 +3780,6 @@ write_attachment(struct translator *t, unsigned n, nir_def *destination, nir_def
       }
       source = clamp_extended_range(t, n, blend(t, access, source, destination, source1));
    }
-   /* Diagnostic: replace the function's color with its screen position, so
-    * anything the pipeline presents is visible whatever the function read. */
-   if (!integer)
-      source = diagnostic_gradient(t, 4);
    if (access->planes) {
       /* The planes hold the color as a whole: unwritten channels keep the
        * texel's, then both planes take the converted color. */
@@ -4883,10 +4861,6 @@ stage_return(struct translator *t, LLVMValueRef inst)
       else {
          if (io->semantic == STELA_AIR_RENDER_TARGET && !io->index)
             value = clamp_extended_range(t, io->location, value);
-         if (io->semantic == STELA_AIR_RENDER_TARGET && !io->index &&
-             !storage_attachment(t, io->location) &&
-             (io->primitive == STELA_AIR_FLOAT || io->primitive == STELA_AIR_HALF))
-            value = diagnostic_gradient(t, value->num_components);
          if (io->semantic == STELA_AIR_POINT_SIZE)
             value = largest_point(&t->b, value);
          nir_store_var(&t->b, t->outputs[i], value, BITFIELD_MASK(value->num_components));
@@ -10147,8 +10121,6 @@ translate(const void *bitcode, size_t size, const char *entry,
       t.b.shader->info.fs.early_fragment_tests = t.render.entry.early_fragment_tests;
    if (stage && stage->stage == STELA_AIR_FRAGMENT)
       t.b.shader->info.fs.post_depth_coverage = t.render.entry.post_depth_coverage;
-   if (stage && stage->stage == STELA_AIR_FRAGMENT)
-      mesa_logw("STELA diagnostic: %s writes a screen-space gradient", entry);
    t.b.fp_math_ctrl = nir_fp_no_fast_math;
    if (options->fp_profile != STELA_AIR_FP_IEEE_DEFAULT && !fp_environment(&t))
       goto done;

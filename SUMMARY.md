@@ -779,3 +779,20 @@ encode/kernel port is still the main line:
   does. The output-only gradient diagnostic stays in, so boot 246
   (compile) / 247 (cache) should show the gradient if the bypass
   works. Tile pipelines keep their storage attachments.
+- Boot 245 (`eb416701`, compile boot, bypass): WindowServer crashed
+  once before opening (226.903 s), relaunched; compiles saved through
+  generation 173. Storage descriptors briefly exhausted at 111/112
+  (422.341 s, one Managed texture refused). No FATAL. No gradient.
+- Boot 246 (`eb416701`, cache hit): draws executed (1366x768 at
+  244.951 s and 325.088 s) but no gradient appeared and working reads
+  stayed zero. At 242.336 s the working read-back was refused once
+  (`a turn at the busy GPU service`) and every later present fell back
+  to the planes copy (zero); at 525.786 s the device was lost in a
+  VTMTSComputeFunction dispatch, reopened at 536.151 s, and
+  WindowServer/Language Chooser crashed at 539.473 s. Ran to 656.292 s
+  (user power button).
+- Build `310b2d62`: gradient diagnostic removed (real outputs again,
+  still bypassed to the framebuffer on HASWELL), and a busy refusal no
+  longer latches the display onto the planes copy — the working image
+  is retried at the next present (`display.rs`). Boot 247 recompiles;
+  boot 248 is the real-UI test.
