@@ -37,6 +37,16 @@ composition.
   all up. The host read-back still sees `nonblack=0` because the
   CoreAnimation tiles are BGRA8 read-write storage images, which Haswell
   cannot read (`format 44`).
+- Boot 214 (config `ab549a74`) routes read-write texture reads through the
+  sampled view, but the `format 44` refusals remained: `nir_opt_access` marks
+  images write-only from a shader-wide flag unless the variable is
+  `restrict`, so the storage images were still treated as read and hasvk
+  kept the null lowered surface; the tile writes were dropped. The guest
+  rendered 403 timed draws and 57 presents, but the display working image
+  stayed zero and the user powered off at 771 s.
+- The `969f550f` build marks the image heap variables `ACCESS_RESTRICT` so
+  `nir_opt_access` decides access per binding; a storage image no use loads
+  is then write-only and takes hasvk's raw storage surface.
 - The **encode** (working image to IOSurface planes / device copy) still does
   not write anything on Haswell, so the plane-based CPU composer path remains
   unusable. The presentation above deliberately bypasses it.
@@ -108,8 +118,12 @@ Three separate problems remain, in the order they block each other.
    return nothing and the composite output is black. The `ab549a74` build
    routes every read of a read-write texture through its **sampled view**
    (`air_texture.c` `read_texture_deref`: a texel fetch), which any format
-   reaches; writes keep the storage image and `nir_opt_access` marks them
-   write-only, so hasvk uses the raw storage surface.
+   reaches; writes keep the storage image. `nir_opt_access` then has to see
+   that no use loads the storage image: its shader-wide `images_read` flag
+   would otherwise keep every image readable unless the variable is
+   `restrict`. The `969f550f` build marks the image heap variables
+   `ACCESS_RESTRICT`, so a write-only storage image takes hasvk's raw
+   storage surface (no readable format needed).
 3. **The internal kernels cannot write.** Haswell has no
    `bufferDeviceAddress` (`hasvk/anv_device.c`: `has_a64_buffer_access = ver
    >= 8 && softpin`, false on Gen7.5). `load_texels` / `store_texels` and the
@@ -126,9 +140,10 @@ Three separate problems remain, in the order they block each other.
   `STELA_VULKAN_AMD=1`). Vulkan drivers land in
   `target/gpu/nvk/vulkan-drivers`: `nouveau`, `intel_hasvk`, `amd`.
 - Artifact: `target/boot/x86_64-unknown-uefi/release/stela-dist.efi`
-  (85,657,600 B, SHA-256 `ab549a74…` for the sampled-read test; the
-  storage-format test is `a98ab6c5…`, 85,658,624 B; the allocator test is
-  `d10384db…`, 85,658,112 B; the stable magenta baseline is `3d33c6f2…`).
+  (85,657,600 B, SHA-256 `969f550f…` for the per-binding access test; the
+  sampled-read test is `ab549a74…`; the storage-format test is `a98ab6c5…`,
+  85,658,624 B; the allocator test is `d10384db…`, 85,658,112 B; the stable
+  magenta baseline is `3d33c6f2…`).
 - Write: replace `EFI/BOOT/BOOTX64.EFI` with that file, and set
   `stela_version` in `EFI/stela/setup.json` to the first 16 hex digits of its
   SHA-256. `stela.cfg` and `setup.json` live on the USB stick and are not in
@@ -159,14 +174,13 @@ Three separate problems remain, in the order they block each other.
 
 In order:
 
-1. Boot the sampled-read test (`ab549a74`). Check that the `format 44`
-   refusals are gone and that `SCANOUT gpu read … nonblack=` becomes non-zero
-   and the screen shows the UI. The text `MESA-INTEL ... format` names any
-   image still refused.
-2. If the sampled read works but the display read is stale, the destination
-   framebuffer fetch is now reading the surface (RGB10) rather than the 32F
-   working image; give the working image a sampled 32F view and bind it for
-   that read.
+1. Boot the per-binding access test (`969f550f`). Check that the `format 44`
+   refusals are gone, `SCANOUT gpu read … nonblack=` becomes non-zero, and the
+   screen shows the UI. The text `MESA-INTEL ... format` names any image still
+   refused.
+2. If the writes now land but the display read is stale, the destination
+   framebuffer fetch reads the surface (RGB10) rather than the 32F working
+   image; give the working image a sampled 32F view and bind it for that read.
 3. Make the ~400 s specialization cheaper: try one scheduling pass with
    spilling before the four-mode loop, and/or cache the compiled pipeline so
    the compile is paid once (the Metal binary archive / Mesa pipeline cache).
@@ -412,3 +426,13 @@ encode/kernel port is still the main line:
 - The next build (`ab549a74`) reads a read-write texture through its sampled
   view (`air_texture.c` `read_texture_deref`) and keeps the storage image for
   writes. Write it to the stick and boot 214.
+- Boot 214: the compile finishes at 627 s (`optimize 113 s + registers
+  237 s`), WindowServer stays up, and the guest makes 403 timed draws and 57
+  presents. The `format 44` refusals remain: `nir_opt_access` only marks a
+  variable write-only from its per-variable `vars_read` set when the variable
+  is `restrict`, so the storage images were still read and hasvk kept the
+  null lowered surface; the tile writes were dropped and the working image
+  stayed zero. The user powered off at 771 s.
+- The next build (`969f550f`) adds `ACCESS_RESTRICT` to the image heap
+  variables, so a storage image no use loads is write-only and takes the raw
+  storage surface. Write it to the stick and boot 215.

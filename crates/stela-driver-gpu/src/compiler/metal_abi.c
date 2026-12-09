@@ -152,7 +152,14 @@ static nir_variable *heap(nir_shader *shader, enum stela_metal_heap_array array,
          compute kernel that reads a texel is exactly what CoreAnimation
          uses, so name the format the raw view holds instead.  The bits are
          already the shader's (a 32-bit float's or unsigned integer's), so
-         the typed read needs no conversion. */
+         the typed read needs no conversion.
+       *
+       * `nir_opt_access` marks a whole shader's images write-only from one
+       * flag unless the variable is `restrict`; the heap's storage images
+       * are distinct bindings, and a read-write texture reads through its
+       * sampled view, so a storage image no use loads is write-only and
+       * takes hasvk's raw storage surface, which needs no readable format. */
+      var->data.access |= ACCESS_RESTRICT;
       switch (glsl_get_sampler_result_type(element)) {
       case GLSL_TYPE_UINT:
          var->data.image.format = PIPE_FORMAT_R32G32B32A32_UINT;
