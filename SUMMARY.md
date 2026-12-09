@@ -873,3 +873,18 @@ encode/kernel port is still the main line:
   slot 0. Build `18aa7f9c` copies the global surface state into the
   block (Mesa patch `0104`, dumps removed). Boot 252 recompiles;
   boot 253 is the test (real outputs, bypass still on).
+- Boot 252 (`18aa7f9c`, compile boot): saved through generation 242;
+  no FATAL/OOM; user powered off at 626.949 s.
+- Boot 253 (`18aa7f9c`, cache hit): session up,
+  `presented_60s=2409` at 416.418 s (user input first seen then,
+  `last_input_s=10`), draws timed at 226.535/236.538 s, but only one
+  working read-back completed (241.787 s, zero) and the screen stayed
+  black to 647.235 s. `GPU READ refused: OutOfMemory` once at
+  354.132 s. The global-surface copy did not change the outcome.
+- Build `58a57af3`: a pending working read-back that never signals no
+  longer blocks every later probe — after 300 probes it is released
+  and reissued (`display.rs`), on top of the busy-refusal retry. Boot
+  254 recompiles (Rust-only change same Mesa identity? air_to_nir is
+  unchanged, display.rs is boot code — pipeline store key is the Mesa
+  build identity, so cache hits are expected); boot 254 may present
+  from cache directly. Watch for the UI from ~240 s.

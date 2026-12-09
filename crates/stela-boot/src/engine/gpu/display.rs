@@ -64,6 +64,12 @@ pub(in crate::engine) struct GpuScanout {
     /// TSC ticks before the first probe; zero starts at once. Set to hold
     /// probes back while a long shader compile runs.
     start_after: u64,
+    /// Probes waited on the pending read without it completing. A read
+    /// whose copy never signals (boots 241-253: completes stop after the
+    /// first few, and every later present shows the zero planes) is given
+    /// up after this many probes and reissued, instead of blocking every
+    /// later working-image read for the rest of the boot.
+    pending_age: u32,
 }
 
 /// A display read whose command buffer's completion makes its rows readable:
@@ -126,7 +132,18 @@ impl GpuScanout {
         present: bool,
     ) -> core::result::Result<(), &'static str> {
         if self.pending.is_some() {
-            return Ok(());
+            self.pending_age += 1;
+            if self.pending_age < 300 {
+                return Ok(());
+            }
+            // The pending copy never signalled: release it and issue a
+            // fresh read below instead of probing planes forever.
+            self.pending_age = 0;
+            if let Some(read) = self.pending.take() {
+                let service = self.service.clone();
+                let epoch = self.epoch;
+                service.release_display_read_back(epoch, read.read_back);
+            }
         }
         if host::rdtsc() < self.start_after {
             return Ok(());
@@ -173,6 +190,7 @@ impl GpuScanout {
                         codes: false,
                         present,
                     });
+                    self.pending_age = 0;
                     return Ok(());
                 }
                 Err(error) => {
@@ -202,6 +220,7 @@ impl GpuScanout {
                             codes: true,
                             present,
                         });
+                        self.pending_age = 0;
                         return Ok(());
                     }
                     last = Some(error);
@@ -281,6 +300,7 @@ pub(in crate::engine) fn compose_framebuffer(
             next_surface: 0,
             next_texture: 0,
             start_after: 0,
+            pending_age: 0,
         });
     }
     let gpu = state.as_mut().ok_or("the read buffer is not shared")?;
