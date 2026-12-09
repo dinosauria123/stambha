@@ -1239,10 +1239,18 @@ impl HeapLayout {
             // Boot 196 then ran out of storage images at 87 of 88; giving
             // storage 106 left samplers at 50, which boot 201 exhausted again
             // at 38 + 30 requested. Sampled images, storage images and
-            // samplers each take 78 now (the real shaders use ~16 sampled,
-            // ~3 storage and ~68 samplers), and texel buffers 2 each.
+            // samplers each took 78 then (the real shaders used ~16 sampled,
+            // ~3 storage and ~68 samplers), and texel buffers 2 each. Boot
+            // 233, with viewed attachments taking their storage views again,
+            // instead ran out of storage images at 77 of 78 while creating
+            // WindowServer's first textures (sampled 53, samplers 8): every
+            // write-capable texture's per-level storage views plus each
+            // viewed attachment's raw view take a slot. Storage takes 128
+            // now, sampled 64 and samplers 40 (samplers used 8 live at the
+            // exhaustion; the ~68 of boot 201 was live across restarts),
+            // texel buffers 2 each: 236 of the 238 the table leaves.
             if !physical.features.descriptor_indexing {
-                layout.counts = [78, 78, 78, 2, 2];
+                layout.counts = [64, 128, 40, 2, 2];
             }
         }
         layout

@@ -648,3 +648,23 @@ encode/kernel port is still the main line:
   "storage writes/descriptors still broken" from "the real shader's
   inputs are zero". Boot 232 recompiles (new compiler identity); boot
   233 with the same loader presents from the cache.
+- Boot 232 (`6967ee51`, gradient compile boot): the gradient compiles in
+  37-47 s per specialization (dead-code elimination past the replaced
+  output); saved through generation 36 at 332.977 s, then the same
+  `STAMBHA FATAL` (`image+0x26d1948`, `rax=0`) at 334.872 s on first use
+  of the newly compiled pipeline; `STAMBHA STOPPED` at 337.015 s.
+- Boot 233 (`6967ee51`, cache hit): WindowServer opened at 201.828 s, but
+  at 242.597 s storage image descriptors ran out (`storage=77+5/78`,
+  sampled 53+4/78, samplers 8+0/78; `GPU REFUSED ... a texture of format
+  30/115: out of memory`). Every WindowServer restart (149, 255, 269,
+  273, ...) crashed the same way, descriptor counts only rose, and at
+  526.106 s the userspace watchdog panicked (`RESET after panic` at
+  528.536 s) — the reboot the user saw. No gradient reached the screen:
+  the first presents (244.242 s) were still zero. The attachment views
+  restored in `592d53d6` plus per-level shader storage views exceed the
+  old 78 storage slots; boot 231 only escaped by stalling on compiles.
+- Build `26633851` rebalances the no-descriptor-indexing heap to
+  sampled 64, storage 128, samplers 40, texel buffers 2+2 (236 of the
+  238 binding-table entries). Boot 234 recompiles (new identity; the
+  gradient compiles fast); boot 235 with the same loader is the
+  storage-path gradient test.
