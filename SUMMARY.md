@@ -590,3 +590,29 @@ encode/kernel port is still the main line:
   the **same loader** should hit `GPU STORE hits` and present from the
   cache. The store key includes the compiler build identity, so do not
   rebuild or change the loader between the two boots.
+- Boot 227 (`ccc485c9`, real shaders, blank store): the store plan works —
+  `PIPELINES saved bytes=... generation=1..10 while running`, the 331 s
+  compile finished at 586.681 s and was saved (generation 10, 604.784 s).
+  `STAMBHA FATAL` at 607.289 s (`image+0x26d165d`, `rax=0`) just as the
+  first real draws recorded; `STAMBHA STOPPED code=0x11` at 609.086 s.
+  `WindowServer` exited at 295.936 s and 355.936 s while waiting.
+- Boot 228 (`ccc485c9`, cache hit: `stored=4040459 generation=10`,
+  `GPU STORE hits=12` at 63.927 s, `hits=7` at 224.085 s): no long compile
+  and no fatal in the observed window, but the screen stayed black.
+  `SCANOUT ... nonblack=0 first=None`, `GPU DCP SURFACE ... nonzero=0/256`,
+  and the `format 44 ... lowered 1` errors repeat at every submit. The
+  guest presented (`GPU PRESENTS count=8`), so the working image the host
+  reads is still zero.
+- Root cause found in `device/queue.rs`: the local Haswell patch bound
+  `ResourceId::NULL` for every viewed color attachment (to save storage
+  heap slots), so the real fragment shaders' storage writes went to the
+  null descriptor and were discarded. The ELK whole-shader replacements
+  (magenta, gradient) bypass that path (framebuffer output), which is why
+  they showed. Build `592d53d6` restores `attachment_storage()` for viewed
+  attachments, falling back to null only when the heap cannot give a
+  descriptor, and hasvk falls back to the typed storage surface when the
+  lowered surface is null (BGRA8 views have none), instead of discarding
+  BGRA8 storage writes. Mesa patch `0096`.
+- Because the compiler build identity changes, boot 229 recompiles (~331 s,
+  black at ~300 s, possibly the 607 s fault after the save); boot 230 with
+  the same loader should hit the cache and show the real UI.

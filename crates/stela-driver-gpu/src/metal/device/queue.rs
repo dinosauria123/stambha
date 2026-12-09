@@ -812,11 +812,19 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     // it: storage cannot grow without starving sampled
                     // images or samplers. The compositor creates a view for
                     // every render target whether or not a fragment function
-                    // fetches it, so bind the null descriptor: a function
-                    // that reads [[color(n)]] sees zero, and one that does
-                    // not loses nothing. The averaged-attachment and
-                    // fragment-test copies below keep their own views.
-                    plan.inputs.textures[index] = ResourceId::NULL;
+                    // fetches it, so a descriptor the heap cannot give
+                    // binds the null one (boot 228: every viewed attachment
+                    // bound null, and the real fragment shaders' storage
+                    // writes were discarded with them — the screen stayed
+                    // black while the ELK-replaced diagnostic shaders, which
+                    // write the framebuffer directly, showed). Attachments
+                    // the heap does serve keep their raw storage view; the
+                    // averaged-attachment and fragment-test copies below
+                    // keep their own views regardless.
+                    plan.inputs.textures[index] = match self.attachment_storage(texture, view) {
+                        Ok(id) => id,
+                        Err(_) => ResourceId::NULL,
+                    };
                 } else if crate::metal::resource::raw_texel_bytes_format(format).is_some() {
                     let copy = self.color_copy(texture, view)?;
                     plan.inputs.textures[index] = copy.id;
