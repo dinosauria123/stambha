@@ -932,3 +932,14 @@ encode/kernel port is still the main line:
   (NIR printing flooded it). Build `b5ae37ce` keeps NIR out of the
   sends dump (Mesa patch `0106`). Boot 258 (compile) should capture
   the large variant's sends; power off after ~1100 s.
+- Boot 258 (`b5ae37ce`, compile boot, sends-only dumps): captured the
+  large fixed variants (66671 instructions, 1393 sends, 577 spills at
+  672.814 s; 68029 instructions, 1398 sends, 743 spills at 975.020 s)
+  and SimpleTextureFragment. Sends are structurally sane: argument
+  reads at Surface = 194 (global), DC oword reads at various BTIs
+  (some 245-248 constants, above the ~198 placed entries — under
+  investigation as scratch/descriptor-load encodings), RT writes
+  present, no sampler sends in the large fixed variant (texel-fetch
+  DC reads instead). Samplers briefly exhausted at 858.103 s
+  (39+35/40, one refusal). Screen still black; user powered off at
+  3754.573 s during a later dump.
