@@ -845,3 +845,17 @@ encode/kernel port is still the main line:
 - Build `e0762b49` also dumps the first fixed_frag_lph_cpf compile
   (Mesa patch `0103`). Boot 251 (compile) is enough for the dump;
   power off after ~700 s.
+- Boot 250 (`388639f5`, compile boot): SimpleTextureFragment never
+  compiled before power-off at 558.637 s. No FATAL/OOM noted.
+- Boot 251 (`e0762b49`, compile boot): dumps captured — first
+  fixed_frag compile at 232.231 s (SIMD8, 19 instructions, trivial
+  variant) and SimpleTextureFragment SIMD8/16/32 at 686.681/801.184/
+  908.179 s. The blit shader's first three sends are untyped surface
+  reads at constant Surface = 194 (the uniform texel buffer binding's
+  first entry with counts [80,112,40,2,2]) at byte offsets taken from
+  a payload register, extracting ID fields before indirect sampler
+  sends; later sends are indirect sampler/dp-data. Surface 194 being
+  slot 0 (the null texel buffer unless the recorder rewrites it per
+  draw) is now the prime suspect for every texture argument reading
+  as zero. Ran past 1014.716 s (user power-off mid-dump); no FATAL in
+  the captured lines.
