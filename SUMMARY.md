@@ -753,3 +753,15 @@ encode/kernel port is still the main line:
   replacement, boot 226) is proven good; a Haswell-only bypass that
   forces direct outputs (no storage attachments) is the fallback if the
   storage access itself is at fault.
+- Boot 242 (`5f01ff07`, compile boot): formatless heap images. Saved
+  through generation 115; storage descriptors briefly exhausted at
+  111/112 at 382.340 s (two Managed texture refusals, recovered). No
+  FATAL; user powered off at 443.365 s. No gradient.
+- Boot 243 (`5f01ff07`, cache hit): ran 1094.072 s, no FATAL, no OOM.
+  Language Chooser crashed at 615.616 s; session idle thereafter
+  (`presented_60s=0` from 716.064 s). Working image still zero
+  everywhere; the formatless experiment did not fix the writes.
+- Build `87ad88b2` logs the chosen surface state's address and first
+  words at recording (rate-limited; Mesa patch `0099`) to split a bad
+  state fill/relocation from a bad ELK access. Boot 244 recompiles;
+  boot 245 is the measured run (gradient still in).
