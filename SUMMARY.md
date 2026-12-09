@@ -631,3 +631,20 @@ encode/kernel port is still the main line:
   269.595 s — about 30 s after WindowServer opened. In boot 213 the guest
   only began presenting content at ~700 s, so boot 230 was too short to
   judge. It needs a long run (~800 s) on the same loader.
+- Boot 231 (`592d53d6`, cache hit, long run): WindowServer opened at
+  205.455 s without crashing; MenuBarAgent at 276.148 s and Language
+  Chooser at 323.993 s came up, `presented_60s=8` at 294.012 s and `=4`
+  at 354.010 s, but every `GPU DCP SURFACE` stayed `nonzero=0/256` and
+  the screen stayed black. A further fixed-frag specialization
+  (`trivial 45844/112 regs`) compiled for 420 s (finished 690.648 s);
+  WindowServer exited at 414.012 s, 474.010 s, 534.012 s and 654.012 s
+  while waiting for it. `STAMBHA FATAL` at 695.728 s (`image+0x26d1728`,
+  `rax=0`) just as that pipeline was first used, `STAMBHA STOPPED
+  code=0x11` at 697.648 s — the ~11-minute backlight-off blackout the
+  user saw. No `format 44` errors.
+- Build `6967ee51` re-applies the output-only gradient (fragment color
+  outputs replaced after blending, in both the storage-attachment and
+  direct paths) on top of the attachment-view restoration, to split
+  "storage writes/descriptors still broken" from "the real shader's
+  inputs are zero". Boot 232 recompiles (new compiler identity); boot
+  233 with the same loader presents from the cache.
