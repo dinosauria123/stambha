@@ -859,3 +859,17 @@ encode/kernel port is still the main line:
   draw) is now the prime suspect for every texture argument reading
   as zero. Ran past 1014.716 s (user power-off mid-dump); no FATAL in
   the captured lines.
+- Boot 251 (`e0762b49`, compile boot): dumps captured. fixed_frag's
+  first compile (232.231 s) is a 19-instruction trivial variant;
+  SimpleTextureFragment SIMD8 (686.681 s) begins with three untyped
+  surface reads at constant Surface = 194 — the reserved global BTI
+  (2 + 80 sampled + 112 storage placed before it) — at ArgumentTable
+  offsets 496 (textures), 1520 (samplers), 1648 (attachments) and
+  1824 (dirty), extracting resource IDs before indirect sampler
+  sends. The global entry was computed by offset arithmetic against
+  the device surface pool instead of copying the state into the
+  binding table block like every other surface; if that arithmetic
+  misses, every argument reads as zero and every texture resolves to
+  slot 0. Build `18aa7f9c` copies the global surface state into the
+  block (Mesa patch `0104`, dumps removed). Boot 252 recompiles;
+  boot 253 is the test (real outputs, bypass still on).
