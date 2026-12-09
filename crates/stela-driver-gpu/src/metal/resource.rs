@@ -659,14 +659,13 @@ fn attachment_storage(
         1
     };
     let attachment = capabilities.framebuffer_reads_at(samples)
-        && usage.contains(TextureUsage::RENDER_TARGET)
-        // Stela: a single-sample render target filled the descriptor heap
-        // (92 live when the Language Chooser opened) because every one took a
-        // storage view per level, and the 240-entry binding table cannot grow
-        // it further. Only a multisampled target keeps its views, for the
-        // averaged-attachment kernel; a framebuffer read of a single-sample
-        // target reads the null descriptor the pass binds.
-        && descriptor.texture_type.is_multisample();
+        && usage.contains(TextureUsage::RENDER_TARGET);
+    // Stela: a single-sample render target took no raw view here (boot 235:
+    // every viewed attachment's raw view creation then failed on the
+    // immutable image and the pass bound the null descriptor, discarding
+    // the real fragment shaders' storage writes). The descriptor heap is
+    // rebalanced for the views this admits (binding.rs); a view the heap
+    // cannot give still binds null at the pass.
     let converted =
         !format.describe().encoding().is_exact() && has_texel_storage(descriptor.texture_type);
     let Some(raw) = raw_texel_format(format).filter(|_| attachment || converted) else {

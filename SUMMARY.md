@@ -668,3 +668,22 @@ encode/kernel port is still the main line:
   238 binding-table entries). Boot 234 recompiles (new identity; the
   gradient compiles fast); boot 235 with the same loader is the
   storage-path gradient test.
+- Boot 234 (`26633851`, compile boot): gradient compiles saved through
+  generation 45; `STAMBHA FATAL` at 311.907 s (`image+0x26d1948`) on first
+  use of a newly compiled pipeline, `STAMBHA STOPPED` at 313.953 s, and
+  the guest WDT panicked at 322.542 s (CPU 3 unresponsive).
+- Boot 235 (`26633851`, cache hit): no descriptor OOM (the rebalance
+  works), WindowServer/MenuBarAgent/Language Chooser all up,
+  `presented_60s=711` at 356.282 s and `=3186` at 476.278 s — but every
+  `GPU DCP SURFACE` still `nonzero=0/256` and no gradient appeared, so
+  the storage writes still do not reach the working image. `STAMBHA
+  FATAL` at 516.972 s (same rip) when a specialization compiled in this
+  boot (finished 363.634 s) was first used; `STAMBHA STOPPED` at
+  518.650 s, WDT panic at 527.140 s. The user saw black (backlight on)
+  from 185 s and backlight-off at ~8 minutes.
+- Likely remaining break: a single-sample render target's image is
+  immutable (no raw format in view_formats), so device
+  `attachment_storage()`'s raw-view creation fails and the pass binds
+  null again. Build `f60f1f9d` admits the raw view for single-sample
+  render targets at image creation (`resource.rs`), keeping the
+  gradient diagnostic. Boot 236 recompiles; boot 237 is the test.
