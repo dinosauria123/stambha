@@ -813,3 +813,20 @@ encode/kernel port is still the main line:
   black/transparent — consistent with sampled-image/sampler binding
   table accesses returning zero on hasvk/Gen7.5. Next: host-side ELK
   inspection of a tex/sampler shader (no boots) before the next build.
+- Boot 247 (`310b2d62`, compile boot): compiles saved through
+  generation 191; no FATAL/OOM; user powered off at 601.367 s. Working
+  read-back refused busy once (576.575 s) as before.
+- Boot 248 (`310b2d62`, cache hit, real outputs via bypass): session
+  up (WindowServer/MenuBarAgent/Language Chooser), draws timed at
+  219.167 s (tile) and 239.173 s (1366x768), `presented_60s=1085` at
+  419.009 s, but only 3 working read-backs completed (all zero) and the
+  screen stayed black. A new host fault at 616.355 s (`image+0x1aace15`,
+  `rep stosb` bytes, `rax=0`, `cr2=0x5d8af54`) stopped the engine —
+  the ~9.5-minute panic the user saw.
+- Host-side ELK review: heap binding-table indices line up between
+  apply_pipeline_layout and recording (offsets 2/82, sampler table
+  placed, no overflow in logs); sampled reads and storage writes are
+  the remaining suspects because the texture-free ELK diagnostic
+  (boot 226) reaches the screen while real shaders do not. Build
+  `7e9fa69d` dumps ELK assembly for attachment_clear only (Mesa patch
+  `0101`). Boot 249 (compile) is enough to read the dump.
