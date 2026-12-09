@@ -837,3 +837,11 @@ encode/kernel port is still the main line:
 - Build `388639f5` dumps SimpleTextureFragment instead (it samples a
   texture through the heap; Mesa patch `0102`). Boot 250 (compile) is
   enough to read the dump; power off after ~450 s.
+- Boot 250 (`388639f5`, compile boot): SimpleTextureFragment never
+  compiled before the user powered off at 558.637 s (fixed specializations
+  still compiling), so no dump. The ESP's `setup.json` was found filled
+  with 0xFF afterwards (host write racing the boot?) and restored from
+  the recorded content with the new build's version.
+- Build `e0762b49` also dumps the first fixed_frag_lph_cpf compile
+  (Mesa patch `0103`). Boot 251 (compile) is enough for the dump;
+  power off after ~700 s.
