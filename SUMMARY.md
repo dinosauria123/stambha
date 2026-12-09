@@ -538,3 +538,13 @@ encode/kernel port is still the main line:
   reaches) is. The attachment sampled-read and the store diagnostics are
   reverted, and the USB is back on the stable magenta `3d33c6f2` with the
   store reset.
+- Boot 223 (stable magenta `3d33c6f2`, fresh store): magenta at 233.2 s,
+  `SCANOUT ... nonblack=66048` (`[255,0,255,255]`), `DCP nonzero=256/256`,
+  `PRESENTS count=7`; no fatal, no WDT, powered off at 409 s.
+- The 226–230 s system-engine fault is the attachment sampled-read NIR:
+  `sampled_attachment_texel()` inserted its tex instruction without
+  `nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), 32)`.
+  `nir_tex_instr_create()` leaves the destination at zero components, so
+  `nir_trim_vector()` built malformed NIR and ELK wrote the texel into a
+  zero-size destination, corrupting the host heap. The fix is commit
+  `06a488e2a`; build `2702a398` is on the USB for boot 224.
