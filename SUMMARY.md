@@ -900,3 +900,19 @@ encode/kernel port is still the main line:
   keeping the copy, the null-on-release fix, the heap rebalance and
   the read-back give-up. Boot 255 recompiles (Rust change, same Mesa
   identity — cache hits expected); boot 255/256 watch for the UI.
+- Boot 255 (`ee42816a`, storage path restored + global copy): cache
+  hits from boot 254's store (generation 279) plus in-boot compiles
+  saved to generation 288; WindowServer exited 5 times waiting for
+  compiles (295.554-595.562 s), session up by 715.554 s. Working
+  read-backs completed at 657.947-663.170 s (serials 7-15) and
+  882.967 s (serial 129), all zero; screen black to the user's
+  power-off at 1303.900 s. No FATAL/OOM.
+- Host-side: argument-table reads go through the reserved global BTI
+  (Surface=194 in the SimpleTextureFragment dump) at ArgumentTable
+  offsets 496/1520/1648/1824; chunk addresses come from
+  vkGetBufferDeviceAddress (hasvk returns the softpin BO offset
+  although the feature bit is off). Build `784bac9a` dumps only send
+  instructions of fixed_frag_lph_cpf and SimpleTextureFragment
+  (Mesa patch `0105`) to compare message surface/sampler indices
+  against the recorded binding table. Boot 256 (compile) suffices;
+  power off after ~700 s.
