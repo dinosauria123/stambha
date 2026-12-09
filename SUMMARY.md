@@ -830,3 +830,10 @@ encode/kernel port is still the main line:
   (boot 226) reaches the screen while real shaders do not. Build
   `7e9fa69d` dumps ELK assembly for attachment_clear only (Mesa patch
   `0101`). Boot 249 (compile) is enough to read the dump.
+- Boot 249 (`7e9fa69d`, compile boot): the attachment_clear ELK dump
+  (236.456-258.671 s) is sane — two RT writes (Surface 0 and LastRT
+  Surface 1), no texture or storage accesses to fault. No FATAL/OOM;
+  user powered off at 466.786 s (`STAMBHA POWER-OFF code=0x17`).
+- Build `388639f5` dumps SimpleTextureFragment instead (it samples a
+  texture through the heap; Mesa patch `0102`). Boot 250 (compile) is
+  enough to read the dump; power off after ~450 s.
