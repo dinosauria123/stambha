@@ -570,3 +570,23 @@ encode/kernel port is still the main line:
   the problem; black means the present path itself is broken. The zeroed
   `pipeline.bin` is renamed `pipeline.bin.zero-*` so the boot compiles
   fresh rather than reading a corrupt store.
+- Boot 226 (`ea49653c`, whole-shader gradient): the diagnostic worked and
+  **the display path is sound**. `WindowServer` opened the accelerator at
+  232.3 s; the fallback compiled at once (`ELK FS gradient fallback active`,
+  `trivial 13/112 regs`). At 265.242 s `SCANOUT ... sampled=66048
+  nonblack=66048 first=Some((0, 0, [0, 0, 64, 255]))` (the gradient's
+  bottom-left), `GPU DCP SURFACE ... nonzero=255/256`, `GPU PRESENTS
+  count=4 on_boot=1`; at 299.590 s `presented_60s=6`. No fatal through
+  320 s (powered off at 318.6 s). The user saw the gradient. So a black
+  screen with the real shaders is the shader's own output, not the
+  present/read-back path.
+- The real-shader blocker is compile latency: the first fixed-shader
+  compile (53-58 s) outlives WindowServer's wait, so no real-shader boot
+  has presented. Build `ccc485c9` restores the real shaders (the
+  output-only gradient is reverted and the whole-shader gradient is off)
+  and preallocates a blank 64 MiB `stela/store/pipeline.bin`. Boot 227
+  compiles the real fixed shaders while the guest runs; `pipelines::step()`
+  commits them to the file (`journals` are power-loss safe). Boot 228 with
+  the **same loader** should hit `GPU STORE hits` and present from the
+  cache. The store key includes the compiler build identity, so do not
+  rebuild or change the loader between the two boots.
