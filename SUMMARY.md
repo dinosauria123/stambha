@@ -1100,3 +1100,24 @@ encode/kernel port is still the main line:
   early-out at fixed_frag entry (Mesa patch `0107`) — if fragments
   execute at all, a green square top-left must appear. Boot 272
   recompiles; boot 273 tests.
+- Boot 272 (`f6e3a49e`, compile boot, green square + bypass): store
+  generation 82 from earlier boots; recompiles through the boot
+  (18 fixed_frag dumps); no completed scanout read all boot
+  (44 pending); user powered off at 1268.338 s. Still black.
+- Boot 273 (`f6e3a49e`, cache hit): fullscreen draw at 246.071 s
+  (1366x768, busy 22138 us, variant blake3 bd544ba8.., 92 instr,
+  trivial 88/112); the only four completed working reads of the
+  boot (249.439-252.532 s, surfaces 4/5) are all zero; later probes
+  never complete. User powered off at 391.267 s. Still black.
+- Finding: `ERROR: send with EOT must use g112-g127` appears in
+  boots 272/273 immediately after every small fixed_frag dump
+  (4 in 272, 1 in 273) and never after the large scheduler-allocated
+  variants. It predates the green square (boots 263/265/270/271).
+  Cause: Stela's trivial-first allocation for fixed_frag
+  (`assign_regs_trivial`) lays registers out sequentially and never
+  pins the EOT send's source to g112-g127 the way the scheduler's
+  allocator does (`elk_fs_reg_alloc`). Patch `0108` pins it.
+- Build `1c8a2925`: EOT pinning in the trivial allocator, green
+  square and constant-green diagnostics unchanged. Boot 274
+  recompiles (validator errors must vanish from its dumps);
+  boot 275 tests whether the square (or green) reaches the screen.
