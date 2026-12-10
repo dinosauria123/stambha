@@ -943,3 +943,11 @@ encode/kernel port is still the main line:
   DC reads instead). Samplers briefly exhausted at 858.103 s
   (39+35/40, one refusal). Screen still black; user powered off at
   3754.573 s during a later dump.
+- DC oword reads with bti 245-248 in the large fixed variant are
+  scratch/uniform-pull encodings (gfx7 scratch messages carry no BTI;
+  pull-constant surf_index comes from ubo_range->block), not binding
+  table overflows. No smoking gun in the dumps: argument reads land
+  on the global surface at the right ArgumentTable offsets, RT writes
+  are present, and no sampler sends exist in the large fixed variant
+  (texel-fetch DC reads instead). Remaining suspects are runtime
+  values (IDs/sampler states/interpolants), invisible in dumps.
