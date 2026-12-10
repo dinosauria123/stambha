@@ -1068,3 +1068,19 @@ encode/kernel port is still the main line:
   blank 64 MiB store recreated, forcing full retranslation with the
   residency forcing active. Boot 270 recompiles (long); boot 271 is
   the green test.
+- Boot 270 (`3f3da29e`, full recompile after store reset): diagnostic
+  active from 226.292 s; compiles saved to generation 467+; tile draw
+  at 258.949 s and fullscreen window at 829.582 s; working reads zero;
+  user powered off at 1357.742 s. Storage descriptors exhausted again
+  at 360.935 s (111/112).
+- Boot 271 (`3f3da29e`, cache hit): draws at 234.698/244.699 s, green
+  still absent; sampled descriptors exhausted at 757.864 s (79/80)
+  with a refusal cascade and WindowServer crash at 761.019 s. User
+  powered off at ~880 s.
+- Residency forcing (boot 270 fresh compiles) changed nothing.
+  Remaining suspects: vertex rasterization (positions/interpolants
+  from buffer reads), depth self-tests on copies in storage mode, or
+  RT/store addressing — all invisible in dumps. 271 boots in, the
+  display remains black while the system runs stably to Language
+  Chooser. Next step would need GPU-side tracing (aub/command dump)
+  rather than more boot cycles.
