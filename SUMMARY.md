@@ -951,3 +951,19 @@ encode/kernel port is still the main line:
   are present, and no sampler sends exist in the large fixed variant
   (texel-fetch DC reads instead). Remaining suspects are runtime
   values (IDs/sampler states/interpolants), invisible in dumps.
+- Boot 257 (`784bac9a`, cache boot): WindowServer cycled 10 exits
+  waiting for two large fixed compiles (403913 ms and 419720 ms,
+  finished 1054.378 s and 1070.588 s); sends dumps thinned out of the
+  ring. Screen black throughout.
+- Boot 258 (`b5ae37ce`, compile boot, sends dumps): large fixed
+  variants captured (66671 instructions/1393 sends/577 spills at
+  672.814 s; 68029/1398/743 at 975.020 s). Sends are argument reads at
+  Surface = 194, DC oword reads, RT writes; no sampler sends in the
+  large fixed variant. DC bti 245-248 are scratch/pull encodings, not
+  binding-table overflow. Still black to 3754.573 s.
+- Build `0387720f` (user chose runtime-value visualisation): texture
+  reads and samples now return the heap slot they index as a colour
+  (in `air_texture.c`), on the storage path with the global copy.
+  Non-black scanout then proves argument IDs reach shaders and draws
+  land; all-zero proves IDs read as zero or fragments never write.
+  Boot 259 recompiles; boot 260 is the test.

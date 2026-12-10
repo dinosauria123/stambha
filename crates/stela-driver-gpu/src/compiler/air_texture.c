@@ -31,6 +31,7 @@
  * resident() is bit 0 clear. Atomics are described where they are lowered. */
 #include "air_texture.h"
 #include "compiler/nir/nir_format_convert.h"
+#include "util/log.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -412,6 +413,33 @@ read_texture_deref(const struct call *call)
    const struct shape *shape = call->shape;
    return bind_texture(
       call, glsl_texture_type(shape->dim, shape->array, base_type(call->texture)), false, NULL);
+}
+
+/* Diagnostic (Haswell bring-up): the heap slot a texture read indexes,
+ * as a visible color (its bytes scaled to 0-1, alpha forced opaque), so a
+ * boot shows whether argument-table IDs reach the shader and which slots
+ * its sends use. Black with alpha 1 still reads as slot 0 by intent. */
+static nir_def *
+diagnostic_id_color(struct call *call, nir_deref_instr *deref)
+{
+   static bool logged;
+   if (!deref || deref->deref_type != nir_deref_type_array)
+      return NULL;
+   if (!logged) {
+      logged = true;
+      mesa_logw("STELA diagnostic: texture reads show heap slot ids");
+   }
+   nir_builder *b = call->b;
+   nir_def *idx = deref->arr.index.ssa;
+   if (idx->bit_size != 32)
+      idx = nir_u2u32(b, idx);
+   nir_def *channels[4];
+   for (unsigned i = 0; i < 4; i++) {
+      nir_def *byte = i == 3 ? nir_imm_int(b, 0xff) :
+                               nir_iand_imm(b, nir_ushr_imm(b, idx, i * 8), 0xff);
+      channels[i] = nir_fmul_imm(b, nir_u2f32(b, byte), 1.0f / 255.0f);
+   }
+   return nir_vec(b, channels, 4);
 }
 
 /* A cube texture's faces: a 2D array whose layer is face + 6 * cube. */
@@ -1096,6 +1124,13 @@ sample(struct call *call, enum operation op, nir_def **result)
    } else if (!(value = one_sample(call, &t, compare))) {
       return false;
    }
+   /* Diagnostic: show the heap slot this sample indexes, not its texel. */
+   if (!compare && !call->texture->depth &&
+       base_type(call->texture) == GLSL_TYPE_FLOAT) {
+      nir_def *color = diagnostic_id_color(call, t.texture);
+      if (color)
+         value = color;
+   }
    *result = texel(call, resident(call, value), false);
    return true;
 }
@@ -1495,6 +1530,12 @@ read_texel(struct call *call, nir_def **result)
       } else {
          value = emit(call, &t);
       }
+   }
+   /* Diagnostic: show the heap slot this read indexes, not its texel. */
+   if (!texture->depth && base_type(texture) == GLSL_TYPE_FLOAT) {
+      nir_def *color = diagnostic_id_color(call, deref);
+      if (color)
+         value = color;
    }
    value = resident(call, value);
    /* A sampled view decodes its sRGB format in hardware; the storage
