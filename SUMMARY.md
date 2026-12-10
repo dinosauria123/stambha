@@ -1050,3 +1050,10 @@ encode/kernel port is still the main line:
   121/122). URB/varying setup and native sampler creation are
   upstream-standard. No smoking gun in dumps; runtime values remain
   the suspect but are invisible without GPU tracing.
+- DC oword reads with bti 245-248 in the large fixed variant are
+  gfx7 scratch/uniform-pull encodings, not binding-table overflow.
+  URB/varying setup and native sampler creation are standard.
+- Build `3f3da29e`: the green diagnostic also forces residency=0
+  (resident) in `resident()`, so a sparse miss code from a failing
+  tex send cannot discard fragments after the colour replacement.
+  Boot 268 recompiles; boot 269 tests.

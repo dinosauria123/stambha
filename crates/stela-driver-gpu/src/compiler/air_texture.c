@@ -564,6 +564,10 @@ resident(struct call *call, nir_def *value)
    unsigned components = value->num_components - 1;
    nir_def *code = nir_channel(b, value, components);
    call->residency = nir_b2iN(b, nir_inot(b, nir_is_sparse_texels_resident(b, 1, code)), 8);
+   /* Stela diagnostic: report resident regardless of the send's code, so
+    * a miss the diagnostic colour already replaced cannot discard the
+    * fragment through the sparse path either. */
+   call->residency = nir_imm_int(b, 0);
    return nir_trim_vector(b, value, components);
 }
 
