@@ -979,3 +979,14 @@ encode/kernel port is still the main line:
   outputs, the boot-226 path) and sampler slot indices join the
   colour (green = sampler index >> 8). Boot 261 recompiles; boot 262
   tests whether sampled ID colours reach the screen at all.
+- Boot 261 (`8330843b`, compile boot, ID colours + bypass): compiles
+  saved to generation 412; diagnostic log at 216.334 s. No FATAL/OOM.
+  User powered off at 1346.319 s.
+- Boot 262 (`8330843b`, cache hit): still pitch black. Only three
+  working read-backs completed (241.732-243.860 s, all zero), one
+  `GPU READ refused: OutOfMemory` at 354.976 s; ID colours never
+  appeared, so either argument IDs read as zero, fragments discard,
+  or outputs/read-backs never land. Build `1ffe8b0f` makes every
+  texture read/sample return constant opaque green instead (tex
+  sends still execute), on the bypass path. Boot 263 recompiles;
+  boot 264 tests fragment execution end to end.
