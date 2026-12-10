@@ -1218,3 +1218,20 @@ encode/kernel port is still the main line:
   discard/kill handling (uses_kill predicates the FB write on
   the f0.1 sample mask) and the varying/payload setup that only
   the real shaders exercise.
+- Boot 283 (`b8156b30`, discard strip): strip removed 4 discards
+  (241.961 s), square inserted, pin fired, no abort, no EOT
+  errors. Fullscreen draws at 771.751 s; reads at 744-851 s zero;
+  DCP zero. Still black. Last line 972.778 s.
+- Boot 284 (`b8156b30`, cache hit): fullscreen draws at 244.154/
+  885.068 s; five completed reads zero; DCP zero throughout;
+  one GPU READ OOM refusal at 355.196 s (recovered). Powered off
+  at 981.848 s. Still black.
+- Small-variant hashes in 283 are identical to 281 despite the
+  strip, suggesting the drawing variants' discards were either
+  already dead or uses_discard stayed set there (clearing was
+  conditional on removals in that compile). Next build: square
+  store unconditional (no frag_coord condition) and
+  uses_discard=false unconditionally for fixed_frag. If that
+  shows green, fragments spawn and the FB write works; the
+  blocker is the condition and/or kill mask. If still black,
+  fragments never spawn or the write path differs by prog_data.
