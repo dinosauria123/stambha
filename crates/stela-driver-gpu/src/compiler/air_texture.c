@@ -418,9 +418,12 @@ read_texture_deref(const struct call *call)
 /* Diagnostic (Haswell bring-up): the heap slot a texture read indexes,
  * as a visible color (its bytes scaled to 0-1, alpha forced opaque), so a
  * boot shows whether argument-table IDs reach the shader and which slots
- * its sends use. Black with alpha 1 still reads as slot 0 by intent. */
+ * its sends use. Black with alpha 1 still reads as slot 0 by intent.
+ * The sampler's slot index, when `sampler` is passed, below its flag bits,
+ * is shown in green instead of in blue. */
 static nir_def *
-diagnostic_id_color(struct call *call, nir_deref_instr *deref)
+diagnostic_id_color(struct call *call, nir_deref_instr *deref,
+                    nir_deref_instr *sampler)
 {
    static bool logged;
    if (!deref || deref->deref_type != nir_deref_type_array)
@@ -435,8 +438,17 @@ diagnostic_id_color(struct call *call, nir_deref_instr *deref)
       idx = nir_u2u32(b, idx);
    nir_def *channels[4];
    for (unsigned i = 0; i < 4; i++) {
-      nir_def *byte = i == 3 ? nir_imm_int(b, 0xff) :
-                               nir_iand_imm(b, nir_ushr_imm(b, idx, i * 8), 0xff);
+      nir_def *byte;
+      if (i == 1 && sampler && sampler->deref_type == nir_deref_type_array) {
+         nir_def *sidx = sampler->arr.index.ssa;
+         if (sidx->bit_size != 32)
+            sidx = nir_u2u32(b, sidx);
+         byte = nir_iand_imm(b, nir_ushr_imm(b, sidx, 8), 0xff);
+      } else if (i == 3) {
+         byte = nir_imm_int(b, 0xff);
+      } else {
+         byte = nir_iand_imm(b, nir_ushr_imm(b, idx, i * 8), 0xff);
+      }
       channels[i] = nir_fmul_imm(b, nir_u2f32(b, byte), 1.0f / 255.0f);
    }
    return nir_vec(b, channels, 4);
@@ -1127,7 +1139,7 @@ sample(struct call *call, enum operation op, nir_def **result)
    /* Diagnostic: show the heap slot this sample indexes, not its texel. */
    if (!compare && !call->texture->depth &&
        base_type(call->texture) == GLSL_TYPE_FLOAT) {
-      nir_def *color = diagnostic_id_color(call, t.texture);
+      nir_def *color = diagnostic_id_color(call, t.texture, t.sampler);
       if (color)
          value = color;
    }
@@ -1533,7 +1545,7 @@ read_texel(struct call *call, nir_def **result)
    }
    /* Diagnostic: show the heap slot this read indexes, not its texel. */
    if (!texture->depth && base_type(texture) == GLSL_TYPE_FLOAT) {
-      nir_def *color = diagnostic_id_color(call, deref);
+      nir_def *color = diagnostic_id_color(call, deref, NULL);
       if (color)
          value = color;
    }

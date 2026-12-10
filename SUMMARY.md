@@ -967,3 +967,15 @@ encode/kernel port is still the main line:
   Non-black scanout then proves argument IDs reach shaders and draws
   land; all-zero proves IDs read as zero or fragments never write.
   Boot 259 recompiles; boot 260 is the test.
+- Boot 259 (`0387720f`, compile boot, ID-colour diagnostic): compiles
+  saved to generation 348; diagnostic log at 230.899 s. Working
+  read-backs (759.861-762.681 s) all zero; user powered off at
+  774.500 s. No FATAL/OOM.
+- Boot 260 (`0387720f`, cache hit): still pitch black. Working reads
+  completed at 235.505-239.626 s (serials 5-12), all zero; later reads
+  stuck pending despite the give-up. One `GPU READ refused:
+  OutOfMemory` at 388.558 s. User powered off at 552.546 s.
+- Build `8330843b`: the HASWELL bypass is back on (framebuffer
+  outputs, the boot-226 path) and sampler slot indices join the
+  colour (green = sampler index >> 8). Boot 261 recompiles; boot 262
+  tests whether sampled ID colours reach the screen at all.
