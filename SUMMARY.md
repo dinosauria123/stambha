@@ -1031,3 +1031,13 @@ encode/kernel port is still the main line:
   always null for attachments — the last fetch path that returned
   zero in every mode. Constant-green diagnostic stays. Boot 266
   recompiles; boot 267 tests.
+- Boot 266 (`65665b5a`, compile boot, storage fetch + green): compiles
+  saved to generation 467; diagnostic first translated at 640.757 s.
+  Storage descriptors exhausted at 360.935 s (111/112, Managed texture
+  refusals, recovered). Screen black to 1012.483 s (user check).
+- Boot 267 (`65665b5a`, cache hit): first WindowServer crashed at
+  215.338 s, second opened 225.817 s. Draws timed at 240.443 s (tile)
+  and 260.450 s (fullscreen); green never appeared. Sampled
+  descriptors exhausted at 633.996 s (79/80) with a refusal cascade
+  (WindowServer crash 637.909 s). User powered off at 748.930 s.
+  Attachment-fetch-through-storage did not change the outcome.
