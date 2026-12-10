@@ -1121,3 +1121,15 @@ encode/kernel port is still the main line:
   square and constant-green diagnostics unchanged. Boot 274
   recompiles (validator errors must vanish from its dumps);
   boot 275 tests whether the square (or green) reaches the screen.
+- Boot 274 (`1c8a2925`, EOT pin): all pipeline-store hits (12+7+2+3+2,
+  misses=0, generation 114 unchanged) — the store key does not include
+  the ELK binary, so nothing recompiled and the EOT pin was not
+  exercised (no dumps, hence also no validator errors). Fullscreen
+  draw at 238.807 s; two completed working reads (242.350/243.659 s)
+  zero. Still black; last line 299.310 s.
+- Boot 275 (`1c8a2925`, cache hit): same, all hits; tile draw at
+  228.090 s; two completed reads (242.656/244.781 s) zero; Language
+  Chooser at 309.549 s; user powered off at 454.717 s. Still black.
+- The pipeline store was renamed aside (`pipeline.bin.pre274-*`)
+  and a blank 64 MiB store recreated, forcing full retranslation
+  with the EOT pin active. Boot 276 recompiles; boot 277 tests.
