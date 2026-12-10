@@ -1152,3 +1152,23 @@ encode/kernel port is still the main line:
   not invalidate it). Boot 278 should show the gradient from
   ~240 s if the downstream path still works; boot 279 confirms
   from the cache.
+- Boot 278 (`a5e023f9`, supposed gradient build): still black, and
+  the log proves the gradient never ran — no "gradient fallback
+  active", no EOT pin log, real bodies compiled (16608-instr
+  variants), hashes identical to boots 272/276/277, EOT errors
+  persist, DCP surfaces nonzero=0/256, scanout zero. Last line
+  980.715 s, no power-button line captured.
+- Root cause found: `cargo xtask dist` was reusing the previous
+  stela-mesa build artifacts after Mesa-only changes, so patches
+  0108/0109 (and possibly 0107) never reached the EFI even though
+  `libstela-nvk.a` contained them (verified by marker strings:
+  absent in stela.efi before the forced relink, present after).
+  Boots 274-278 therefore never tested the EOT pin or the
+  gradient. After any Mesa-only change, delete
+  `target/boot/.../build/stela-mesa-*` and `deps/libstela_mesa*`,
+  touch the archives, dist, and grep the EFI for a marker string
+  from the patch before deploying.
+- Build `5674a620`: same sources as `a5e023f9` (gradient on, EOT
+  pin + log, green square) but force-relinked; marker strings
+  verified in stela.efi. Store reset again (pre278 rename).
+  Boot 279 is the first true gradient test on the current loader.
