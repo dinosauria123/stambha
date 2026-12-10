@@ -1252,3 +1252,21 @@ encode/kernel port is still the main line:
   square, discard strip and EOT pin. This tests the trivial
   register allocator itself, which Stela added for fixed_frag
   and which skips the scheduler path's flag/EOT handling.
+- Boot 287 (`50c77c37`, scheduler allocator, compile boot):
+  scheduler path confirmed ("register allocation" log, dumps
+  "scheduled with mode top-down"), square inserted, discard
+  strip removed 4, zero EOT errors, no abort. Long compiles
+  (89 s / 72 s for the big variants). Fullscreen draws at
+  547.659/1189.664 s; reads at 552.589/600.439/1233.185 s zero;
+  DCP zero throughout. Last line 1381.577 s. Still black.
+- Boot 288 (`50c77c37`, cache hit): fullscreen draws at
+  275.161 s; reads at 237.530/238.650 s zero; DCP zero.
+  Powered off at 571.099 s. Still black.
+- The trivial allocator is exonerated. Next diagnostic: an
+  unconditional green store at the very end of fixed_frag
+  (no frag_coord condition, no early return/lower_returns),
+  with uses_discard forced off and the end-store overwriting
+  whatever the body wrote. Trivial allocator restored for
+  compile speed. If green shows, fragments spawn and FB
+  writes work for the real prog_data; if still black, they
+  do not.
