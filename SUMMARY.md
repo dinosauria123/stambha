@@ -1292,3 +1292,14 @@ encode/kernel port is still the main line:
   prog_data either never spawn or their FB writes never land.
   Next: compare hasvk PS/SF state emission against prog_data
   (inputs, barycentrics, dispatch regs) for real vs gradient.
+- Boot 291 (`5b690d98`, progdata dump, compile boot): prog_data
+  for the real variants looks sane (varying_inputs 0/1/6,
+  dispatch8 only, kill=0 after the strip, depthmode=0,
+  barycentric perspective-pixel for the big variants,
+  grfstart 2/4/6, colorout bitmask nonzero). Fullscreen draws
+  at 540.120/710.341 s; reads at 708.523-716.578 s (surfaces
+  12/13) zero. Boot ran to 1490.634 s. Still black.
+- Next: log the packed 3DSTATE_PS/WM fields and binding-table
+  head entries hasvk actually emits/records for the real
+  pipelines, to compare against prog_data (kernel pointers,
+  dispatch enables, attribute enable, RT binding entry).
