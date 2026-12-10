@@ -1235,3 +1235,20 @@ encode/kernel port is still the main line:
   shows green, fragments spawn and the FB write works; the
   blocker is the condition and/or kill mask. If still black,
   fragments never spawn or the write path differs by prog_data.
+- Boot 285 (`8b2ff74b`, unconditional square + forced
+  uses_discard=false): first fixed_frag compiles succeeded
+  (19/21/24-instr dumps, no EOT errors), then host fault
+  `vector=14 ... image+0x2f95979` at 257.458 s,
+  `STAMBHA STOPPED` 259.713 s (backlight off). No draws, no
+  scanout. User powered off at 1459.771 s.
+- Boot 286 (`8b2ff74b`, store hits from 285): same fault at
+  229.077 s after the first exec, STOPPED 230.595 s,
+  backlight off; user powered off at 430.772 s. The first
+  compiled variant that boot had no DATA0 output (square not
+  inserted) and its hash matched the pre-v4 binary.
+- v4 is reverted. Next experiment from the stable v3 baseline
+  (boots 283/284, no fault): force the scheduler allocator for
+  fixed_frag (trivial_fits=false), keeping the conditional
+  square, discard strip and EOT pin. This tests the trivial
+  register allocator itself, which Stela added for fixed_frag
+  and which skips the scheduler path's flag/EOT handling.
