@@ -990,3 +990,13 @@ encode/kernel port is still the main line:
   texture read/sample return constant opaque green instead (tex
   sends still execute), on the bypass path. Boot 263 recompiles;
   boot 264 tests fragment execution end to end.
+- Boot 263 (`1ffe8b0f`, compile boot, constant green): ID-colour cache
+  pipelines drew at 236.456/246.460 s; the green diagnostic first
+  translated at 595.504 s, after which draws were skipped pending
+  compiles (skipped_draws=138 at 649.569 s). Working reads at
+  244.957-247.089 s and 592.410 s all zero. User powered off at
+  656.273 s.
+- Boot 264 (`1ffe8b0f`, cache hit): fullscreen draw window ending
+  244.983 s, scanout completes only at 235.939/237.067 s (before it);
+  user powered off at 262.138 s — too early to judge the green.
+  Boot 265 (same loader) should wait the full 10 minutes.
