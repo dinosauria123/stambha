@@ -1270,3 +1270,25 @@ encode/kernel port is still the main line:
   compile speed. If green shows, fragments spawn and FB
   writes work for the real prog_data; if still black, they
   do not.
+- Boot 289 (`73380731`, v5 end-store, compile boot): end-store
+  inserted, pin fired (vgrf=0 -> g124), discard strip active,
+  no fault, zero EOT errors. Several small variants collapse
+  to one identical 7-instruction binary (body DCE'd by the
+  end-store overwrite); most hashes differ from boot 283, one
+  (57-instr 2e8f60b9) is unchanged. Fullscreen draws at
+  539.559/709.928 s, but ZERO completed scanout reads all boot
+  and DCP nonzero=0/256 at 709.928/769.931 s. Powered off at
+  1044.129 s. Still black.
+- Boot 290 (`73380731`, cache hit): store hits (end-store
+  blobs from 289); fullscreen draws at 244.274/334.508 s;
+  completed reads at 244.216/245.323/246.514 s zero, then the
+  scanout stall again (no completes after 246 s); DCP zero.
+  Storage descriptors exhausted at 250.723 s. Powered off at
+  391.797 s. Still black.
+- The scanout stall (completions stop after the first burst
+  in real-shader boots) confounds screen observation, but
+  DCP zero after draws (encode path worked in boot 279) says
+  the working image really is zero. Fragments of the real
+  prog_data either never spawn or their FB writes never land.
+  Next: compare hasvk PS/SF state emission against prog_data
+  (inputs, barycentrics, dispatch regs) for real vs gradient.
