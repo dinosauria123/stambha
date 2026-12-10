@@ -1303,3 +1303,17 @@ encode/kernel port is still the main line:
   head entries hasvk actually emits/records for the real
   pipelines, to compare against prog_data (kernel pointers,
   dispatch enables, attribute enable, RT binding entry).
+- Boot 292 (`84c4b208`, PS/WM/BT state dump): PSSTATE sane
+  (ksp0 offsets 0x28400-0x80000, disp8=1, attr=1, grfstart
+  4/6; SamplerCount=0 on all varying pipelines including the
+  btcount=115 one), WMSTATE barymode matches progdata,
+  BTHEAD captured only btcount=115 draws (RT entry set=255
+  idx=0). Fullscreen draws at 555.073 s; reads at
+  651.277-1006.463 s zero. Still black. Boot ran to 1487.866 s.
+- The end-store may miss the exit block for some variants
+  (one 57-instr variant's hash is unchanged across v2/v3/v5;
+  that variant also has no DATA0 output). Next build: entry
+  unconditional store with lower_returns (v4-style) but with
+  uses_discard clearing conditional again (v3-style), plus
+  the end-store kept. This isolates whether the v4 host
+  fault came from the forced clear or from lower_returns.
