@@ -1008,3 +1008,13 @@ encode/kernel port is still the main line:
   at 790.107 s (`image+0x32fb885`, `rax=0`, `cr2=0x198`) stopped the
   engine (`STAMBHA STOPPED` 791.556 s, device lost 801.091 s) — the
   ~9-minute backlight-off blackout.
+- Boot 265 (`1ffe8b0f`, cache hit, constant green + bypass): still
+  pitch black. Draws execute (tile at 214.905 s, fullscreen at
+  315.167 s among 291 submits) and `GPU EXTENDED` shows encode
+  dispatches stamped/copied per surface, but every working read-back
+  (232.718-234.944 s, 363.398 s serial 2026) is zero and planes stay
+  zero. Descriptor OOMs at 306.536 s (storage 103/112) and 720.029 s
+  (sampled 79/80). Host fault at 790.107 s (`image+0x32fb885`,
+  `rax=0`, `cr2=0x198`), `STAMBHA STOPPED` 791.556 s, device lost
+  801.091 s — the user's ~9-minute backlight-off. `stamped` in
+  GPU EXTENDED is host dispatch accounting, not proof fragments ran.
