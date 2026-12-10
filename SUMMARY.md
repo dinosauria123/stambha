@@ -1133,3 +1133,22 @@ encode/kernel port is still the main line:
 - The pipeline store was renamed aside (`pipeline.bin.pre274-*`)
   and a blank 64 MiB store recreated, forcing full retranslation
   with the EOT pin active. Boot 276 recompiles; boot 277 tests.
+- Boot 276 (`1c8a2925`, fresh store, EOT pin): full recompile (10
+  fixed_frag dumps, saved generations 1+). EOT validator errors
+  persist (6) and dump hashes are identical to boot 272's
+  pre-pin binaries (e.g. c3afe0f1..), so the pin did not change
+  these allocations; the visible RT send still sources from g14.
+  Fullscreen draws at 771.481 s; completed reads (726-731 s and
+  851.936 s) zero. User powered off at 1026.127 s. Still black.
+- Boot 277 (`1c8a2925`): store read back as empty again
+  (`stored=0`), so it recompiled identically (12 dumps, same
+  hashes, 8 EOT errors, one `GPU READ refused: OutOfMemory` at
+  790.762 s). Fullscreen draws at 537.282/767.609 s; reads at
+  726.534/727.670/877.909 s zero. Powered off at 1031.346 s.
+- Build `a5e023f9`: whole-shader gradient fallback back on (the
+  boot-226 test) on the current bypass loader, plus a one-line
+  diagnostic in the trivial allocator reporting why the EOT pin
+  does or does not fire. Store reset again (ELK-only changes do
+  not invalidate it). Boot 278 should show the gradient from
+  ~240 s if the downstream path still works; boot 279 confirms
+  from the cache.
