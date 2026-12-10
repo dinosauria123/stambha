@@ -1000,3 +1000,11 @@ encode/kernel port is still the main line:
   244.983 s, scanout completes only at 235.939/237.067 s (before it);
   user powered off at 262.138 s — too early to judge the green.
   Boot 265 (same loader) should wait the full 10 minutes.
+- Boot 265 (`1ffe8b0f`, cache hit, constant green): fullscreen draw
+  timed at 315.167 s (1 draw among 291 submits) and tile draws at
+  214.905 s, but working reads at 363.398 s (serial 2026) and earlier
+  all zero — constant green never appeared. Descriptor OOMs grew
+  (storage 306.536 s, sampled 79/80 at 720.029 s). A new host fault
+  at 790.107 s (`image+0x32fb885`, `rax=0`, `cr2=0x198`) stopped the
+  engine (`STAMBHA STOPPED` 791.556 s, device lost 801.091 s) — the
+  ~9-minute backlight-off blackout.
