@@ -1018,3 +1018,16 @@ encode/kernel port is still the main line:
   `rax=0`, `cr2=0x198`), `STAMBHA STOPPED` 791.556 s, device lost
   801.091 s — the user's ~9-minute backlight-off. `stamped` in
   GPU EXTENDED is host dispatch accounting, not proof fragments ran.
+- Boot 265 (`1ffe8b0f`, cache hit, constant green + bypass): still
+  pitch black. Draws at 214.905 s (tile) and 315.167 s (fullscreen)
+  executed but working reads at 363.398 s stayed zero; descriptor
+  OOMs at 306.536 s and 720.029 s; host fault at 790.107 s
+  (`image+0x32fb885`, `rax=0`, `cr2=0x198`) — the ~9-minute
+  backlight-off. `stamped` in GPU EXTENDED is host dispatch
+  accounting, not proof fragments ran.
+- Build `65665b5a`: storage attachments back on (bypass off again)
+  and attachment fetches (load_plane/tile_load) go through the
+  storage image instead of the sampled view whose descriptor is
+  always null for attachments — the last fetch path that returned
+  zero in every mode. Constant-green diagnostic stays. Boot 266
+  recompiles; boot 267 tests.
