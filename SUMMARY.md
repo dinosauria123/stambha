@@ -1041,3 +1041,12 @@ encode/kernel port is still the main line:
   descriptors exhausted at 633.996 s (79/80) with a refusal cascade
   (WindowServer crash 637.909 s). User powered off at 748.930 s.
   Attachment-fetch-through-storage did not change the outcome.
+- Boot 258 large-variant sends analysed host-side: DC oword reads with
+  bti 245-248 are gfx7 scratch/uniform-pull encodings (scratch uses
+  MRF headers, pull surf_index from ubo_range->block), not binding
+  table overflow. Argument reads land on Surface 194 at the right
+  ArgumentTable offsets; RT writes present; no sampler sends in the
+  large fixed variant (texel-fetch DC reads at sane BTIs 56/76/77,
+  121/122). URB/varying setup and native sampler creation are
+  upstream-standard. No smoking gun in dumps; runtime values remain
+  the suspect but are invisible without GPU tracing.
