@@ -1172,3 +1172,19 @@ encode/kernel port is still the main line:
   pin + log, green square) but force-relinked; marker strings
   verified in stela.efi. Store reset again (pre278 rename).
   Boot 279 is the first true gradient test on the current loader.
+- Boot 279 (`5674a620`, true gradient build): GRADIENT VISIBLE.
+  "ELK FS gradient fallback active" at 225.791 s, trivial 13/112,
+  EOT pin fired (opcode=90 vgrf=5 size=4 reg=124 seq=13), zero
+  EOT validator errors, scanout nonblack=66048/66048 with the
+  gradient's bottom-left first pixel, DCP nonzero=255/256,
+  presents flowing. The whole downstream path (vertex, raster,
+  framebuffer RT, working-image read-back, scanout) works on the
+  current bypass loader. User powered off after seeing it
+  (last line 369.133 s); no FATAL/OOM.
+- Build `a1b594e0`: real shaders back on (gradient off), green
+  square early-out with an insertion log, EOT pin retained.
+  Force-relinked with marker verification (green-square and pin
+  strings present in the EFI, gradient/magenta dead-stripped).
+  Store reset again. Boot 280 recompiles the real shaders;
+  boot 281 is the test: green square top-left (or constant-green
+  textures) from ~240 s if fragments execute at all.
