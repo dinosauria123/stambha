@@ -1188,3 +1188,17 @@ encode/kernel port is still the main line:
   Store reset again. Boot 280 recompiles the real shaders;
   boot 281 is the test: green square top-left (or constant-green
   textures) from ~240 s if fragments execute at all.
+- Boot 280 (`a1b594e0`, real shaders + green square + EOT pin,
+  force-relinked): first fixed_frag compile inserted the square
+  and pinned EOT (vgrf=14 -> g124, zero validator errors), then
+  `STAMBHA FATAL Mesa aborted` at 234.467 s. Cause:
+  `fs_nir_emit_jump` marks `nir_jump_return` UNREACHABLE — the
+  raw early return aborts the ELK visitor. (This also means the
+  green square could never have worked as written; boots 272/273
+  must have run a stale binary without it.) User powered off at
+  300.787 s, screen black from the ~234 s stop.
+- Build `b46b97f2`: `nir_lower_returns` runs right after the
+  green-square insertion (patch `0111`); marker strings verified
+  in the EFI (v2 square log, pin log; gradient dead-stripped).
+  Store reset again. Boot 281 recompiles; boot 282 tests:
+  green square top-left from ~240 s if fragments execute.
