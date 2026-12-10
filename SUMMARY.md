@@ -1202,3 +1202,19 @@ encode/kernel port is still the main line:
   in the EFI (v2 square log, pin log; gradient dead-stripped).
   Store reset again. Boot 281 recompiles; boot 282 tests:
   green square top-left from ~240 s if fragments execute.
+- Boot 281 (`b46b97f2`, compile boot, lower_returns fix): no abort.
+  Green square inserted (222.232 s), EOT pin fired (vgrf=14 ->
+  g124), zero validator errors, constant-green diagnostic active.
+  Fullscreen draws at 527.972 s; completed working reads at
+  516.598/654.479 s zero; DCP nonzero=0/256 throughout. User
+  powered off at 716.129 s. Still black.
+- Boot 282 (`b46b97f2`, cache hit): fullscreen draw at 244.266 s;
+  six completed reads (239-513 s) all zero; DCP zero throughout.
+  No FATAL/OOM. Still black.
+- With the EOT pin correct, the square inserted, texture reads
+  forced green and residency forced, real fragments still output
+  nothing, while the whole-shader gradient (no inputs, no
+  discard) displays fully (boot 279). Remaining difference:
+  discard/kill handling (uses_kill predicates the FB write on
+  the f0.1 sample mask) and the varying/payload setup that only
+  the real shaders exercise.
