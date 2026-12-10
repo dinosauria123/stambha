@@ -751,10 +751,9 @@ pub fn storage_attachments(
     // framebuffer outputs do reach it (boot 226). Fragment outputs go to
     // the framebuffer and blend in the blend unit; [[color(n)]] reads
     // then read as zero, as a missing attachment does in Metal.
-    // (Bypass disabled again: boots 261-265 with it on stayed black too,
-    // and attachment fetches reading zero in both modes is now the prime
-    // suspect — storage fetches through the typed surface are restored
-    // in the compiler instead.)
+    if capabilities.architecture == "HASWELL" {
+        return Ok(attachments);
+    }
     // Attachments rendering through their raw texels are written as storage
     // whether or not the function reads them.
     let raw = targets

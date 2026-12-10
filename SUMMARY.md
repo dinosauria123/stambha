@@ -1084,3 +1084,19 @@ encode/kernel port is still the main line:
   display remains black while the system runs stably to Language
   Chooser. Next step would need GPU-side tracing (aub/command dump)
   rather than more boot cycles.
+- Boot 266 (`65665b5a`, compile boot, storage fetch): diagnostic at
+  640.757 s; storage descriptors exhausted at 360.935 s (111/112);
+  user powered off at 1012.483 s. Still black.
+- Boot 267 (`65665b5a`, cache hit): first WindowServer crashed at
+  215.338 s; draws at 240.443/260.450 s; sampled descriptors exhausted
+  at 633.996 s (79/80) with a refusal cascade. User powered off at
+  748.930 s. Still black.
+- Boot 268/269 (`3f3da29e`, residency forcing): cache hits only, no
+  retranslation (diagnostic log absent), still black.
+- Boot 270 (`3f3da29e`, full recompile after store reset): diagnostic
+  from 226.292 s; fullscreen draws at 829.582 s; still black to
+  1357.742 s. Boot 271 (cache): black to ~880 s.
+- Build `f6e3a49e`: bypass back on, and ELK inserts a green-square
+  early-out at fixed_frag entry (Mesa patch `0107`) — if fragments
+  execute at all, a green square top-left must appear. Boot 272
+  recompiles; boot 273 tests.
