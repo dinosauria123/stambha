@@ -1057,3 +1057,14 @@ encode/kernel port is still the main line:
   (resident) in `resident()`, so a sparse miss code from a failing
   tex send cannot discard fragments after the colour replacement.
   Boot 268 recompiles; boot 269 tests.
+- Boot 268 (`3f3da29e`, cache hit): no retranslation happened (no
+  diagnostic log line), so the residency forcing was untested;
+  storage descriptors exhausted at 249.034 s (111/112). User powered
+  off at 553.920 s.
+- Boot 269 (`3f3da29e`, cache hit): draws at 243.196/333.754 s, still
+  black; one read-back OOM refusal at 325.454 s. User powered off at
+  426.382 s.
+- The pipeline store was renamed aside (`pipeline.bin.pre269-*`) and a
+  blank 64 MiB store recreated, forcing full retranslation with the
+  residency forcing active. Boot 270 recompiles (long); boot 271 is
+  the green test.
