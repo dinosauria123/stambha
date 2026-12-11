@@ -31,12 +31,10 @@ if grep -rIl "$old_prefix" .tools/gpu >/dev/null 2>&1; then
     done < <(grep -rIl "$old_prefix" .tools/gpu)
 fi
 
-# Mesa's recorded configuration names /tmp/stela-libdrm-src.  A reboot or
-# tmp cleanup removes that symlink while the configuration stays valid, and
-# the build then fails to find xf86drm.h in bindgen.  Recreate it.
-libdrm_link=/tmp/stela-libdrm-src
-rm -rf "$libdrm_link"
-ln -s "$PWD/third_party/libdrm" "$libdrm_link"
+# Mesa's recorded configuration names a checkout-specific ASCII alias for
+# the vendored libdrm headers; `cargo xtask gpu nvk` recreates it on every
+# setup, including when it reuses a cached configuration (the temp directory
+# may have been cleaned since it was made), so nothing to repair here.
 
 echo "== GPU build: nouveau + intel_hasvk + amd =="
 cargo xtask gpu nvk --jobs 8

@@ -518,11 +518,26 @@ impl Choice {
 
     /// Every driver of `drivers`, or without the host tools those that need
     /// none: the reason each is left out is printed once. A release build
-    /// fails instead when one left out is [`Driver::released`].
+    /// fails instead when one left out is [`Driver::released`]. An opt-in
+    /// driver is included when `enabled` accepts it.
     fn of(
         drivers: &[&'static Driver],
         tools: std::result::Result<super::clc::Tools, String>,
         release: bool,
+    ) -> Result<Self> {
+        Self::of_with(drivers, tools, release, |driver| {
+            std::env::var_os(format!("STELA_VULKAN_{}", driver.name.to_uppercase())).is_some()
+        })
+    }
+
+    /// [`Self::of`], with the opt-in choice given explicitly instead of read
+    /// from the environment: tests use this so they never change the
+    /// process environment other tests read.
+    fn of_with(
+        drivers: &[&'static Driver],
+        tools: std::result::Result<super::clc::Tools, String>,
+        release: bool,
+        enabled: impl Fn(&Driver) -> bool,
     ) -> Result<Self> {
         let tools = match tools {
             Ok(tools) => Some(tools),
@@ -552,11 +567,7 @@ impl Choice {
             .iter()
             .copied()
             .filter(|driver| tools.is_some() || !driver.host_tools)
-            .filter(|driver| {
-                !driver.opt_in
-                    || std::env::var_os(format!("STELA_VULKAN_{}", driver.name.to_uppercase()))
-                        .is_some()
-            })
+            .filter(|driver| !driver.opt_in || enabled(driver))
             .collect();
         Ok(Self { drivers, tools })
     }
@@ -663,12 +674,28 @@ fn configured(
 
 /// The ASCII path to the vendored libdrm headers: pkgconf escapes
 /// non-ASCII path bytes as `\xx`, which Meson cannot decode, so the
-/// headers are reached through a symlink in the temp directory.
+/// headers are reached through an ASCII symlink in the temp directory.
 /// (Re)created on every setup, including cached-configuration returns:
 /// the temp directory may have been cleaned since it was made.
+/// The alias this checkout reaches the vendored libdrm headers through.
+///
+/// pkgconf escapes non-ASCII path bytes as `\xx`, which Meson cannot
+/// decode, so the headers are reached through an ASCII symlink in the temp
+/// directory. The name is specific to this checkout, so concurrent builds
+/// of two checkouts cannot replace each other's target.
+fn libdrm_alias() -> String {
+    // FNV-1a over the checkout's path.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in tools::root().as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("stela-libdrm-src-{:08x}", (hash ^ (hash >> 32)) as u32)
+}
+
 fn ensure_libdrm_link() -> Result<PathBuf> {
     let libdrm = third_party("libdrm");
-    let linked = std::env::temp_dir().join("stela-libdrm-src");
+    let linked = std::env::temp_dir().join(libdrm_alias());
     #[cfg(unix)]
     {
         if linked.is_symlink() || linked.is_file() {
@@ -692,7 +719,9 @@ fn setup(
     let packages = directory.join("pkgconfig");
     let machine = directory.join("machine.ini");
     let description = sysroot.machine_file(toolchain, &packages)?;
-    let record = choice.record();
+    // The alias is part of the configuration record, so a change (or a
+    // checkout move) reconfigures Mesa and rewrites the .pc files.
+    let record = format!("{}\nlibdrm_alias {}\n", choice.record(), libdrm_alias());
     let linked = ensure_libdrm_link()?;
     if configured(directory, build, &sysroot.libc(), &description, &record) {
         return Ok(());
@@ -1595,15 +1624,12 @@ mod tests {
             programs: vec!["/build/mesa_clc".into(), "/build/vtn_bindgen2".into()],
             glslang: ("/usr/bin/glslangValidator".into(), "16.2.0".to_owned()),
         };
-        // SAFETY: these variables are only read by Choice::of during the
-        // selection below; the other tests setting them use the same
-        // values, and tests that must not see them construct choices from
-        // the tools-missing path, which env does not affect.
-        unsafe {
-            std::env::set_var("STELA_VULKAN_INTEL", "1");
-            std::env::set_var("STELA_VULKAN_AMD", "1");
-        }
-        let with = Choice::new(Ok(tools), false).unwrap();
+        // The opt-in choice is given explicitly, so this test never
+        // changes the process environment other tests read.
+        let with = Choice::of_with(&DRIVERS, Ok(tools), false, |driver| {
+            matches!(driver.name, "intel" | "amd")
+        })
+        .unwrap();
         assert_eq!(
             with.drivers
                 .iter()
@@ -1659,11 +1685,6 @@ mod tests {
         }
         assert!(!with.linked_whole("src/intel/vulkan/libvulkan_intel.so.p/anv_gem.c.o"));
         assert!(!with.linked_whole("src/amd/compiler/libaco.a.p/aco_ir.cpp.o"));
-        // SAFETY: see the set_var above; restore the unset state.
-        unsafe {
-            std::env::remove_var("STELA_VULKAN_INTEL");
-            std::env::remove_var("STELA_VULKAN_AMD");
-        }
     }
 
     /// A release build without the host tools fails, naming the driver its
@@ -1720,17 +1741,15 @@ mod tests {
             error.contains("define no anv_icdGetInstanceProcAddr"),
             "{error}"
         );
-        // SAFETY: see the_drivers_follow_the_host_tools; same values.
-        unsafe {
-            std::env::set_var("STELA_VULKAN_INTEL", "1");
-            std::env::set_var("STELA_VULKAN_AMD", "1");
-        }
-        let choice = Choice::new(
+        // See the_drivers_follow_the_host_tools: explicit opt-in, no env.
+        let choice = Choice::of_with(
+            &DRIVERS,
             Ok(super::super::clc::Tools {
                 programs: Vec::new(),
                 glslang: ("glslangValidator".into(), "16.2.0".to_owned()),
             }),
             false,
+            |driver| matches!(driver.name, "intel" | "amd"),
         )
         .unwrap();
         let object = Path::new("/o/src_intel_vulkan_libanv_common_a_p_anv_instance_c_o.o");
@@ -1747,11 +1766,6 @@ mod tests {
                 .owner_of_object(Path::new("/o/stela_anv_nir_options.o"))
                 .is_none()
         );
-        // SAFETY: see the_drivers_follow_the_host_tools; restore unset.
-        unsafe {
-            std::env::remove_var("STELA_VULKAN_INTEL");
-            std::env::remove_var("STELA_VULKAN_AMD");
-        }
     }
 
     /// Mesa is configured again when its Meson arguments, its machine or
