@@ -1397,3 +1397,12 @@ encode/kernel port is still the main line:
 - Next: dump all state blocks (PS/WM/CLIP/SF/SBE/BTP) from the
   cmd batch right after the bind-time copy, once, for the
   btcount=3 fullscreen pipeline; plus STATE_BASE_ADDRESS.
+- Boot 302 (`acf53677`, bind-state dump): SBA dwords sane
+  (surface base 0x8000000, dynamic 0x4000000, instruction
+  0x14000000 — all matching execbuf BO offsets). BINDSTATE
+  never fired: its gate shared the EMITBATCH 3-limit, spent
+  on early btcount=2 binds at 248 s. Reads at 720-723 s zero
+  after fullscreen draws at 766.964 s window; powered off
+  at 836.856 s. Still black.
+- Fix: decouple the BINDSTATE gate from the EMITBATCH
+  counter; scan every bind until the btcount=3 pipeline.
