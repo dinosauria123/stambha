@@ -1227,6 +1227,20 @@ impl HeapLayout {
         if physical.identity.driver_id == DriverId::IntelOpenSourceMesa {
             let samplers = &mut layout.counts[HeapArray::Samplers.raw() as usize];
             *samplers = (*samplers).min(Self::ANV_MAX_SAMPLERS);
+            // hasvk on Haswell: no descriptor indexing and a binding table of
+            // 240 entries per stage, so the heap must fit it. Its update-
+            // after-bind limits still report a million images, which the
+            // layout pass cannot place. 238 leaves the two entries the set
+            // places before these arrays. Sampled images take 76: the
+            // language chooser held 52 to 67 at once. Storage images take
+            // 118: it held 93 live SHADER_WRITE views and a 10-level storage
+            // texture asks for one more view per level, while a 102-slot heap
+            // left it short. Samplers take 32: the window server and chooser
+            // used at most 26, and the 56 before it wasted slots storage
+            // needed. Texel buffers keep 6 each.
+            if !physical.features.descriptor_indexing {
+                layout.counts = [76, 118, 32, 6, 6];
+            }
         }
         layout
     }

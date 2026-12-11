@@ -38,8 +38,8 @@ use super::{
     vulkan::{
         DriverId, SampleCounts,
         backend::{
-            Backend, BufferAllocation, Descriptor, HeapUse, IdleStep, MemoryBlocks, Object,
-            Outside, PreparedImport, Requirements, unmet,
+            Backend, BufferAllocation, Descriptor, Emulations, HeapUse, IdleStep, MemoryBlocks,
+            Object, Outside, PreparedImport, Requirements, unmet,
         },
         command::{BufferImageCopy, Command, Subresource},
         object::{
@@ -49,7 +49,7 @@ use super::{
             PipelineCache, PipelineSource, QueryPool, QueryPoolInfo, Sampler, SamplerInfo,
             Semaphore, ShaderCode, SparseImageRequirements,
         },
-        physical::{PciBusInfo, PhysicalDevice},
+        physical::{Identity, PciBusInfo, PhysicalDevice},
     },
 };
 use alloc::{
@@ -105,6 +105,9 @@ pub struct Loader {
     /// Waits a moment, as the platform's waits do: a call outside the
     /// service's turn may wait for the boot processor.
     pub relax: fn(),
+    /// The driver presents a software device with no PCI function: the
+    /// backend matches it by driver id rather than by the GPU's PCI address.
+    pub software: bool,
 }
 
 /// A Vulkan driver linked into the image: its loader entry point and the
@@ -134,6 +137,8 @@ pub struct Driver {
     pub system_memory: Option<unsafe extern "C" fn()>,
     /// [`Loader::check_first_submission`].
     pub check_first_submission: bool,
+    /// [`Loader::software`].
+    pub software: bool,
 }
 
 impl Driver {
@@ -148,6 +153,7 @@ impl Driver {
             system_memory: self.system_memory,
             check_first_submission: self.check_first_submission,
             relax,
+            software: self.software,
         }
     }
 }
@@ -689,6 +695,17 @@ impl Executables {
             .collect()
     }
 
+    /// Whether the driver reports a compute stage of `pipeline` with no
+    /// code: dispatching it loses the device (`GPU FAULT ... code=0`).
+    fn compute_code_empty(&self, pipeline: vk::Pipeline) -> bool {
+        if !self.representations {
+            return false;
+        }
+        self.images(pipeline).iter().any(|image| {
+            image.stage.to_ascii_lowercase().contains("compute") && image.code.is_empty()
+        })
+    }
+
     /// The executable's internal representations, by name, with their
     /// bytes: the driver says each one's size, then fills buffers of them.
     /// None from a driver that cannot be asked ([`reads_representations`]).
@@ -895,9 +912,12 @@ impl NativeBackend {
         pci: PciBusInfo,
         exporter: Box<dyn MemoryExporter>,
         kernels: impl FnOnce(vk::PhysicalDevice) -> Result<InternalKernels>,
+        emulations: Emulations,
     ) -> Result<Self> {
+        (loader.log)("native backend: creating the Vulkan instance");
         // SAFETY: the caller's guarantee.
         let (entry, instance, messenger) = unsafe { Self::instance(&loader) }?;
+        (loader.log)("native backend: Vulkan instance created, selecting the device");
         // SAFETY: the instance was just created and nothing else uses it.
         let destroy_instance = |instance: &ash::Instance| unsafe {
             if let Some(messenger) = &messenger {
@@ -905,17 +925,18 @@ impl NativeBackend {
             }
             instance.destroy_instance(None);
         };
-        let selected = Self::select(&instance, pci, loader.log);
+        let selected = Self::select(&instance, pci, loader.log, loader.software);
+        (loader.log)("native backend: device selected");
         let Some((physical, extensions, snapshot, family)) = selected else {
             destroy_instance(&instance);
             return Err(Error::Unsupported("Vulkan device of the GPU"));
         };
-        if let Some(missing) = unmet(&snapshot).first() {
+        if let Some(missing) = unmet(&snapshot, emulations).first() {
             destroy_instance(&instance);
             return Err(Error::Unsupported(missing));
         }
 
-        let mut features = FeatureChain::new(&extensions, false);
+        let mut features = FeatureChain::new(&extensions, false, snapshot.identity.api_version);
         // SAFETY: `physical` came from this instance; the chain links only
         // structures of supported extensions.
         unsafe { instance.get_physical_device_features2(physical, &mut features.core) };
@@ -930,6 +951,7 @@ impl NativeBackend {
             .enabled_extension_names(&names);
         info.p_next = core::ptr::addr_of!(features.core).cast();
         // SAFETY: every name and chained structure outlives the call.
+        (loader.log)("native backend: creating the Vulkan device");
         let device = match unsafe { instance.create_device(physical, &info, None) } {
             Ok(device) => device,
             Err(error) => {
@@ -970,7 +992,9 @@ impl NativeBackend {
                 representations: reads_representations(snapshot.identity.driver_id),
             }),
         };
+        (loader.log)("native backend: Vulkan device created, compiling the internal kernels");
         let kernels = kernels(physical);
+        (loader.log)("native backend: internal kernels compiled, getting the queue");
         if let Some(note) = small_bar(&snapshot.memory) {
             (loader.log)(&note);
         }
@@ -1147,11 +1171,13 @@ impl NativeBackend {
     pub unsafe fn survey(
         loader: Loader,
         pci: PciBusInfo,
+        emulations: Emulations,
     ) -> Result<Option<(PhysicalDevice, Vec<&'static str>)>> {
         // SAFETY: the caller's guarantee.
         let (_entry, instance, messenger) = unsafe { Self::instance(&loader) }?;
-        let surveyed = Self::select(&instance, pci, loader.log).map(|(_, _, snapshot, _)| {
-            let missing = unmet(&snapshot);
+        let surveyed =
+            Self::select(&instance, pci, loader.log, loader.software).map(|(_, _, snapshot, _)| {
+            let missing = unmet(&snapshot, emulations);
             (snapshot, missing)
         });
         // SAFETY: nothing else uses the instance.
@@ -1167,10 +1193,24 @@ impl NativeBackend {
     /// The device at `pci` with a universal queue family, its supported
     /// extensions, its snapshot and the family. When none is, why each
     /// device the driver offers is not goes to `log`.
+    /// Whether a Vulkan physical device is the one this driver should open:
+    /// hardware drivers match the GPU's PCI function, while a software
+    /// driver has no PCI function and matches by its driver id.
+    fn serves(identity: &Identity, pci: PciBusInfo, software: bool) -> bool {
+        match (identity.driver_id == DriverId::MesaLlvmPipe, software) {
+            // A software device is opened only by the software stack, and a
+            // hardware device only by a hardware stack.
+            (true, true) => true,
+            (true, false) | (false, true) => false,
+            (false, false) => identity.pci_bus == Some(pci),
+        }
+    }
+
     fn select(
         instance: &ash::Instance,
         pci: PciBusInfo,
         log: fn(&str),
+        software: bool,
     ) -> Option<(vk::PhysicalDevice, Extensions, PhysicalDevice, u32)> {
         // SAFETY: the instance is valid.
         let devices = match unsafe { instance.enumerate_physical_devices() } {
@@ -1202,7 +1242,10 @@ impl NativeBackend {
                 ));
                 return None;
             };
-            if snapshot.identity.pci_bus != Some(pci) {
+            // A software driver has no PCI function to match: it is selected
+            // by its driver id when the stack declares one, and a hardware
+            // driver never takes the place of the GPU's own.
+            if !Self::serves(&snapshot.identity, pci, software) {
                 rejected.push(format!(
                     "Vulkan device {index}: at {:?}, not the GPU's {pci:?}",
                     snapshot.identity.pci_bus
@@ -2012,6 +2055,11 @@ impl NativeBackend {
     fn create_compute(&mut self, info: &ComputePipelineInfo) -> Result<vk::Pipeline> {
         if let Some(created) = self.deferred_creation(deferral::Wanted::Compute(info)) {
             let pipeline = created?;
+            if self.compute_code_empty(pipeline) {
+                // SAFETY: the pipeline was just created on this device.
+                unsafe { self.device.destroy_pipeline(pipeline, None) };
+                return Err(Error::Invalid("empty compute shader"));
+            }
             self.report_executables(pipeline);
             return Ok(pipeline);
         }
@@ -2033,6 +2081,11 @@ impl NativeBackend {
                 .map_err(|(_, error)| failure(error))
             })
         })?;
+        if self.compute_code_empty(pipeline) {
+            // SAFETY: the pipeline was just created on this device.
+            unsafe { self.device.destroy_pipeline(pipeline, None) };
+            return Err(Error::Invalid("empty compute shader"));
+        }
         deferral::note_created(info.source, (self.ticks)().wrapping_sub(started));
         self.report_executables(pipeline);
         Ok(pipeline)
@@ -2086,6 +2139,15 @@ impl NativeBackend {
         // the creation that used it returned.
         unsafe { self.store.adopt(&self.device, scratch, None, cost) };
         created
+    }
+
+    /// Whether a just-created compute pipeline has a stage the driver
+    /// reports with no code.
+    fn compute_code_empty(&self, pipeline: vk::Pipeline) -> bool {
+        self.fns
+            .executables
+            .as_ref()
+            .is_some_and(|executables| executables.compute_code_empty(pipeline))
     }
 
     /// Logs each of `pipeline`'s shaders that spills or runs past
@@ -2562,6 +2624,20 @@ impl NativeOutside {
                 Ok(memory)
             }
             Err(error) => {
+                // Some drivers (lavapipe among them) refuse a dma-buf import
+                // that also asks for device addresses. Retry without that
+                // flag before giving up on the whole import.
+                let mut retry = vk::MemoryAllocateInfo::default()
+                    .allocation_size(exported.bytes)
+                    .memory_type_index(index)
+                    .push_next(&mut from_fd);
+                match unsafe { self.device.allocate_memory(&retry, None) } {
+                    Ok(memory) => {
+                        self.import_type.store(index, Ordering::Release);
+                        return Ok(memory);
+                    }
+                    Err(_) => {}
+                }
                 self.exporter.close(*exported);
                 self.import_type.store(u32::MAX, Ordering::Release);
                 Err(failure(error))

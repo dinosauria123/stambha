@@ -806,7 +806,17 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 let texture = color.view.texture;
                 let viewed = viewed && !self.reads_attachment_through_copy(texture)?;
                 if viewed {
-                    plan.inputs.textures[index] = self.attachment_storage(texture, view)?;
+                    // Stela: a storage descriptor per color attachment per
+                    // pass filled the heap (91 live when the Language
+                    // Chooser opened), and the 240-entry binding table caps
+                    // it: storage cannot grow without starving sampled
+                    // images or samplers. The compositor creates a view for
+                    // every render target whether or not a fragment function
+                    // fetches it, so bind the null descriptor: a function
+                    // that reads [[color(n)]] sees zero, and one that does
+                    // not loses nothing. The averaged-attachment and
+                    // fragment-test copies below keep their own views.
+                    plan.inputs.textures[index] = ResourceId::NULL;
                 } else if crate::metal::resource::raw_texel_bytes_format(format).is_some() {
                     let copy = self.color_copy(texture, view)?;
                     plan.inputs.textures[index] = copy.id;
@@ -2224,11 +2234,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         // Nothing outstanding can have completed, and this runs on every pump
         // of the boot processor: asking would enter the driver for nothing.
-        // What a bounded retirement left is destroyed now.
+        // Retire now what a bounded retirement left, and the descriptor
+        // releases a commit would otherwise give back only on the next one:
+        // an idle queue must not keep a texture from getting a descriptor.
         if self.queue.in_flight.is_empty() {
-            if self.destruction_left {
-                self.retire(self.completed)?;
-            }
+            self.retire(self.completed)?;
             return Ok(self.completed);
         }
         let lost = |error: &Error| *error == Error::DeviceLost;

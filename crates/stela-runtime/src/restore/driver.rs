@@ -66,6 +66,8 @@ pub struct Driver<R, H> {
     starting: bool,
     failure: Option<Error>,
     complete: bool,
+    /// How many stale-stream restarts this driver has made.
+    retries: u32,
     /// The job [`Self::prefetch`] reads for first: the one a call left
     /// unread when its time was over.
     prefetch_next: usize,
@@ -88,9 +90,15 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
             starting: false,
             failure: None,
             complete: false,
+            retries: 0,
             prefetch_next: 0,
         })
     }
+    /// How many stale-stream restarts were made, for a refusal report.
+    pub fn retries(&self) -> u32 {
+        self.retries
+    }
+
     /// One bounded framing operation and at most one operation per scheduled
     /// job, answering a control message as it arrives. There is no polling
     /// loop waiting for guest execution or mux I/O. Failures are terminal and
@@ -128,6 +136,24 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
         }
         let result = self.step(ports, read_ahead_only);
         if let Poll::Ready(Err(error)) = &result {
+            // A USB detach resets the mux and invalidates every stream handle.
+            // This happens late in the restore, after the GPU has started, so
+            // restart only the protocol here: drop the old handles, open a new
+            // control stream on the next poll and repeat the handshake.
+            if matches!(error, Error::Transport(_))
+                && error.summary().contains("stale usbmux stream")
+            {
+                self.retries += 1;
+                self.control = None;
+                self.jobs.clear();
+                self.received = None;
+                self.starting = false;
+                self.handshake = Handshake::Type;
+                self.frame = Framed::new(Endian::Big, Limits::default());
+                self.session = Session::new();
+                self.prefetch_next = 0;
+                return Poll::Pending;
+            }
             self.failure = Some(error.clone());
         }
         result

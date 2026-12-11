@@ -51,7 +51,8 @@ use crate::metal::{
         backend::BufferAllocation,
         backend::{Backend, Descriptor, Object},
         object::{
-            BufferInfo, ImageInfo, ImageView, ImageViewInfo, MemoryRequest, SubresourceRange,
+            BufferInfo, Image, ImageInfo, ImageView, ImageViewInfo, MemoryRequest,
+            SubresourceRange,
         },
     },
 };
@@ -427,9 +428,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     ) -> Result<Option<(BufferAllocation, [PlaneLayout; 2], u64)>> {
         let rendered =
             descriptor.usage.is_empty() || descriptor.usage.contains(TextureUsage::RENDER_TARGET);
-        if self.capabilities.has_unified_memory || !rendered {
+        if !rendered {
             return Ok(None);
         }
+        // Stela: keep the copy even on a unified-memory GPU. The display's
+        // two-plane surface is encoded into this copy and then moved into its
+        // planes by the copy engine, which the display sees; without it the
+        // direct texel writes never reached the pages the display scans.
         let (layouts, size) = device_layout(
             self.capabilities.linear_texture_alignments(),
             [descriptor.width, descriptor.height],
@@ -504,6 +509,91 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 let fits = x + width <= texture.descriptor.width
                     && y + height <= texture.descriptor.height;
                 (fits && self.device_copy_holds_rows(TextureId(id))).then_some(copy)
+            })
+    }
+
+    /// The device copy of IOSurface `surface`'s planes as a buffer the copy
+    /// engine reads, that copy's two plane layouts and the surface's height,
+    /// when the copy holds the current frame. Raw-address shader stores do
+    /// not reach memory on a GPU without device addresses (Haswell), so the
+    /// display takes the copy with the copy engine instead.
+    pub(in crate::metal::device) fn display_copy(
+        &self,
+        surface: u32,
+    ) -> Option<(BufferRef, u64, u32, u32)> {
+        self.resources
+            .extended_planes
+            .iter()
+            .filter(|(_, state)| state.surface.is_some_and(|(id, _)| id == surface))
+            .find_map(|(&id, state)| {
+                let texture = self.resources.textures.get(id).ok()?;
+                let allocation = texture.plane_memory.as_ref()?;
+                let copy = state.copy?;
+                // Several textures may lie over one IOSurface: take the copy
+                // the surface's last encode wrote, not merely a current one.
+                if let Some(encoded) = crate::metal::device::pass_times::encoded_copy(surface)
+                    && copy.color != encoded
+                {
+                    return None;
+                }
+                if !self.device_copy_holds_rows(TextureId(id)) {
+                    return None;
+                }
+                let height = texture.descriptor.height;
+                let color_offset = copy.color.checked_sub(allocation.address)?;
+                let alpha_offset = copy.alpha.checked_sub(allocation.address)?;
+                let color_end = color_offset + u64::from(copy.color_bytes_per_row) * u64::from(height);
+                let alpha_end = alpha_offset + u64::from(copy.alpha_bytes_per_row) * u64::from(height);
+                let size = color_end.max(alpha_end).max(1);
+                let buffer = BufferRef {
+                    buffer: allocation.buffer,
+                    offset: 0,
+                    address: allocation.address,
+                    length: size,
+                };
+                Some((
+                    buffer,
+                    color_offset,
+                    copy.color_bytes_per_row,
+                    height as u32,
+                ))
+            })
+    }
+
+    /// IOSurface `surface`'s working image, where its passes rendered it as
+    /// half floats, with the texture descriptor, the first rendered layer and
+    /// the extent: the image the display copies when no device address lets
+    /// the encode reach the planes.
+    pub(in crate::metal::device) fn display_image(
+        &self,
+        surface: u32,
+    ) -> Option<(Image, TextureDescriptor, u64, u32, [u32; 2])> {
+        self.resources
+            .extended_planes
+            .iter()
+            .filter(|(_, state)| state.surface.is_some_and(|(id, _)| id == surface))
+            .find_map(|(&id, state)| {
+                let texture = self.resources.textures.get(id).ok()?;
+                let copy = state.copy?;
+                if let Some(encoded) = crate::metal::device::pass_times::encoded_copy(surface)
+                    && copy.color != encoded
+                {
+                    return None;
+                }
+                if !self.device_copy_holds_rows(TextureId(id)) {
+                    return None;
+                }
+                let object = texture
+                    .tested_copies
+                    .iter()
+                    .find(|object| object.aspect == ImageAspects::COLOR)?;
+                Some((
+                    object.copy.image,
+                    texture.descriptor,
+                    u64::from(object.copy.base_layer),
+                    object.copy.layers,
+                    object.copy.extent,
+                ))
             })
     }
 
@@ -776,6 +866,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             return Ok(Some(ExtendedPlanes {
                 storage: self.attachment_storage(id, view)?,
                 encoding,
+                surface: surface.map_or(0, |(surface, _)| surface),
                 extent,
                 layers: view.range.layer_count,
                 stores,
@@ -848,9 +939,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 ..state
             },
         );
-        Ok(Some(ExtendedPlanes {
+        let extended = ExtendedPlanes {
             storage: working.id,
             encoding,
+            surface: surface.map_or(0, |(surface, _)| surface),
             extent,
             layers: 1,
             color: address + planes[0].offset,
@@ -860,8 +952,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             loads: loads && !current,
             stores,
             // What it does not draw keeps the planes' codes, whether its
-            // image held them or it decodes them.
-            narrows: loads,
+            // image held them or it decodes them. A storing pass converts the
+            // whole plane instead: the display's surface was decoded every
+            // frame and never encoded, because its pass drew no rectangle the
+            // narrowing counted, and the panel stayed black.
+            narrows: loads && !stores,
             // A surface followed decodes all of it, after which its image
             // holds the planes.
             decodes_whole: surface.is_some(),
@@ -892,7 +987,23 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             copy: kept.copy,
             copy_rows: self.device_copy_rows(id),
             copy_stale,
-        }))
+        };
+        if surface.is_some() && stores {
+            crate::metal::device::pass_times::note_extended(
+                surface.map_or(0, |(surface, _)| surface),
+                extended.color,
+                extended.alpha,
+                extended.color_bytes_per_row,
+                extended.alpha_bytes_per_row,
+                loads,
+                stores,
+                settled,
+                current,
+                extended.copy.is_some(),
+                encoding,
+            );
+        }
+        Ok(Some(extended))
     }
 }
 

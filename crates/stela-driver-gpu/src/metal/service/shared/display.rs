@@ -114,6 +114,48 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         })?
     }
 
+    /// Copies `frame`'s bottom two-plane surface into `target`'s buffer
+    /// `index` with the copy engine, for a CPU that decodes it, answering
+    /// the command buffer's serial, the color plane's bytes per row and the
+    /// surface's height.
+    pub fn gather_display(
+        &self,
+        target: &DisplayTarget,
+        index: usize,
+        frame: &DisplayFrame,
+    ) -> Result<(u64, u32, u32)> {
+        let scanout = target.scanouts.get(index).ok_or(Error::Invalid(
+            "a display gather names a shared buffer",
+        ))?;
+        self.in_turn(|service| {
+            if target.epoch != self.read_backs.generation.current() {
+                return Err(Error::DeviceLost);
+            }
+            service.device().gather_display(scanout, frame)
+        })?
+    }
+
+    /// Copies `frame`'s bottom two-plane surface's working image, as half
+    /// floats, into `target`'s buffer `index` with the copy engine, answering
+    /// the command buffer's serial, the row's bytes, the height and a texel's
+    /// bytes, which a CPU without device addresses converts to BGRA.
+    pub fn read_display_image(
+        &self,
+        target: &DisplayTarget,
+        index: usize,
+        frame: &DisplayFrame,
+    ) -> Result<(u64, u32, u32, u32)> {
+        let scanout = target.scanouts.get(index).ok_or(Error::Invalid(
+            "a display read names a shared buffer",
+        ))?;
+        self.in_turn(|service| {
+            if target.epoch != self.read_backs.generation.current() {
+                return Err(Error::DeviceLost);
+            }
+            service.device().read_display_image(scanout, frame)
+        })?
+    }
+
     /// Whether composition `serial` into `target` completed; `None` once
     /// the device that shares it was lost or replaced.
     pub fn display_composed(&self, target: &DisplayTarget, serial: u64) -> Option<bool> {

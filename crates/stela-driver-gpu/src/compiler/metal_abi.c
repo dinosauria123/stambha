@@ -2238,6 +2238,12 @@ nir_shader *stela_metal_compose_kernel(const nir_shader_compiler_options *option
                         nir_ishl_imm(&b, dh, 1)));
             nir_def *pixel = compose_source(&b, layer, sx, sy);
             nir_def *alpha = nir_channel(&b, pixel, 3);
+            /* The bottom layer shows over black whatever its alpha: a Metal
+             * two-plane surface whose alpha plane no GPU work reached reads
+             * as fully transparent and would black the whole desktop. Its
+             * colour plane is what shows, as the display model composes it. */
+            alpha = nir_bcsel(&b, nir_ieq_imm(&b, nir_imm_int(&b, (int)i), 0),
+                              nir_imm_int(&b, 255), alpha);
             nir_def *premultiplied = nir_ine_imm(
                &b, nir_iand_imm(&b, load(&b, layer, STELA_METAL_COMPOSE_LAYER_FLAGS, 32),
                                 STELA_METAL_COMPOSE_PREMULTIPLIED),
