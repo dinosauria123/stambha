@@ -6,14 +6,19 @@
 # builds stela.efi + stambha, and then tells you the USB write command.
 #
 # Usage:
-#   ./resume-haswell-build.sh              # build only
-#   ./resume-haswell-build.sh --write-usb  # build, then write the stick
+#   ./resume-haswell-build.sh                       # build only
+#   ./resume-haswell-build.sh --write-usb PATH      # build, then write the
+#                                                   # stick mounted at PATH
 #
 # Do NOT set CLANG/STELA_RELEASE: the GPU toolchain fingerprint is recorded
 # as /usr/bin/clang, and a changed fingerprint rebuilds LLVM for ~1.5 h.
 # Do NOT add STELA_VULKAN_INTEL=1: ANV and hasvk share the
 # stela_anv_nir_options.o stand-in and cannot both be linked here.
 set -euo pipefail
+
+# The stick's path is resolved against where the caller ran this script,
+# before the build's cd.
+caller_pwd=$PWD
 
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -65,6 +70,10 @@ if [[ "${1:-}" == "--write-usb" ]]; then
     # The CLI selects only mounted volumes, and an explicit path is taken
     # literally: require the caller's mount path rather than a fixed one.
     target="${2:-}"
+    # A relative path belongs to the caller's directory, not this one.
+    if [[ -n "$target" && "$target" != /* ]]; then
+        target="$caller_pwd/$target"
+    fi
     if [[ -z "$target" ]]; then
         echo "usage: $0 --write-usb /run/media/$USER/STELA" >&2
         echo "mount the stick's Stambha volume first (udisksctl mount -b /dev/sda2)" >&2

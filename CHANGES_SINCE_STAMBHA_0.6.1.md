@@ -232,7 +232,10 @@ EFI=/run/media/dino/EFI/EFI/BOOT
 # atomic, so a failed copy never leaves the stick without a bootloader.
 cp /tmp/new.efi "$EFI/BOOTX64.EFI.new"
 test -s "$EFI/BOOTX64.EFI.new"
-cp "$EFI/BOOTX64.EFI" /run/media/dino/STELA/stela/BOOTX64.EFI.prevN
+# The backup lives on the STELA data volume; mount it first (sdb2 here).
+STELA=/run/media/$USER/STELA
+udisksctl mount -b /dev/sdb2 || true   # already mounted is fine
+cp "$EFI/BOOTX64.EFI" "$STELA/stela/BOOTX64.EFI.prevN"
 mv "$EFI/BOOTX64.EFI.new" "$EFI/BOOTX64.EFI"
 # setup.json の stela_version を sha256 の先頭 16 hex に更新（JSON 妥当性を確認）
 ```
