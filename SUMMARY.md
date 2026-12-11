@@ -1317,3 +1317,17 @@ encode/kernel port is still the main line:
   uses_discard clearing conditional again (v3-style), plus
   the end-store kept. This isolates whether the v4 host
   fault came from the forced clear or from lower_returns.
+- Boot 293 (`6655fe97`, entry unconditional store +
+  lower_returns, conditional uses_discard clear, end-store
+  kept): entry/end stores inserted, first compiles fine
+  (7-instr variants), then host fault `image+0x2f97fa9`
+  (same table-lookup pattern as boots 285/286) at 250.901 s,
+  STOPPED 252.386 s, backlight off. Powered off at 731.739 s.
+- Boot 294 (`6655fe97`, cache hits from 293): same fault at
+  225.901 s after the first exec, STOPPED 227.806 s,
+  backlight off (user report matches).
+- The v4 fault is isolated: it comes from the entry
+  unconditional store + nir_lower_returns combination, not
+  from forced uses_discard=false (v8 kept that conditional
+  and still faults; v3/v5 without entry lower_returns were
+  stable). Do not reintroduce lower_returns on these shaders.
