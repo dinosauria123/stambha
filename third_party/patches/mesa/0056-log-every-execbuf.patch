@@ -6,11 +6,11 @@ Subject: [PATCH] hasvk: log every execbuf object and the kernel's aperture, to
 
 ---
  src/intel/vulkan_hasvk/anv_device.c | 14 ++++++++++++--
- src/intel/vulkan_hasvk/anv_gem.c    | 14 +++++++-------
- 2 files changed, 19 insertions(+), 9 deletions(-)
+ src/intel/vulkan_hasvk/anv_gem.c    | 15 ++++++++-------
+ 2 files changed, 20 insertions(+), 9 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
-index 79f290570eb61c206ccc930d7db7ff2e08b35767..9899c51418afc135f82671fd96d379165932445b 100644
+index 7dfb0984ba821f7b7357da74c30673e04e72e070..4d774a2163fcccda259cd2b0f012b035eab313ee 100644
 --- a/src/intel/vulkan_hasvk/anv_device.c
 +++ b/src/intel/vulkan_hasvk/anv_device.c
 @@ -1761,8 +1761,18 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
@@ -35,27 +35,29 @@ index 79f290570eb61c206ccc930d7db7ff2e08b35767..9899c51418afc135f82671fd96d37916
     device->sync_syncobj_type = vk_drm_syncobj_get_type(fd);
     assert(device->sync_syncobj_type.features & VK_SYNC_FEATURE_CPU_WAIT);
 diff --git a/src/intel/vulkan_hasvk/anv_gem.c b/src/intel/vulkan_hasvk/anv_gem.c
-index 253d4ac648b44bfac6294e81e9dccfb621f58177..8940780754f30986986e9a787e0e4bcdf8cb12e1 100644
+index 1585a0c3084e1bf7a019602336b8637f4409d31c..c904de19f63e2732ee3bc93d1a926b6413b3a7bd 100644
 --- a/src/intel/vulkan_hasvk/anv_gem.c
 +++ b/src/intel/vulkan_hasvk/anv_gem.c
-@@ -202,14 +202,14 @@ anv_gem_execbuffer(struct anv_device *device,
-    if (trace_count++ < 16) {
+@@ -204,15 +204,16 @@ anv_gem_execbuffer(struct anv_device *device,
+        atomic_fetch_add(&trace_count, 1) < 16) {
        struct drm_i915_gem_exec_object2 *objects =
           (struct drm_i915_gem_exec_object2 *)(uintptr_t)execbuf->buffers_ptr;
--      fprintf(stderr, "HASVK EXEC flags=%#x ctx=%#x count=%u offset=%u len=%u"
--                      " obj0 h=%u off=%#llx fl=%#x reloc=%u\n",
-+      fprintf(stderr, "HASVK EXEC flags=%#x ctx=%#x count=%u offset=%u len=%u\n",
-               execbuf->flags, execbuf->rsvd1, execbuf->buffer_count,
+-      fprintf(stderr, "HASVK EXEC flags=%#llx ctx=%#llx count=%u offset=%u len=%u"
+-                      " obj0 h=%u off=%#llx fl=%#llx reloc=%u\n",
++      fprintf(stderr, "HASVK EXEC flags=%#llx ctx=%#llx count=%u offset=%u len=%u\n",
+               (unsigned long long)execbuf->flags,
+               (unsigned long long)execbuf->rsvd1, execbuf->buffer_count,
 -              execbuf->batch_start_offset, execbuf->batch_len,
 -              execbuf->buffer_count ? objects[0].handle : 0,
 -              execbuf->buffer_count ? (unsigned long long)objects[0].offset : 0,
--              execbuf->buffer_count ? objects[0].flags : 0,
+-              execbuf->buffer_count ? (unsigned long long)objects[0].flags : 0,
 -              execbuf->buffer_count ? objects[0].relocation_count : 0);
 +              execbuf->batch_start_offset, execbuf->batch_len);
 +      for (unsigned o = 0; o < execbuf->buffer_count && o < 16; o++) {
-+         fprintf(stderr, "HASVK EXEC obj%u h=%u off=%#llx fl=%#x reloc=%u\n",
++         fprintf(stderr, "HASVK EXEC obj%u h=%u off=%#llx fl=%#llx reloc=%u\n",
 +                 o, objects[o].handle, (unsigned long long)objects[o].offset,
-+                 objects[o].flags, objects[o].relocation_count);
++                 (unsigned long long)objects[o].flags,
++                 objects[o].relocation_count);
 +      }
     }
     if (execbuf->flags & I915_EXEC_FENCE_OUT)

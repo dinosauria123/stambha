@@ -6,16 +6,16 @@ Subject: [PATCH] hasvk/stela: global PPGTT surface for Gen7.5 raw buffer
 
 ---
  src/intel/vulkan_hasvk/anv_device.c           | 18 ++++
- .../anv_nir_apply_pipeline_layout.c           | 85 +++++++++++++++++++
+ .../anv_nir_apply_pipeline_layout.c           | 89 +++++++++++++++++++
  src/intel/vulkan_hasvk/anv_private.h          |  5 ++
  src/intel/vulkan_hasvk/genX_cmd_buffer.c      |  6 ++
- 4 files changed, 114 insertions(+)
+ 4 files changed, 118 insertions(+)
 
 diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
-index 2bc52c176b894cd6fb132188f7dc4319650c41b8..887209dff79d5c26caad79b2fee1f08325692856 100644
+index 466d4dece1ecc633daf44beb16bea13d0deb41a9..0a7f21f057f4150a5cfd827cc1cdce6b54d85398 100644
 --- a/src/intel/vulkan_hasvk/anv_device.c
 +++ b/src/intel/vulkan_hasvk/anv_device.c
-@@ -2712,6 +2712,24 @@ VkResult anv_CreateDevice(
+@@ -2717,6 +2717,24 @@ VkResult anv_CreateDevice(
                         .size = isl_extent3d(1, 1, 1) /* This shouldn't matter */);
     assert(device->null_surface_state.offset == 0);
  
@@ -41,10 +41,10 @@ index 2bc52c176b894cd6fb132188f7dc4319650c41b8..887209dff79d5c26caad79b2fee1f083
     anv_scratch_pool_init(device, &device->scratch_pool);
  
 diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
-index ecd41b389d7e08f976cc81b34469624c143b09ec..8460505791b0e8ac1281dc95ba76762b463765e2 100644
+index ecd41b389d7e08f976cc81b34469624c143b09ec..0233bae4c87320744aadaea59b04c837f99ccc05 100644
 --- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
 +++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
-@@ -1231,6 +1231,73 @@ compare_binding_infos(const void *_a, const void *_b)
+@@ -1231,6 +1231,77 @@ compare_binding_infos(const void *_a, const void *_b)
     return a->binding - b->binding;
  }
  
@@ -80,6 +80,7 @@ index ecd41b389d7e08f976cc81b34469624c143b09ec..8460505791b0e8ac1281dc95ba76762b
 +         .align_mul = nir_intrinsic_align_mul(intrin),
 +         .align_offset = nir_intrinsic_align_offset(intrin));
 +      nir_def_replace(&intrin->def, load);
++      nir_instr_remove(&intrin->instr);
 +      return true;
 +   }
 +   case nir_intrinsic_store_global: {
@@ -91,6 +92,7 @@ index ecd41b389d7e08f976cc81b34469624c143b09ec..8460505791b0e8ac1281dc95ba76762b
 +                     .align_mul = nir_intrinsic_align_mul(intrin),
 +                     .align_offset = nir_intrinsic_align_offset(intrin),
 +                     .write_mask = nir_intrinsic_write_mask(intrin));
++      nir_instr_remove(&intrin->instr);
 +      return true;
 +   }
 +   case nir_intrinsic_global_atomic:
@@ -105,9 +107,11 @@ index ecd41b389d7e08f976cc81b34469624c143b09ec..8460505791b0e8ac1281dc95ba76762b
 +                                  .atomic_op = nir_intrinsic_atomic_op(intrin));
 +      } else {
 +         result = nir_ssbo_atomic_swap(b, intrin->def.bit_size, buffer, offset,
-+                                       intrin->src[1].ssa, intrin->src[2].ssa);
++                                       intrin->src[1].ssa, intrin->src[2].ssa,
++                                       .atomic_op = nir_intrinsic_atomic_op(intrin));
 +      }
 +      nir_def_replace(&intrin->def, result);
++      nir_instr_remove(&intrin->instr);
 +      return true;
 +   }
 +   default:
@@ -118,7 +122,7 @@ index ecd41b389d7e08f976cc81b34469624c143b09ec..8460505791b0e8ac1281dc95ba76762b
  bool
  anv_nir_apply_pipeline_layout(nir_shader *shader,
                                const struct anv_physical_device *pdevice,
-@@ -1492,6 +1559,24 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+@@ -1492,6 +1563,24 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
  
     ralloc_free(mem_ctx);
  
@@ -144,10 +148,10 @@ index ecd41b389d7e08f976cc81b34469624c143b09ec..8460505791b0e8ac1281dc95ba76762b
      * bind map, hash them.  This lets us quickly determine if the actual
      * mapping has changed and not just a no-op pipeline change.
 diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
-index b3b4e237125317c172aa5f63590f614f269adb8c..035acf3a322eceabd0a7aaa6a45a9ff809cb3fc1 100644
+index fc061c71f6c7897fe82ed24498eff0ed055116a2..929b050916c18e3b3f71ed6024d3ee940188b565 100644
 --- a/src/intel/vulkan_hasvk/anv_private.h
 +++ b/src/intel/vulkan_hasvk/anv_private.h
-@@ -1042,6 +1042,10 @@ struct anv_device {
+@@ -1049,6 +1049,10 @@ struct anv_device {
  
      struct anv_bo *                             trivial_batch_bo;
      struct anv_state                            null_surface_state;
@@ -158,7 +162,7 @@ index b3b4e237125317c172aa5f63590f614f269adb8c..035acf3a322eceabd0a7aaa6a45a9ff8
  
      struct vk_pipeline_cache *                  default_pipeline_cache;
      struct vk_pipeline_cache *                  internal_cache;
-@@ -1861,6 +1865,7 @@ anv_descriptor_set_write_template(struct anv_device *device,
+@@ -1868,6 +1872,7 @@ anv_descriptor_set_write_template(struct anv_device *device,
                                    const struct vk_descriptor_update_template *template,
                                    const void *data);
  

@@ -8,7 +8,7 @@ Subject: [PATCH] hasvk/stela: dump raw batch dwords instead of decoder
  1 file changed, 18 insertions(+), 5 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index c71f1a03d42f80d981d66e0ecf18abdcca5bc1b9..c1a99be9446d7569f500e15e660ba14af8cb5cd3 100644
+index c71f1a03d42f80d981d66e0ecf18abdcca5bc1b9..20365321949f2b24a56eaa96d77b99c098d6fe31 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
 @@ -2159,7 +2159,9 @@ anv_queue_exec_locked(struct anv_queue *queue,
@@ -35,7 +35,7 @@ index c71f1a03d42f80d981d66e0ecf18abdcca5bc1b9..c1a99be9446d7569f500e15e660ba14a
 +            if (nbytes > 0x8000)
 +               nbytes = 0x8000;
 +            fprintf(stderr, "STELA BATCHDUMP BO #%u addr=0x%" PRIx64
-+                    " size=0x%x cap=0x%x\n", batch_dumped,
++                    " size=0x%x cap=0x%" PRIx64 "\n", batch_dumped,
 +                    (*bo)->bo->offset, nbytes, (*bo)->bo->size);
 +            for (uint32_t off = 0; off + 32 <= nbytes; off += 32) {
 +               fprintf(stderr, "BD %05x: %08x %08x %08x %08x "

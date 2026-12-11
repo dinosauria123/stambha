@@ -5,21 +5,30 @@ Subject: [PATCH] hasvk: log the physical device's relocation decision and the
  BO flags it hands the kernel
 
 ---
- src/intel/vulkan_hasvk/anv_allocator.c | 7 +++++++
+ src/intel/vulkan_hasvk/anv_allocator.c | 9 +++++++++
  src/intel/vulkan_hasvk/anv_device.c    | 2 ++
- 2 files changed, 9 insertions(+)
+ 2 files changed, 11 insertions(+)
 
 diff --git a/src/intel/vulkan_hasvk/anv_allocator.c b/src/intel/vulkan_hasvk/anv_allocator.c
-index f7436edeee655b0299240b8a8f6970780c8a86a4..c7babbacb7e2a58ce79b855834ce4906d08ddcd8 100644
+index f7436edeee655b0299240b8a8f6970780c8a86a4..75cfea86931eb5f6904f4dc159e529c84ba7bb52 100644
 --- a/src/intel/vulkan_hasvk/anv_allocator.c
 +++ b/src/intel/vulkan_hasvk/anv_allocator.c
-@@ -1538,6 +1538,13 @@ anv_bo_alloc_flags_to_bo_flags(struct anv_device *device,
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include <stdlib.h>
++#include <stdatomic.h>
+ #include <unistd.h>
+ #include <limits.h>
+ #include <assert.h>
+@@ -1538,6 +1539,14 @@ anv_bo_alloc_flags_to_bo_flags(struct anv_device *device,
     if (!anv_use_relocations(pdevice))
        bo_flags |= EXEC_OBJECT_PINNED;
  
 +   {
-+      static int traced;
-+      if (traced++ < 24)
++      static atomic_int traced;
++      if (atomic_load(&traced) < 24 &&
++          atomic_fetch_add(&traced, 1) < 24)
 +         fprintf(stderr, "HASVK BO flags=%#llx relocations=%d size_flags=%#x\n",
 +                 (unsigned long long) bo_flags, anv_use_relocations(pdevice),
 +                 (unsigned) alloc_flags);

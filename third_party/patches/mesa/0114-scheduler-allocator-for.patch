@@ -8,10 +8,10 @@ Subject: [PATCH] elk/stela: scheduler allocator for fixed_frag, revert v4
  1 file changed, 13 insertions(+), 10 deletions(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index 2f4699c033efcdc2c249cc570d0ecb1bab4cb0ad..491785110c578fcbb5f9d83f7c2a5d04ead2bd8e 100644
+index 0995f561506193933ba69fe14f083ad1d52d57e6..6b0d55dbcf0cdc2f245d20a452854addf2916744 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
-@@ -5830,7 +5830,10 @@ elk_fs_visitor::allocate_registers(bool allow_spilling)
+@@ -5831,7 +5831,10 @@ elk_fs_visitor::allocate_registers(bool allow_spilling)
     for (unsigned i = 0; i < this->alloc.count; i++) {
        trivial_used += DIV_ROUND_UP(this->alloc.sizes[i], reg_unit(devinfo));
     }
@@ -23,7 +23,7 @@ index 2f4699c033efcdc2c249cc570d0ecb1bab4cb0ad..491785110c578fcbb5f9d83f7c2a5d04
     if (is_fixed_frag) {
        static bool logged;
        if (!logged) {
-@@ -6678,16 +6681,18 @@ elk_compile_fs(const struct elk_compiler *compiler,
+@@ -6679,16 +6682,18 @@ elk_compile_fs(const struct elk_compiler *compiler,
           if (!square_logged) {
              square_logged = true;
              mesa_logw("STELA green square %s",
@@ -48,7 +48,7 @@ index 2f4699c033efcdc2c249cc570d0ecb1bab4cb0ad..491785110c578fcbb5f9d83f7c2a5d04
              /* The ELK visitor cannot emit a raw jump_return (it aborts,
               * boot 280); lower it to predicated control flow instead. */
              nir_lower_returns(nir);
-@@ -6723,10 +6728,8 @@ elk_compile_fs(const struct elk_compiler *compiler,
+@@ -6725,10 +6730,8 @@ elk_compile_fs(const struct elk_compiler *compiler,
              }
           }
        }

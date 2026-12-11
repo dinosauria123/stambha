@@ -8,10 +8,10 @@ Subject: [PATCH] elk/stela: revert v8 entry store, log vue map (v9)
  1 file changed, 23 insertions(+), 31 deletions(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index 3bc92e6bcf0cf8cb662640d967d36de9f82048fa..945f89c4b766024c0c1ddf5fc37628f242add3df 100644
+index 7b5e7fc5557e531953ebccf74b0be97823862f79..d761a6cbb85d9b4f65a2a5ce7340fc5558f5be43 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
-@@ -6658,37 +6658,6 @@ elk_compile_fs(const struct elk_compiler *compiler,
+@@ -6659,37 +6659,6 @@ elk_compile_fs(const struct elk_compiler *compiler,
     const int64_t started = os_time_get_nano();
     int64_t postprocess_done = 0, v8_done = 0;
  
@@ -49,7 +49,7 @@ index 3bc92e6bcf0cf8cb662640d967d36de9f82048fa..945f89c4b766024c0c1ddf5fc37628f2
     /* Stela diagnostic (v5, boots 281-288 black with the entry square,
      * EOT pin, texture-green, discard strip and both allocators):
      * store opaque green to the color0 output at the very end of
-@@ -7049,6 +7018,29 @@ elk_compile_fs(const struct elk_compiler *compiler,
+@@ -7052,6 +7021,29 @@ elk_compile_fs(const struct elk_compiler *compiler,
                  (unsigned long long)nir->info.inputs_read,
                  (unsigned long long)nir->info.system_values_read[0],
                  (unsigned long long)nir->info.outputs_written);

@@ -8,7 +8,7 @@ Subject: [PATCH] hasvk/stela: log PS dwords after reloc patching
  1 file changed, 30 insertions(+)
 
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index 11b9bd6ba99803f65954381a308df7d30461538d..17a5c86acb875a0f1be2260a1e4fabe3385792e7 100644
+index a6805684de2097aefa8d9d8d741f3e64e18f1295..c2fa2499d991f4114f960be1d991cba428ca3009 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
 @@ -1576,6 +1576,36 @@ relocate_cmd_buffer(struct anv_cmd_buffer *cmd_buffer,
