@@ -192,6 +192,11 @@ Linux C を再コンパイル（約 60 分）が必要。
 
 ### ビルドコマンド（デバッグ EFI）
 
+この文書の分割PR（#129 パッチ列 / #130 ドライバ＋boot / #131 本PR）を
+**3つとも merge した完全なツリー**で作業すること。単体の分割ブランチでは
+`STELA_VULKAN_SWRAST` の選択先（Metal の software デバイス）も `intel_hasvk`
+のリンクも入らず、実用イメージにならない。
+
 ```sh
 cd stambha
 CLANG=/usr/bin/clang-22 STELA_VULKAN_SWRAST=1 \
@@ -240,7 +245,7 @@ mv "$EFI/BOOTX64.EFI.new" "$EFI/BOOTX64.EFI"
 マーカー、0.6.1 以前は `STELA BOOT n`）:
 
 ```sh
-./target/release/stambha log EFI/stela/boot.log -o /tmp/boot.txt -y -n
+./target/release/stambha log /run/media/dino/EFI/EFI/stela/boot.log -o /tmp/boot.txt -y -n
 grep -n '^=== STAMBHA BOOT ' /tmp/boot.txt | tail -3   # 最新ブートの区間
 ```
 

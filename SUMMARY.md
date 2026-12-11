@@ -221,11 +221,11 @@ In order:
    `load_plane`/`tile_load` stay on the storage image, and the attachment
    sampled-read split waits until it can be re-tried with GPU-side
    evidence rather than more boot cycles.
-3. Cache the VkPipelineCache entry for `fixed_frag_lph_cpf`: the store saves
-   it (`PIPELINES saved bytes=1432004` in boot 214) but the next boot still
-   misses (`GPU STORE miss_us=406s` in boot 215). Find why the saved blob's
-   key is not hit (backend `pipeline_store.rs` `compiled`/`cache`), so the
-   compile is paid once.
+3. Pipeline-store caching works as designed (boots 227-228: the long
+   compile is saved and the next boot hits the store without compiling
+   again). The open cost is compile *latency* on a cold store, not the
+   cache key; the remaining question is only how to keep the guest's
+   pipelines usable while a new specialization compiles (item 4).
 4. Use the 0.6.5 set-aside/browser mechanisms: `0b12a119c` (two aside
    stacks, `Jobs::startable`), `127952bb6` (`Waited`, 15 s background, draw
    lookup), `8b9cd72e9` (retry a failed background pipeline). The boot 215

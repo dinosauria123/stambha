@@ -15,6 +15,14 @@ use core::task::Poll;
 use stela_contracts::refuse;
 use stela_formats::payload::ReadAt;
 
+/// Whether `error` is a USB detach that invalidated the mux's stream handles.
+/// The control path reports it as `Transport`; a data projection that fails
+/// mid-transfer wraps it in `Refused`, so the message identifies both.
+fn stale_stream(error: &Error) -> bool {
+    matches!(error, Error::Transport(_) | Error::Refused { .. })
+        && error.summary().contains("stale usbmux stream")
+}
+
 /// Handles identify owned streams, including ones still connecting. A Pending
 /// open must not allocate a stream. A successful close releases the handle.
 /// Zero-byte reads mean EOF, not an empty receive window.
@@ -140,9 +148,10 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
             // This happens late in the restore, after the GPU has started, so
             // restart only the protocol here: drop the old handles, open a new
             // control stream on the next poll and repeat the handshake.
-            if matches!(error, Error::Transport(_))
-                && error.summary().contains("stale usbmux stream")
-            {
+            // A data projection that failed mid-transfer wraps the same
+            // error as `Refused`, so the message, not the variant, is what
+            // identifies an invalidated handle.
+            if stale_stream(error) {
                 // A stale close after the last acknowledgement is only the
                 // cleanup of an invalidated handle: the restore completed,
                 // and restarting would hand the protocol a second session.

@@ -57,10 +57,9 @@ cargo xtask dist
 ls -l target/boot/x86_64-unknown-uefi/release/stela-dist.efi target/release/stambha
 
 echo
-echo "Build complete.  To write the stick:"
+echo "Build complete.  To write the stick, mount its Stambha volume first:"
+echo "  udisksctl mount -b /dev/sda2        # or the partition holding STELA"
 echo "  ./target/release/stambha update /run/media/dino/STELA"
-echo "or, if the stick is not mounted:"
-echo "  ./target/release/stambha update /dev/sda"
 
 if [[ "${1:-}" == "--write-usb" ]]; then
     echo "== writing the USB =="
