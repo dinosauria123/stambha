@@ -9,7 +9,7 @@ Subject: [PATCH] hasvk/stela: dump bind states and state base address
  2 files changed, 55 insertions(+)
 
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index c2fa2499d991f4114f960be1d991cba428ca3009..0b2529d0a5fd30c3be5f5d3aa8b1e6677930a4fc 100644
+index c2fa2499d991f4114f960be1d991cba428ca3009..c5ee81711d10a58e70f60705282983b2b0a39aff 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
 @@ -351,6 +351,42 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
@@ -36,7 +36,7 @@ index c2fa2499d991f4114f960be1d991cba428ca3009..0b2529d0a5fd30c3be5f5d3aa8b1e667
 +                     {
 +                        /* Bound reads by both packet length and the
 +                         * remaining copied data. */
-+                        uint32_t show = MIN2(ln + 1, nsrc - j);
++                        uint32_t show = MIN2(ln + 2, nsrc - j);
 +                        uint32_t buf[14] = { 0 };
 +                        if (show > 14)
 +                           show = 14;

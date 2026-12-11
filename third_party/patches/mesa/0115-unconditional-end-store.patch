@@ -9,7 +9,7 @@ Subject: [PATCH] elk/stela: unconditional end-store green, trivial allocator
  1 file changed, 20 insertions(+), 28 deletions(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index 6b0d55dbcf0cdc2f245d20a452854addf2916744..114eec872627b6997756324b47d93d8d218688cd 100644
+index 096152624a490652968846376c995646fd1d62e7..19404bd18295f59c7e0e7478264bc8f67dfeeb70 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
 @@ -5831,10 +5831,7 @@ elk_fs_visitor::allocate_registers(bool allow_spilling)

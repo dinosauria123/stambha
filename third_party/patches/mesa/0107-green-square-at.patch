@@ -8,7 +8,7 @@ Subject: [PATCH] elk/stela: green square at fixed fragment entry
  1 file changed, 29 insertions(+)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index 96e54da6c2a3c51257722a33b265f86937b63dc4..dda97a55052449a774ee6327bc17a12a0d3054b8 100644
+index 6cf15f7252a6a3f59f07e1d738889c38c03c1ce6..27109a6766fa669845dda44fda7140fabd118eb2 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
 @@ -6658,6 +6658,35 @@ elk_compile_fs(const struct elk_compiler *compiler,

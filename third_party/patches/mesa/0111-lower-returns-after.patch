@@ -8,7 +8,7 @@ Subject: [PATCH] elk/stela: lower returns after the green square early-out
  1 file changed, 5 insertions(+), 2 deletions(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index 10fe1c3171c88ca70da8ed58db04eb6aa29d444f..423133aecbe04891f298a7f062a1fbb34d7eace6 100644
+index abf5ceab9afd4d2a328f6973b122206a01e1eb21..d0bac449f0bca4a1183aa850ae58481ac07ddfa4 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
 @@ -6678,8 +6678,8 @@ elk_compile_fs(const struct elk_compiler *compiler,

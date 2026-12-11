@@ -8,7 +8,7 @@ Subject: [PATCH] elk/stela: real shaders back on, log green square insertion
  1 file changed, 8 insertions(+), 1 deletion(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index 2a323c2134fc8f5510105efd7c39f18fe7ba23b0..10fe1c3171c88ca70da8ed58db04eb6aa29d444f 100644
+index 265d452b6c9398852a747f9e33349095d76dcf14..abf5ceab9afd4d2a328f6973b122206a01e1eb21 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
 @@ -6643,7 +6643,7 @@ elk_compile_fs(const struct elk_compiler *compiler,

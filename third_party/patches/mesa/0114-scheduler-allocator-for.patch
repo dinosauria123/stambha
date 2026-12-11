@@ -8,7 +8,7 @@ Subject: [PATCH] elk/stela: scheduler allocator for fixed_frag, revert v4
  1 file changed, 13 insertions(+), 10 deletions(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index 0995f561506193933ba69fe14f083ad1d52d57e6..6b0d55dbcf0cdc2f245d20a452854addf2916744 100644
+index 32682a615d3ae7893746c8ca792006502e11ff93..096152624a490652968846376c995646fd1d62e7 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
 @@ -5831,7 +5831,10 @@ elk_fs_visitor::allocate_registers(bool allow_spilling)
