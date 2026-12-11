@@ -8,7 +8,7 @@ Subject: [PATCH] elk/stela: strip discards from fixed_frag (kill-mask test)
  1 file changed, 41 insertions(+)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index 423133aecbe04891f298a7f062a1fbb34d7eace6..6b3138f98beede0e35ef77cb3c7f70e3453bcc10 100644
+index d0bac449f0bca4a1183aa850ae58481ac07ddfa4..eeec23fa5e127b521693165fa89eae0c6f2ec992 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
 @@ -27,6 +27,7 @@

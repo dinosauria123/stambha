@@ -9,7 +9,7 @@ Subject: [PATCH] hasvk/stela: full bind copy dump and WM dispatch log
  2 files changed, 23 insertions(+), 29 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index 07fc4d09c484b7a0ce6273f3528e76eb1360813c..020b01afff664df6ea1b9bd5381eb70ddc2bd0b8 100644
+index 023c3a726f3e7c08bca39cf17f19fcbabeb2d54e..020b01afff664df6ea1b9bd5381eb70ddc2bd0b8 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
 @@ -353,39 +353,21 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
@@ -40,7 +40,7 @@ index 07fc4d09c484b7a0ce6273f3528e76eb1360813c..020b01afff664df6ea1b9bd5381eb70d
 -                     {
 -                        /* Bound reads by both packet length and the
 -                         * remaining copied data. */
--                        uint32_t show = MIN2(ln + 1, nsrc - j);
+-                        uint32_t show = MIN2(ln + 2, nsrc - j);
 -                        uint32_t buf[14] = { 0 };
 -                        if (show > 14)
 -                           show = 14;

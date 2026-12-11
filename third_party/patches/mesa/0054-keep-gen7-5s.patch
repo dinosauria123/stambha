@@ -5,19 +5,19 @@ Subject: [PATCH] hasvk: keep Gen7.5's state pools and low heap inside the
  32-bit VM the kernel can pin
 
 ---
- src/intel/vulkan_hasvk/anv_allocator.c        | 19 ++++++++--
- src/intel/vulkan_hasvk/anv_device.c           | 15 +++++---
- src/intel/vulkan_hasvk/anv_private.h          | 36 ++++++++++++-------
+ src/intel/vulkan_hasvk/anv_allocator.c        | 57 ++++++++++++++++---
+ src/intel/vulkan_hasvk/anv_device.c           | 15 +++--
+ src/intel/vulkan_hasvk/anv_private.h          | 41 ++++++++-----
  .../tests/block_pool_grow_first.c             |  2 +-
  .../vulkan_hasvk/tests/block_pool_no_free.c   |  2 +-
  src/intel/vulkan_hasvk/tests/state_pool.c     |  2 +-
  .../tests/state_pool_free_list_only.c         |  2 +-
  .../vulkan_hasvk/tests/state_pool_no_free.c   |  2 +-
  .../vulkan_hasvk/tests/state_pool_padding.c   |  2 +-
- 9 files changed, 55 insertions(+), 27 deletions(-)
+ 9 files changed, 94 insertions(+), 31 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_allocator.c b/src/intel/vulkan_hasvk/anv_allocator.c
-index 75cfea86931eb5f6904f4dc159e529c84ba7bb52..b4c89f9f975f8ff5cef5c17ffc5d6918d4d86647 100644
+index 75cfea86931eb5f6904f4dc159e529c84ba7bb52..e8b4b92f4de4aeb511acc1ad3b7be7f70cf2dc81 100644
 --- a/src/intel/vulkan_hasvk/anv_allocator.c
 +++ b/src/intel/vulkan_hasvk/anv_allocator.c
 @@ -369,7 +369,8 @@ anv_block_pool_init(struct anv_block_pool *pool,
@@ -55,7 +55,49 @@ index 75cfea86931eb5f6904f4dc159e529c84ba7bb52..b4c89f9f975f8ff5cef5c17ffc5d6918
        uint32_t new_bo_size = size - pool->size;
        struct anv_bo *new_bo;
        assert(center_bo_offset == 0);
-@@ -835,7 +847,8 @@ anv_state_pool_init(struct anv_state_pool *pool,
+@@ -722,6 +734,8 @@ anv_block_pool_grow(struct anv_block_pool *pool, struct anv_block_state *state,
+    result = anv_block_pool_expand_range(pool, center_bo_offset, size);
+ 
+ done:
++   if (result != VK_SUCCESS)
++      pool->grow_failed = true;
+    pthread_mutex_unlock(&pool->device->mutex);
+ 
+    if (result == VK_SUCCESS) {
+@@ -753,6 +767,8 @@ anv_block_pool_alloc_new(struct anv_block_pool *pool,
+ 
+    while (1) {
+       state.u64 = __sync_fetch_and_add(&pool_state->u64, block_size);
++      if (pool->grow_failed)
++         return (uint32_t)-1;
+       if (state.next + block_size <= state.end) {
+          return state.next;
+       } else if (state.next <= state.end) {
+@@ -778,9 +794,21 @@ anv_block_pool_alloc_new(struct anv_block_pool *pool,
+           * hit futex_wait below.
+           */
+          new.next = state.next + block_size;
+-         do {
++         new.end = anv_block_pool_grow(pool, pool_state, block_size);
++         if (new.end == 0) {
++            /* Terminal growth failure (e.g. address window exhausted):
++             * wake waiters so they observe grow_failed and fail too,
++             * instead of retrying growth forever. */
++            futex_wake(&pool_state->end, INT32_MAX);
++            return (uint32_t)-1;
++         }
++         while (new.end < new.next) {
+             new.end = anv_block_pool_grow(pool, pool_state, block_size);
+-         } while (new.end < new.next);
++            if (new.end == 0) {
++               futex_wake(&pool_state->end, INT32_MAX);
++               return (uint32_t)-1;
++            }
++         }
+ 
+          old.u64 = __sync_lock_test_and_set(&pool_state->u64, new.u64);
+          if (old.next != state.next)
+@@ -835,7 +863,8 @@ anv_state_pool_init(struct anv_state_pool *pool,
                      const char *name,
                      uint64_t base_address,
                      int32_t start_offset,
@@ -65,7 +107,7 @@ index 75cfea86931eb5f6904f4dc159e529c84ba7bb52..b4c89f9f975f8ff5cef5c17ffc5d6918
  {
     /* We don't want to ever see signed overflow */
     assert(start_offset < INT32_MAX - (int32_t)BLOCK_POOL_MEMFD_SIZE);
-@@ -844,7 +857,7 @@ anv_state_pool_init(struct anv_state_pool *pool,
+@@ -844,7 +873,7 @@ anv_state_pool_init(struct anv_state_pool *pool,
  
     VkResult result = anv_block_pool_init(&pool->block_pool, device, name,
                                           base_address + start_offset,
@@ -74,8 +116,48 @@ index 75cfea86931eb5f6904f4dc159e529c84ba7bb52..b4c89f9f975f8ff5cef5c17ffc5d6918
     if (result != VK_SUCCESS)
        return result;
  
+@@ -897,16 +926,28 @@ anv_fixed_size_state_pool_alloc_new(struct anv_fixed_size_state_pool *pool,
+    /* If our state is large, we don't need any sub-allocation from a block.
+     * Instead, we just grab whole (potentially large) blocks.
+     */
+-   if (state_size >= block_size)
+-      return anv_block_pool_alloc(block_pool, state_size, padding);
++   if (state_size >= block_size) {
++      offset = anv_block_pool_alloc(block_pool, state_size, padding);
++      if ((int32_t)offset < 0)
++         futex_wake(&pool->block.end, INT32_MAX);
++      return offset;
++   }
+ 
+  restart:
++   if (block_pool->grow_failed) {
++      futex_wake(&pool->block.end, INT32_MAX);
++      return (uint32_t)-1;
++   }
+    block.u64 = __sync_fetch_and_add(&pool->block.u64, state_size);
+ 
+    if (block.next < block.end) {
+       return block.next;
+    } else if (block.next == block.end) {
+       offset = anv_block_pool_alloc(block_pool, block_size, padding);
++      if ((int32_t)offset < 0) {
++         futex_wake(&pool->block.end, INT32_MAX);
++         return offset;
++      }
+       new.next = offset + state_size;
+       new.end = offset + block_size;
+       old.u64 = __sync_lock_test_and_set(&pool->block.u64, new.u64);
+@@ -1096,6 +1137,8 @@ anv_state_pool_alloc_no_vg(struct anv_state_pool *pool,
+                                                 alloc_size,
+                                                 pool->block_size,
+                                                 &padding);
++   if ((int32_t)offset < 0)
++      return ANV_STATE_NULL;
+    /* Every time we allocate a new state, add it to the state pool */
+    uint32_t idx;
+    UNUSED VkResult result = anv_state_table_add(&pool->table, &idx, 1);
 diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
-index 79f290570eb61c206ccc930d7db7ff2e08b35767..7dfb0984ba821f7b7357da74c30673e04e72e070 100644
+index 79f290570eb61c206ccc930d7db7ff2e08b35767..3789764cd963fd06dad0e149696cd3023677c494 100644
 --- a/src/intel/vulkan_hasvk/anv_device.c
 +++ b/src/intel/vulkan_hasvk/anv_device.c
 @@ -2599,14 +2599,16 @@ VkResult anv_CreateDevice(
@@ -84,7 +166,7 @@ index 79f290570eb61c206ccc930d7db7ff2e08b35767..7dfb0984ba821f7b7357da74c30673e0
                                  "general pool",
 -                                0, GENERAL_STATE_POOL_MIN_ADDRESS, 16384);
 +                                0, GENERAL_STATE_POOL_MIN_ADDRESS, 16384,
-+                                GENERAL_STATE_POOL_MAX_ADDRESS);
++                                GENERAL_STATE_POOL_MAX_ADDRESS + 1);
     if (result != VK_SUCCESS)
        goto fail_batch_bo_pool;
  
@@ -93,7 +175,7 @@ index 79f290570eb61c206ccc930d7db7ff2e08b35767..7dfb0984ba821f7b7357da74c30673e0
                                  "dynamic pool",
 -                                DYNAMIC_STATE_POOL_MIN_ADDRESS, 0, 16384);
 +                                DYNAMIC_STATE_POOL_MIN_ADDRESS, 0, 16384,
-+                                DYNAMIC_STATE_POOL_MAX_ADDRESS);
++                                DYNAMIC_STATE_POOL_MAX_ADDRESS + 1);
     if (result != VK_SUCCESS)
        goto fail_general_state_pool;
  
@@ -103,7 +185,7 @@ index 79f290570eb61c206ccc930d7db7ff2e08b35767..7dfb0984ba821f7b7357da74c30673e0
                                  "instruction pool",
 -                                INSTRUCTION_STATE_POOL_MIN_ADDRESS, 0, 16384);
 +                                INSTRUCTION_STATE_POOL_MIN_ADDRESS, 0, 16384,
-+                                INSTRUCTION_STATE_POOL_MAX_ADDRESS);
++                                INSTRUCTION_STATE_POOL_MAX_ADDRESS + 1);
     if (result != VK_SUCCESS)
        goto fail_dynamic_state_pool;
  
@@ -112,7 +194,7 @@ index 79f290570eb61c206ccc930d7db7ff2e08b35767..7dfb0984ba821f7b7357da74c30673e0
                                  "surface state pool",
 -                                SURFACE_STATE_POOL_MIN_ADDRESS, 0, 4096);
 +                                SURFACE_STATE_POOL_MIN_ADDRESS, 0, 4096,
-+                                SURFACE_STATE_POOL_MAX_ADDRESS);
++                                SURFACE_STATE_POOL_MAX_ADDRESS + 1);
     if (result != VK_SUCCESS)
        goto fail_instruction_state_pool;
  
@@ -122,12 +204,12 @@ index 79f290570eb61c206ccc930d7db7ff2e08b35767..7dfb0984ba821f7b7357da74c30673e0
                                     bt_pool_offset,
 -                                   BINDING_TABLE_POOL_BLOCK_SIZE);
 +                                   BINDING_TABLE_POOL_BLOCK_SIZE,
-+                                   BINDING_TABLE_POOL_MAX_ADDRESS);
++                                   BINDING_TABLE_POOL_MAX_ADDRESS + 1);
     }
     if (result != VK_SUCCESS)
        goto fail_surface_state_pool;
 diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
-index 2b3c3d8519437163657115c8e651d896d87e2af5..36f99c5480173b210e31280a0ef53f2dd930cd27 100644
+index 2b3c3d8519437163657115c8e651d896d87e2af5..0dad50456d3ad6f99afc3b46a54a8923e004c04d 100644
 --- a/src/intel/vulkan_hasvk/anv_private.h
 +++ b/src/intel/vulkan_hasvk/anv_private.h
 @@ -145,18 +145,21 @@ struct intel_perf_query_result;
@@ -163,7 +245,7 @@ index 2b3c3d8519437163657115c8e651d896d87e2af5..36f99c5480173b210e31280a0ef53f2d
  #define CLIENT_VISIBLE_HEAP_MIN_ADDRESS    0x0001c0000000ULL /* 7 GiB */
  #define CLIENT_VISIBLE_HEAP_MAX_ADDRESS    0x0002bfffffffULL
  #define HIGH_HEAP_MIN_ADDRESS              0x0002c0000000ULL /* 11 GiB */
-@@ -572,6 +575,11 @@ struct anv_block_pool {
+@@ -572,6 +575,16 @@ struct anv_block_pool {
      */
     uint64_t start_address;
  
@@ -172,10 +254,15 @@ index 2b3c3d8519437163657115c8e651d896d87e2af5..36f99c5480173b210e31280a0ef53f2d
 +    * pool cannot place BOs over its neighbour's window. */
 +   uint64_t max_address;
 +
++   /* Stela: set (under the device mutex) when pool growth fails
++    * terminally, e.g. the address window is exhausted. Allocators
++    * check it and fail instead of retrying growth forever. */
++   bool grow_failed;
++
     /* The offset from the start of the bo to the "center" of the block
      * pool.  Pointers to allocated blocks are given by
      * bo.map + center_bo_offset + offsets.
-@@ -699,7 +707,8 @@ VkResult anv_block_pool_init(struct anv_block_pool *pool,
+@@ -699,7 +712,8 @@ VkResult anv_block_pool_init(struct anv_block_pool *pool,
                               struct anv_device *device,
                               const char *name,
                               uint64_t start_address,
@@ -185,7 +272,7 @@ index 2b3c3d8519437163657115c8e651d896d87e2af5..36f99c5480173b210e31280a0ef53f2d
  void anv_block_pool_finish(struct anv_block_pool *pool);
  int32_t anv_block_pool_alloc(struct anv_block_pool *pool,
                               uint32_t block_size, uint32_t *padding);
-@@ -713,7 +722,8 @@ VkResult anv_state_pool_init(struct anv_state_pool *pool,
+@@ -713,7 +727,8 @@ VkResult anv_state_pool_init(struct anv_state_pool *pool,
                               const char *name,
                               uint64_t base_address,
                               int32_t start_offset,

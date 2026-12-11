@@ -8,7 +8,7 @@ Subject: [PATCH] hasvk/stela: decouple BINDSTATE gate from EMITBATCH counter
  1 file changed, 13 insertions(+), 11 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index 0b2529d0a5fd30c3be5f5d3aa8b1e6677930a4fc..ea363318c364313923ff6cd155f4ecf8e247890f 100644
+index c5ee81711d10a58e70f60705282983b2b0a39aff..5bc2e99feca5a583a7476947684d4a00629c1eab 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
 @@ -338,19 +338,21 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)

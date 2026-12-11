@@ -8,7 +8,7 @@ Subject: [PATCH] elk/stela: entry unconditional store with lower_returns (v8)
  1 file changed, 32 insertions(+), 2 deletions(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index 51a55f2ccfe06e2054d49c48ef6d799eb3a64307..7b5e7fc5557e531953ebccf74b0be97823862f79 100644
+index 7f057dad64864c6f7f33568555bcf3efe8283522..892f5fc3add450a75b2d49094ec826b5edeba4a6 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
 @@ -6659,6 +6659,37 @@ elk_compile_fs(const struct elk_compiler *compiler,

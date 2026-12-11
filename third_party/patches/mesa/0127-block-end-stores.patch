@@ -10,7 +10,7 @@ Subject: [PATCH] elk/hasvk/stela: block-end stores everywhere, BINDSTATE on
  2 files changed, 22 insertions(+), 12 deletions(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index d761a6cbb85d9b4f65a2a5ce7340fc5558f5be43..f380721e232bf9057ea7753cff8bb0625ce14122 100644
+index 0621f8fa4310208d6cc351afbcd5f791d5e7ccb9..9bf30ef2d95213a31b3f44950d6b4a0893778a28 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
 @@ -6678,16 +6678,26 @@ elk_compile_fs(const struct elk_compiler *compiler,
@@ -49,7 +49,7 @@ index d761a6cbb85d9b4f65a2a5ce7340fc5558f5be43..f380721e232bf9057ea7753cff8bb062
        }
     }
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index ea363318c364313923ff6cd155f4ecf8e247890f..07fc4d09c484b7a0ce6273f3528e76eb1360813c 100644
+index 5bc2e99feca5a583a7476947684d4a00629c1eab..023c3a726f3e7c08bca39cf17f19fcbabeb2d54e 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
 @@ -353,9 +353,9 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)

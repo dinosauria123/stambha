@@ -8,7 +8,7 @@ Subject: [PATCH] elk/stela: revert v8 entry store, log vue map (v9)
  1 file changed, 23 insertions(+), 31 deletions(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index 7b5e7fc5557e531953ebccf74b0be97823862f79..d761a6cbb85d9b4f65a2a5ce7340fc5558f5be43 100644
+index 892f5fc3add450a75b2d49094ec826b5edeba4a6..0621f8fa4310208d6cc351afbcd5f791d5e7ccb9 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
 @@ -6659,37 +6659,6 @@ elk_compile_fs(const struct elk_compiler *compiler,
@@ -49,7 +49,7 @@ index 7b5e7fc5557e531953ebccf74b0be97823862f79..d761a6cbb85d9b4f65a2a5ce7340fc55
     /* Stela diagnostic (v5, boots 281-288 black with the entry square,
      * EOT pin, texture-green, discard strip and both allocators):
      * store opaque green to the color0 output at the very end of
-@@ -7052,6 +7021,29 @@ elk_compile_fs(const struct elk_compiler *compiler,
+@@ -7053,6 +7022,29 @@ elk_compile_fs(const struct elk_compiler *compiler,
                  (unsigned long long)nir->info.inputs_read,
                  (unsigned long long)nir->info.system_values_read[0],
                  (unsigned long long)nir->info.outputs_written);

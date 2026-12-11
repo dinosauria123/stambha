@@ -1432,3 +1432,12 @@ encode/kernel port is still the main line:
   either fragments never spawn or FB writes never land for
   the real prog_data. Next: dump the whole pipeline-batch
   copy at bind (all states) for the big pipeline.
+- Review round 2 on the split PRs (CodeRabbit, PR #129):
+  fixes folded into the Mesa series by autosquash —
+  exclusive pool bounds (MAX+1) and terminal window-exhaustion
+  propagation in the block-pool allocator (0054), removal of
+  the double nir_instr_remove after nir_def_replace (0070),
+  sends-only dump mode plumbed through the generator so
+  ordinary dumps stay complete (0105), and the ln+2 packet
+  length bias in the bind-state dump (0125). Series rebased
+  cleanly (two manual stops); dist build passes.

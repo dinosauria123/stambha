@@ -8,7 +8,7 @@ Subject: [PATCH] elk/stela: keep NIR out of the sends dump
  1 file changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index eab2ab42492afc68080c4ef0baad9a6ab65c43c3..96e54da6c2a3c51257722a33b265f86937b63dc4 100644
+index 98c99cccf35f8eadd7104864311088aa9057c5f5..6cf15f7252a6a3f59f07e1d738889c38c03c1ce6 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
 @@ -6720,7 +6720,9 @@ elk_compile_fs(const struct elk_compiler *compiler,

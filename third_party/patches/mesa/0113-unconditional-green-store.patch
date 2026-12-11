@@ -8,7 +8,7 @@ Subject: [PATCH] elk/stela: unconditional green store, force uses_discard off
  1 file changed, 9 insertions(+), 9 deletions(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index 6b3138f98beede0e35ef77cb3c7f70e3453bcc10..0995f561506193933ba69fe14f083ad1d52d57e6 100644
+index eeec23fa5e127b521693165fa89eae0c6f2ec992..32682a615d3ae7893746c8ca792006502e11ff93 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
 @@ -6679,18 +6679,16 @@ elk_compile_fs(const struct elk_compiler *compiler,

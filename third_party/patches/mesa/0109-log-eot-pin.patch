@@ -9,7 +9,7 @@ Subject: [PATCH] elk/stela: log EOT pin, re-enable whole-shader gradient
  2 files changed, 15 insertions(+), 2 deletions(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index dda97a55052449a774ee6327bc17a12a0d3054b8..2a323c2134fc8f5510105efd7c39f18fe7ba23b0 100644
+index 27109a6766fa669845dda44fda7140fabd118eb2..265d452b6c9398852a747f9e33349095d76dcf14 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
 @@ -6643,7 +6643,7 @@ elk_compile_fs(const struct elk_compiler *compiler,

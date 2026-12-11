@@ -8,10 +8,10 @@ Subject: [PATCH] elk/stela: dump fixed_frag prog_data
  1 file changed, 23 insertions(+)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index 114eec872627b6997756324b47d93d8d218688cd..51a55f2ccfe06e2054d49c48ef6d799eb3a64307 100644
+index 19404bd18295f59c7e0e7478264bc8f67dfeeb70..7f057dad64864c6f7f33568555bcf3efe8283522 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
-@@ -7001,6 +7001,29 @@ elk_compile_fs(const struct elk_compiler *compiler,
+@@ -7002,6 +7002,29 @@ elk_compile_fs(const struct elk_compiler *compiler,
                  (long long)((v8_done - postprocess_done) / 1000000));
     }
  
