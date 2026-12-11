@@ -1359,3 +1359,15 @@ encode/kernel port is still the main line:
 - Next: dump raw batch dwords in the gate and decode
   3DSTATE_PS/WM/CLIP/SBE/BINDING_TABLE_POINTERS offline
   against gen70/gen75 xml.
+- Boot 297 (`e406609d`, raw batch dump): dump #1 printed the
+  full 16 KiB batch (512 dword lines, 247.512-252.255 s) but
+  the print blocked the submit path ~5 s and the guest
+  panicked (Debugger synch pending; apple-wdt reset at
+  254.629 s, RESTART 265.119 s). Boot 298 is the reboot.
+  In dump #1, every 3DSTATE_PS block has all-zero payload
+  dwords except dw1 (KernelStartPointer); WM/CLIP likewise
+  mostly zero. Whether this is pre-patch state at the print
+  site or the executed state is unclear.
+- Build next: PSPACK dump right after the PS pack at pipeline
+  creation (unambiguous), batch dump shrunk to 1x4 KiB to
+  avoid the panic.
