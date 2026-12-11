@@ -1389,3 +1389,11 @@ encode/kernel port is still the main line:
 - Next: log the PS dwords after reloc patching in
   relocate_cmd_buffer (one line), to verify the executed
   KernelStartPointer VA.
+- Boot 301 (`f00d0b82`, reloc PS dump): RELOCPS never fired —
+  relocate_cmd_buffer is not reached (kernel-reloc fallback
+  path taken, or the primary batch BO is not in seen_bbos).
+  EMITBATCH copies correct again. No panic. Reads at
+  524.571-526.645 s zero. Powered off at 683.927 s.
+- Next: dump all state blocks (PS/WM/CLIP/SF/SBE/BTP) from the
+  cmd batch right after the bind-time copy, once, for the
+  btcount=3 fullscreen pipeline; plus STATE_BASE_ADDRESS.
