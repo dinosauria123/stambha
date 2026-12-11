@@ -1381,3 +1381,11 @@ encode/kernel port is still the main line:
   in this loader and is disabled next build.
 - Next: compare pipeline-batch vs cmd-batch PS dwords at
   bind time inside anv_batch_emit_batch (memcpy point).
+- Boot 300 (`78adc1fd`, emit-batch compare): src and dst PS
+  dwords match exactly at all three sampled binds — the
+  pipeline->cmd batch copy is correct. No panic (batch dump
+  disabled). Fullscreen draws at 544.771 s; reads at
+  592.138-597.817 s zero. Still black. Boot ran to 1329.022 s.
+- Next: log the PS dwords after reloc patching in
+  relocate_cmd_buffer (one line), to verify the executed
+  KernelStartPointer VA.
