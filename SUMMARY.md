@@ -1350,3 +1350,12 @@ encode/kernel port is still the main line:
 - Next: gated batch dump (intel_print_batch for the first
   large submits) to inspect the actual 3DSTATE_PS/SF/CLIP/SBE
   and kernel pointers of a real fullscreen draw.
+- Boot 296 (`39a4a940`, gated batch dump): all four gated
+  dumps captured (251.721/257.071/513.992/525.041 s) but
+  intel_print_batch is the release stub ("Batch logging not
+  supported on Release drivers") — the real decoder needs
+  expat, which the loader build lacks. No fatal; powered off
+  at 832.115 s. Screen black as expected.
+- Next: dump raw batch dwords in the gate and decode
+  3DSTATE_PS/WM/CLIP/SBE/BINDING_TABLE_POINTERS offline
+  against gen70/gen75 xml.
