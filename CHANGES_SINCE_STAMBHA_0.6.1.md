@@ -19,7 +19,7 @@ EFI までに加えた変更を、別の AI エディタが同じ編集を再現
 
 | ファイル | 内容 |
 |---|---|
-| `crates/stela-driver-gpu/src/i915.rs` | `handed()` を `!forced && (name == "HASWELL" || anv::opens(device))` に変更。_HASWELL 60 ID を追加_。テストの ≥Gen9 範囲・デバイス数・除外リストを更新 |
+| `crates/stela-driver-gpu/src/i915.rs` | `handed()` を `!forced && (name == "HASWELL" \|\| anv::opens(device))` に変更。_HASWELL 60 ID を追加_。テストの ≥Gen9 範囲・デバイス数・除外リストを更新 |
 | `crates/stela-driver-gpu/src/intel_stolen.rs` | Linux early quirk の `gen6` 方式（GMS bits 7:3、32 MiB 刻み、32-bit BSM）を追加。Haswell の 2 デバイスをテストに追加 |
 | `crates/stela-loader/src/host_firmware/recipes/intel.rs` | `I915_PLATFORMS` の DMC を `Option` 化し、Haswell 60 ID を「DMC 不要」として追加 |
 | `crates/stela-boot/src/engine/gpu/before.rs`, `before/intel.rs` | inventory が空でも `fallback: I915_TARGET` でファームウェア target を作り、VBT を束縛（`select_firmware` に第 5 引数を追加） |
@@ -221,8 +221,11 @@ EFI パーティション (`/dev/sdb1`, 200 MiB) は `udisksctl mount -b /dev/sd
 
 ```sh
 set -e
+# 直前にビルドした profile を指定する（debug ビルドなら debug、
+# リリースビルドなら release）。ビルドと差し替えで同じ値を使うこと。
+PROFILE=debug
 OBJ=$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objcopy
-$OBJ --strip-debug target/boot/x86_64-unknown-uefi/debug/stela.efi /tmp/new.efi
+$OBJ --strip-debug "target/boot/x86_64-unknown-uefi/$PROFILE/stela.efi" /tmp/new.efi
 test -s /tmp/new.efi
 EFI=/run/media/dino/EFI/EFI/BOOT
 # Stage beside the loader first: the rename within the same filesystem is

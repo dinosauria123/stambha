@@ -515,11 +515,11 @@ encode/kernel port is still the main line:
   The sampled-attachment commit is reverted (`e2cdd5732`) and the USB is back
   on the stable magenta baseline `3d33c6f2`.
 - The next build (`c2b3415e`) restores the attachment sampled-read and stops
-  `pipelines::step()`: the boot no longer serializes the store, so no
-  `PIPELINES saved` line appears. If the 226.985 s system-engine fault is
-  gone, it is the store's serialization plan (`Store::update`/`plan`, whose
-  `BTreeMap` collects are the nearest `do_merge`); if it remains, it is the
-  GPU-side `Store::compiled`/cache merge. Write it to the stick and boot 218.
+  `pipelines::step()`, so the boot no longer serializes the store and no
+  `PIPELINES saved` line appears. (Resolved further down: the 226-230 s
+  fault was not the store or its caches but the malformed NIR in
+  `sampled_attachment_texel`, fixed by `06a488e2a`.) Write it to the stick
+  and boot 218.
 - Boot 218/219 (the store-writer diagnostic and the stable magenta) both
   faulted at 228.009 s (`cr2=0x8` in the same Rust BTreeMap) because the
   USB's `stela/store/pipeline.bin` held entries from the crashed

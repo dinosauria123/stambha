@@ -59,9 +59,17 @@ ls -l target/boot/x86_64-unknown-uefi/release/stela-dist.efi target/release/stam
 echo
 echo "Build complete.  To write the stick, mount its Stambha volume first:"
 echo "  udisksctl mount -b /dev/sda2        # or the partition holding STELA"
-echo "  ./target/release/stambha update /run/media/dino/STELA"
+echo "  ./resume-haswell-build.sh --write-usb /run/media/$USER/STELA"
 
 if [[ "${1:-}" == "--write-usb" ]]; then
-    echo "== writing the USB =="
-    ./target/release/stambha update /run/media/dino/STELA
+    # The CLI selects only mounted volumes, and an explicit path is taken
+    # literally: require the caller's mount path rather than a fixed one.
+    target="${2:-}"
+    if [[ -z "$target" ]]; then
+        echo "usage: $0 --write-usb /run/media/$USER/STELA" >&2
+        echo "mount the stick's Stambha volume first (udisksctl mount -b /dev/sda2)" >&2
+        exit 1
+    fi
+    echo "== writing the USB at $target =="
+    ./target/release/stambha update "$target"
 fi
