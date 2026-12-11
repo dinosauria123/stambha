@@ -215,9 +215,12 @@ In order:
    gradient displays (boot 279): the pipeline, binding table and WM/PS
    state all read sane (boots 292-305), so the next discriminator is
    GPU-side tracing of one fullscreen draw rather than more boot cycles.
-2. If the attachment split is sound, retry it; otherwise apply it only to
-   the texture path (`read_texture_deref`) and leave `tile_load`/`load_plane`
-   on the storage image until the BTreeMap fault is fixed.
+2. Keep attachment fetches on the storage image. Routing them through the
+   sampled view returned zero in every mode (boots 266-267: the view's
+   sampled descriptor is always null for attachments), so
+   `load_plane`/`tile_load` stay on the storage image, and the attachment
+   sampled-read split waits until it can be re-tried with GPU-side
+   evidence rather than more boot cycles.
 3. Cache the VkPipelineCache entry for `fixed_frag_lph_cpf`: the store saves
    it (`PIPELINES saved bytes=1432004` in boot 214) but the next boot still
    misses (`GPU STORE miss_us=406s` in boot 215). Find why the saved blob's

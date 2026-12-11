@@ -137,24 +137,30 @@ let shortest = usize::from(self_loop.instructions).saturating_sub(skipped).max(1
 i915 の `wait_panel_status()` が 5 秒 timeout → teardown の WARN 連鎖 → `probe failed: -12`
 （GPU が 1 も起動しない）になっていた。
 
-新規パッチ `third_party/patches/linux/0234-a-haswell-panel-left-on.patch` は
+新規パッチ `third_party/patches/linux/0235-a-haswell-panel-left-on.patch` は
 `intel_pps.c::wait_panel_status()` 本体を修正する（`wait_panel_off()` の待ちだけを
 スキップする初期案は boot 23 で PPS timeout が再発したため不採用）。**eDP は登録したまま**
 にするのが肝（最初に eDP を丸ごとスキップしたところ、CRTC の dotclock=0 で probe が
 別の -ENOMEM になった）:
 
 ```c
-#ifdef CONFIG_STELA
-	intel_reg_t pp_stat_reg = _pp_stat_reg(intel_dp);
-#endif
+static void wait_panel_status(struct intel_dp *intel_dp,
+			      u32 mask, u32 value)
+{
 	...
+	pp_stat_reg = _pp_stat_reg(intel_dp);
+	pp_ctrl_reg = _pp_ctrl_reg(intel_dp);
+
 #ifdef CONFIG_STELA
 	/* PP_CONTROL の書き込みで既に off を要求済み。PP_READY が立たない
-	 *  sequencer は off を報告できないので、待たずに完了とみなす。 */
+	 * sequencer は off を報告できないので、待たずに完了とみなす。 */
 	if (!(intel_de_read(display, pp_stat_reg) & PP_READY))
 		return;
 #endif
-	wait_panel_status(intel_dp, IDLE_OFF_MASK, IDLE_OFF_VALUE);
+
+	drm_dbg_kms(display->drm, ...);	/* 元の待ちループはそのまま */
+	...
+}
 ```
 パッチ series が変わるため `cargo xtask gpu fetch` で checkout を作り直し、
 Linux C を再コンパイル（約 60 分）が必要。
@@ -259,7 +265,7 @@ FATAL は `STAMBHA FATAL`、停止は `STAMBHA STOPPED code=0x..`、再起動は
 | 17 | 約 500 秒でインストーラ到達。約 680 秒で guest が `waitq lock timeout` panic → `stale usbmux stream` | リリース最適化 EFI をビルド |
 | 18 | デバッグ EFI で約 3062 秒まで進むが、`installer: fdr recover` で guest が `Ticket spinlock ... timeout (waiting for 0x2b, owner on CPU 0)` panic → `stale usbmux stream` | **リリース EFI（70 MB, `704cfb10276f8509`）に差し替え済み** |
 | 19-20 | インストール成功。再起動時に PPS タイムアウト | 下記 3.10 |
-| 21 | 再起動後 GPU Start で停止: `i915 ... PPS 0 panel status timeout: PP_STATUS 0x80000008 PP_CONTROL 0x00000007` → `probe failed: -12` | `third_party/patches/linux/0234-a-haswell-panel-left-on.patch` を追加し、リリース EFI（`64ccb3786237eb3d`）に差し替え済み |
+| 21 | 再起動後 GPU Start で停止: `i915 ... PPS 0 panel status timeout: PP_STATUS 0x80000008 PP_CONTROL 0x00000007` → `probe failed: -12` | `third_party/patches/linux/0235-a-haswell-panel-left-on.patch` を追加し、リリース EFI（`64ccb3786237eb3d`）に差し替え済み |
 | 22 | eDP スキップ版で `crtc 53: Can't calculate constants, dotclock = 0!` → 別の `probe failed: -12` | パッチを「eDP は登録したまま `wait_panel_off()` の待ちだけスキップ」に書き換え |
 | 23 | `wait_panel_off()` だけの回避では不足以、PPS timeout が再発（`PP_STATUS 0x80000008`）→ `probe failed: -12` | パッチを `wait_panel_status()` 本体に移し、**PP_READY が立たないなら全 PPS 待ちをスキップ**する方式に変更 |
 | 24 | PPS 待ちは消えたが、probe は別の `-ENOMEM`（GEM/display init）で失敗。WARN は teardown のもの | `i915.disable_display=1` を Rust 側コマンドラインに追加（Rust のみの再ビルド 12 分） |
