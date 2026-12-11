@@ -26,8 +26,12 @@ unset STELA_RELEASE CLANG CXX 2>/dev/null || true
 old_prefix='/run/media/dino/4b8444f7-7e98-465f-a723-8260395ac96a/stambha'
 if grep -rIl "$old_prefix" .tools/gpu >/dev/null 2>&1; then
     echo "== fixing stale venv scripts in .tools/gpu =="
+    # Escape the replacement for sed: the path may hold \ & or the delimiter.
+    escaped=${PWD//\\/\\\\}
+    escaped=${escaped//&/\\&}
+    escaped=${escaped//#/\\#}
     while IFS= read -r file; do
-        sed -i "s#${old_prefix}#${PWD}#g" "$file"
+        sed -i "s#${old_prefix}#${escaped}#g" "$file"
     done < <(grep -rIl "$old_prefix" .tools/gpu)
 fi
 

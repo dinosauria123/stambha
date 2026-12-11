@@ -164,6 +164,10 @@ Three separate problems remain, in the order they block each other.
   `cargo xtask dist`), with `STELA_VULKAN_INTEL_HASVK=1` (and
   `STELA_VULKAN_AMD=1`). Vulkan drivers land in
   `target/gpu/nvk/vulkan-drivers`: `nouveau`, `intel_hasvk`, `amd`.
+  Building a split PR alone is not a working Haswell image: the
+  `intel_hasvk` name is only linked by the full tree, while
+  `crates/stela-driver-gpu/build.rs` accepts `intel`, so merge #130 and
+  #131 (and the patch series, #129) before using this to build a stick.
 - Artifact: `target/boot/x86_64-unknown-uefi/release/stela-dist.efi`
   (85,651,968 B, SHA-256 `c59b1eba…` for the store-adopt isolation test;
   the store-writer isolation test is `c2b3415e…`, also 85,654,528 B;
@@ -203,14 +207,14 @@ Three separate problems remain, in the order they block each other.
 
 In order:
 
-1. Understand the boot 217 host fault before retrying the attachment
-   sampled-read. It is a page fault in a Rust BTreeMap write (`cr2=0x8`,
-   `image+0x21d169f`, near `alloc::collections::btree::node::...do_merge`)
-   at 226.985 s, just as `fixed_frag` starts compiling and `PIPELINES saved`
-   runs. Resolve the exact codegen unit from the PDB section contributions
-   (the contribution list has a gap at that address) or run the same build
-   under a debugger; check whether it is the pipeline store's BTreeMap
-   merge racing a save, or heap corruption from the new NIR.
+1. Find why real fragments of the guest's own prog_data write nothing.
+   The boot 217 fault is understood: `sampled_attachment_texel` built its
+   tex instruction without `nir_def_init` (fixed in `06a488e2a`), so the
+   malformed NIR corrupted the heap; it is not a store or heap bug. What
+   remains is that the real shaders output nothing while the whole-shader
+   gradient displays (boot 279): the pipeline, binding table and WM/PS
+   state all read sane (boots 292-305), so the next discriminator is
+   GPU-side tracing of one fullscreen draw rather than more boot cycles.
 2. If the attachment split is sound, retry it; otherwise apply it only to
    the texture path (`read_texture_deref`) and leave `tile_load`/`load_plane`
    on the storage image until the BTreeMap fault is fixed.

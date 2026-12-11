@@ -1905,6 +1905,11 @@ impl AppleDevices {
             {
                 finished = coprocessor.finish_compose();
             }
+            // Record the completion before the link service, which may
+            // refuse: the finish is already consumed.
+            if let Ok(true) = finished {
+                self.frame_presented = true;
+            }
             self.service_dcp_link(index, cpu, memory, now)?;
             let master = &self.dcp_masters[index];
             if let Some((surface, stream)) = master.surface

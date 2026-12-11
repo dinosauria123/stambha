@@ -143,6 +143,14 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
             if matches!(error, Error::Transport(_))
                 && error.summary().contains("stale usbmux stream")
             {
+                // A stale close after the last acknowledgement is only the
+                // cleanup of an invalidated handle: the restore completed,
+                // and restarting would hand the protocol a second session.
+                if self.session.phase() == Phase::Complete {
+                    self.control = None;
+                    self.complete = true;
+                    return Poll::Ready(Ok(()));
+                }
                 self.retries += 1;
                 self.control = None;
                 self.jobs.clear();

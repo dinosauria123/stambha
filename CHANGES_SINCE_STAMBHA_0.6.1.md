@@ -138,8 +138,10 @@ i915 の `wait_panel_status()` が 5 秒 timeout → teardown の WARN 連鎖 �
 （GPU が 1 も起動しない）になっていた。
 
 新規パッチ `third_party/patches/linux/0234-a-haswell-panel-left-on.patch` は
-`intel_pps.c::wait_panel_off()` を修正する。**eDP は登録したまま**にするのが肝（最初に eDP
-を丸ごとスキップしたところ、CRTC の dotclock=0 で probe が別の -ENOMEM になった）:
+`intel_pps.c::wait_panel_status()` 本体を修正する（`wait_panel_off()` の待ちだけを
+スキップする初期案は boot 23 で PPS timeout が再発したため不採用）。**eDP は登録したまま**
+にするのが肝（最初に eDP を丸ごとスキップしたところ、CRTC の dotclock=0 で probe が
+別の -ENOMEM になった）:
 
 ```c
 #ifdef CONFIG_STELA
@@ -211,9 +213,13 @@ set -e
 OBJ=$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objcopy
 $OBJ --strip-debug target/boot/x86_64-unknown-uefi/debug/stela.efi /tmp/new.efi
 test -s /tmp/new.efi
-cp /run/media/dino/EFI/EFI/BOOT/BOOTX64.EFI /run/media/dino/STELA/stela/BOOTX64.EFI.prevN
-rm /run/media/dino/EFI/EFI/BOOT/BOOTX64.EFI
-cp /tmp/new.efi /run/media/dino/EFI/EFI/BOOT/BOOTX64.EFI
+EFI=/run/media/dino/EFI/EFI/BOOT
+# Stage beside the loader first: the rename within the same filesystem is
+# atomic, so a failed copy never leaves the stick without a bootloader.
+cp /tmp/new.efi "$EFI/BOOTX64.EFI.new"
+test -s "$EFI/BOOTX64.EFI.new"
+cp "$EFI/BOOTX64.EFI" /run/media/dino/STELA/stela/BOOTX64.EFI.prevN
+mv "$EFI/BOOTX64.EFI.new" "$EFI/BOOTX64.EFI"
 # setup.json の stela_version を sha256 の先頭 16 hex に更新（JSON 妥当性を確認）
 ```
 退避済み: `BOOTX64.EFI.stela-backup`（0.6.1 オリジナル）, `.prev`〜`.prev6`。
@@ -224,18 +230,17 @@ cp /tmp/new.efi /run/media/dino/EFI/EFI/BOOT/BOOTX64.EFI
 ## 6. boot.log の解析方法
 
 `EFI/stela/boot.log` は独自バイナリ形式（`STELALOG` magic, version 2, 8 MiB リング）。
-`stambha log` は sudo 必要なので、Python で直接読む:
+`stambha log` が形式を解いてリングの巻き戻しも扱う（現行のブートは `STAMBHA BOOT n`
+マーカー、0.6.1 以前は `STELA BOOT n`）:
 
-```python
-import re
-d = open('/run/media/dino/EFI/EFI/stela/boot.log','rb').read()
-for m in re.finditer(rb'=== STELA BOOT (\d+) ===[^\n]*', d):
-    print(m.group(1).decode(), m.start())
-# 最新 boot の区間を ASCII 化して FATAL/STOPPED/GPU SELECT/CHECKPOINT を grep
+```sh
+./target/release/stambha log EFI/stela/boot.log -o /tmp/boot.txt -y -n
+grep -n '^=== STAMBHA BOOT ' /tmp/boot.txt | tail -3   # 最新ブートの区間
 ```
 
-FATAL は `STELA FATAL`、停止は `STELA STOPPED code=0x11` で検索できる。
-最新の 16 KiB には古い boot のコピーが残るので、先頭側の最新 record を見ること。
+FATAL は `STAMBHA FATAL`、停止は `STAMBHA STOPPED code=0x..`、再起動は
+`STAMBHA RESTART` で検索できる（0.6.1 以前は `STELA FATAL` / `STELA STOPPED`）。
+リングの末尾と先頭には古いブートの断片が回り込むので、`BOOT` マーカーの区間で切る。
 
 ---
 

@@ -719,10 +719,11 @@ fn setup(
     let packages = directory.join("pkgconfig");
     let machine = directory.join("machine.ini");
     let description = sysroot.machine_file(toolchain, &packages)?;
-    // The alias is part of the configuration record, so a change (or a
-    // checkout move) reconfigures Mesa and rewrites the .pc files.
-    let record = format!("{}\nlibdrm_alias {}\n", choice.record(), libdrm_alias());
+    // The full alias path is part of the configuration record, so a change
+    // of temp directory or checkout reconfigures Mesa and rewrites the .pc
+    // files instead of reusing paths that no longer exist.
     let linked = ensure_libdrm_link()?;
+    let record = format!("{}\nlibdrm_alias {}\n", choice.record(), linked.display());
     if configured(directory, build, &sysroot.libc(), &description, &record) {
         return Ok(());
     }

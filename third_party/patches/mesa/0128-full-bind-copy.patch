@@ -5,8 +5,8 @@ Subject: [PATCH] hasvk/stela: full bind copy dump and WM dispatch log
 
 ---
  src/intel/vulkan_hasvk/anv_batch_chain.c | 40 +++++++-----------------
- src/intel/vulkan_hasvk/gfx7_cmd_buffer.c | 12 +++++++
- 2 files changed, 23 insertions(+), 29 deletions(-)
+ src/intel/vulkan_hasvk/gfx7_cmd_buffer.c | 15 +++++++++
+ 2 files changed, 26 insertions(+), 29 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
 index 023c3a726f3e7c08bca39cf17f19fcbabeb2d54e..020b01afff664df6ea1b9bd5381eb70ddc2bd0b8 100644
@@ -64,21 +64,24 @@ index 023c3a726f3e7c08bca39cf17f19fcbabeb2d54e..020b01afff664df6ea1b9bd5381eb70d
                 }
              }
 diff --git a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c b/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
-index ef653ab9f24b01e4841b8a7b0bf7cba7bb63a618..5bea1e175a66d13872ecd4c327c566ee58e28e44 100644
+index ef653ab9f24b01e4841b8a7b0bf7cba7bb63a618..ebd78fc4963cc769389ef87b146184195a2b8b6e 100644
 --- a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
 +++ b/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
-@@ -250,6 +250,18 @@ genX(cmd_buffer_flush_dynamic_state)(struct anv_cmd_buffer *cmd_buffer)
+@@ -250,6 +250,21 @@ genX(cmd_buffer_flush_dynamic_state)(struct anv_cmd_buffer *cmd_buffer)
        };
        GENX(3DSTATE_WM_pack)(NULL, dwords, &wm);
  
-+      /* Stela diagnostic (v17): log the merged WM once. */
++      /* Stela diagnostic (v17): log the WM as it is programmed (the
++       * dynamic dwords ORed with the pipeline's static ones), once. */
 +      {
 +         static bool wm_logged;
 +         if (!wm_logged) {
 +            wm_logged = true;
-+            mesa_logw("STELA WMDRAW (v17): dw0=%08x dw1=%08x "
++            mesa_logw("STELA WMDRAW (v18): dw0=%08x dw1=%08x "
 +                      "threaddispatch=%u force=%d",
-+                      dwords[0], dwords[1], wm.ThreadDispatchEnable,
++                      dwords[0] | pipeline->gfx7.wm[0],
++                      dwords[1] | pipeline->gfx7.wm[1],
++                      wm.ThreadDispatchEnable,
 +                      pipeline->force_fragment_thread_dispatch);
 +         }
 +      }

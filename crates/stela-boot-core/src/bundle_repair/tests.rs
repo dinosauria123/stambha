@@ -493,6 +493,24 @@ fn no_banner_and_a_silent_step_time_out() {
 }
 
 #[test]
+fn an_optional_step_that_outruns_its_deadline_is_skipped_and_the_repair_goes_on() {
+    let mut now = 0;
+    let mut driver = Driver::new(steps(), now);
+    let mut console = Console::new();
+    start(&mut driver, &mut now);
+    // The first diagnostic prints no status; its deadline passes.
+    driver.tick(now + steps()[0].seconds * 1000 + 1);
+    let events = driver.take_events();
+    assert!(events.contains(&Event::TimedOut { index: 0 }), "{events:?}");
+    assert!(
+        events.iter().any(|event| matches!(event, Event::Sent { index: 1, .. })),
+        "{events:?}"
+    );
+    assert!(!events.iter().any(|event| matches!(event, Event::Failed(_))));
+    let _ = console;
+}
+
+#[test]
 fn only_the_current_step_s_status_line_counts() {
     let mut now = 0;
     let mut driver = Driver::new(steps(), now);

@@ -634,6 +634,10 @@ pub enum Event {
         index: usize,
         status: u32,
     },
+    /// An optional step printed no exit status in time; the repair goes on.
+    TimedOut {
+        index: usize,
+    },
     /// The restart was typed; `repaired` when every required step passed.
     Rebooting {
         repaired: bool,
@@ -835,7 +839,7 @@ impl Driver {
                     // An optional diagnostic that overruns its deadline is
                     // skipped (status 0: no exit status was reported); the
                     // repair itself goes on.
-                    self.events.push(Event::Skipped { index, status: 0 });
+                    self.events.push(Event::TimedOut { index });
                     self.advance(index + 1, now);
                 }
             }
@@ -896,6 +900,10 @@ pub fn describe(event: &Event) -> String {
         Event::Passed { index } => format!("BUNDLE REPAIR step {} ok", index + 1),
         Event::Skipped { index, status } => format!(
             "BUNDLE REPAIR step {} exited with status {status}; optional, going on",
+            index + 1
+        ),
+        Event::TimedOut { index } => format!(
+            "BUNDLE REPAIR step {} printed no exit status in time; optional, going on",
             index + 1
         ),
         Event::Rebooting { repaired: true } => {
