@@ -1371,3 +1371,13 @@ encode/kernel port is still the main line:
 - Build next: PSPACK dump right after the PS pack at pipeline
   creation (unambiguous), batch dump shrunk to 1x4 KiB to
   avoid the panic.
+- Boot 299 (`87b0e112`, PSPACK dump): PSPACK proves the PS
+  pack in the pipeline batch is correct at creation
+  (dw2 has btcount=2, dw4 has disp8/attr/maxthreads,
+  dw5 grfstart=4). The shrunk batch dump (128 lines) still
+  blocked the submit path ~1.9 s and the guest panicked
+  (Debugger synch pending, WDT reset 261.799 s, RESTART
+  272.278 s). Batch printing in the submit path is unsafe
+  in this loader and is disabled next build.
+- Next: compare pipeline-batch vs cmd-batch PS dwords at
+  bind time inside anv_batch_emit_batch (memcpy point).
