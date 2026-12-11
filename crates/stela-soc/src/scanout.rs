@@ -261,9 +261,14 @@ pub trait Scanout {
 
     /// Run the monitor at `millihertz`, one of [`Self::refresh_rates`], as
     /// the AP's mode set asks; the model paces at it from then on. A sink
-    /// with one rate refuses.
-    fn set_refresh(&mut self, _millihertz: u32) -> Result<()> {
-        Err(refuse!("the host scanout runs one refresh rate"))
+    /// with one rate accepts reapplication of its current rate (the mode
+    /// set also re-lights the panel) and refuses any other.
+    fn set_refresh(&mut self, millihertz: u32) -> Result<()> {
+        if self.refresh_rates().contains(&millihertz) {
+            Ok(())
+        } else {
+            Err(refuse!("the host scanout runs one refresh rate"))
+        }
     }
 
     /// How long ago, in nanoseconds, the monitor's last vertical blank
@@ -1286,7 +1291,9 @@ impl<'a> Rows<'a> {
             red,
             blue,
             format: mode.format,
-            direct_base: layers.first().is_some_and(|layer| layer.covers_mode(mode)),
+            direct_base: layers
+                .first()
+                .is_some_and(|layer| layer.premultiplied && layer.covers_mode(mode)),
             drawn: Vec::new(),
             scratch: Vec::new(),
             columns,
@@ -1948,11 +1955,16 @@ mod tests {
             })
             .unwrap();
             // The overlay's one on-screen pixel is all of it that is read.
-            assert_eq!(reads, [(44, 16), (76, 16), (112, 4)]);
-            assert_eq!(
-                outputs[..2],
-                [frame.as_ptr(), frame.as_ptr().wrapping_add(16)]
-            );
+            // A premultiplied full base takes the direct path (reads into
+            // the frame rows); a straight base blends over black through
+            // scratch instead, checked by the reference comparison below.
+            if premultiplied {
+                assert_eq!(reads, [(44, 16), (76, 16), (112, 4)]);
+                assert_eq!(
+                    outputs[..2],
+                    [frame.as_ptr(), frame.as_ptr().wrapping_add(16)]
+                );
+            }
             assert_eq!(frame, reference(&layers, MODE, &memory));
         }
 

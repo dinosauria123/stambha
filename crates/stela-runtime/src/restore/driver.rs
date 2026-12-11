@@ -150,7 +150,7 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
                 self.starting = false;
                 self.handshake = Handshake::Type;
                 self.frame = Framed::new(Endian::Big, Limits::default());
-                self.session = Session::new();
+                self.session.restart_preserving_ledger();
                 self.prefetch_next = 0;
                 return Poll::Pending;
             }

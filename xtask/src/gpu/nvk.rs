@@ -661,6 +661,26 @@ fn configured(
         && recorded(CONFIGURATION, arguments)
 }
 
+/// The ASCII path to the vendored libdrm headers: pkgconf escapes
+/// non-ASCII path bytes as `\xx`, which Meson cannot decode, so the
+/// headers are reached through a symlink in the temp directory.
+/// (Re)created on every setup, including cached-configuration returns:
+/// the temp directory may have been cleaned since it was made.
+fn ensure_libdrm_link() -> Result<PathBuf> {
+    let libdrm = third_party("libdrm");
+    let linked = std::env::temp_dir().join("stela-libdrm-src");
+    #[cfg(unix)]
+    {
+        if linked.is_symlink() || linked.is_file() {
+            fs::remove_file(&linked)?;
+        }
+        std::os::unix::fs::symlink(&libdrm, &linked)?;
+    }
+    #[cfg(not(unix))]
+    let linked = libdrm.clone();
+    Ok(linked)
+}
+
 fn setup(
     toolchain: &Toolchain,
     sysroot: &Sysroot,
@@ -673,6 +693,7 @@ fn setup(
     let machine = directory.join("machine.ini");
     let description = sysroot.machine_file(toolchain, &packages)?;
     let record = choice.record();
+    let linked = ensure_libdrm_link()?;
     if configured(directory, build, &sysroot.libc(), &description, &record) {
         return Ok(());
     }
@@ -712,19 +733,6 @@ fn setup(
         }
     }
     fs::create_dir_all(&packages)?;
-    let libdrm = third_party("libdrm");
-    // pkgconf escapes non-ASCII path bytes as `\xx`, which Meson cannot
-    // decode. Give it an ASCII path to the same vendored headers.
-    let linked = std::env::temp_dir().join("stela-libdrm-src");
-    #[cfg(unix)]
-    {
-        if linked.is_symlink() || linked.is_file() {
-            fs::remove_file(&linked)?;
-        }
-        std::os::unix::fs::symlink(&libdrm, &linked)?;
-    }
-    #[cfg(not(unix))]
-    let linked = libdrm.clone();
     fs::write(
         packages.join("libdrm.pc"),
         format!(
@@ -1587,6 +1595,14 @@ mod tests {
             programs: vec!["/build/mesa_clc".into(), "/build/vtn_bindgen2".into()],
             glslang: ("/usr/bin/glslangValidator".into(), "16.2.0".to_owned()),
         };
+        // SAFETY: these variables are only read by Choice::of during the
+        // selection below; the other tests setting them use the same
+        // values, and tests that must not see them construct choices from
+        // the tools-missing path, which env does not affect.
+        unsafe {
+            std::env::set_var("STELA_VULKAN_INTEL", "1");
+            std::env::set_var("STELA_VULKAN_AMD", "1");
+        }
         let with = Choice::new(Ok(tools), false).unwrap();
         assert_eq!(
             with.drivers
@@ -1643,6 +1659,11 @@ mod tests {
         }
         assert!(!with.linked_whole("src/intel/vulkan/libvulkan_intel.so.p/anv_gem.c.o"));
         assert!(!with.linked_whole("src/amd/compiler/libaco.a.p/aco_ir.cpp.o"));
+        // SAFETY: see the set_var above; restore the unset state.
+        unsafe {
+            std::env::remove_var("STELA_VULKAN_INTEL");
+            std::env::remove_var("STELA_VULKAN_AMD");
+        }
     }
 
     /// A release build without the host tools fails, naming the driver its
@@ -1699,6 +1720,11 @@ mod tests {
             error.contains("define no anv_icdGetInstanceProcAddr"),
             "{error}"
         );
+        // SAFETY: see the_drivers_follow_the_host_tools; same values.
+        unsafe {
+            std::env::set_var("STELA_VULKAN_INTEL", "1");
+            std::env::set_var("STELA_VULKAN_AMD", "1");
+        }
         let choice = Choice::new(
             Ok(super::super::clc::Tools {
                 programs: Vec::new(),
@@ -1721,6 +1747,11 @@ mod tests {
                 .owner_of_object(Path::new("/o/stela_anv_nir_options.o"))
                 .is_none()
         );
+        // SAFETY: see the_drivers_follow_the_host_tools; restore unset.
+        unsafe {
+            std::env::remove_var("STELA_VULKAN_INTEL");
+            std::env::remove_var("STELA_VULKAN_AMD");
+        }
     }
 
     /// Mesa is configured again when its Meson arguments, its machine or

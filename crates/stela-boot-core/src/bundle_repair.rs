@@ -829,7 +829,15 @@ impl Driver {
             State::Banner { deadline } if now >= deadline => self.fail(Failure::NoShell),
             State::Prompt { deadline } if now >= deadline => self.fail(Failure::NoPrompt),
             State::Step { index, deadline } if now >= deadline => {
-                self.fail(Failure::Timeout { index })
+                if self.steps[index].required {
+                    self.fail(Failure::Timeout { index })
+                } else {
+                    // An optional diagnostic that overruns its deadline is
+                    // skipped (status 0: no exit status was reported); the
+                    // repair itself goes on.
+                    self.events.push(Event::Skipped { index, status: 0 });
+                    self.advance(index + 1, now);
+                }
             }
             State::Rebooting { quiet, .. } if now >= quiet => self.fail(Failure::NoRestart),
             _ => {}

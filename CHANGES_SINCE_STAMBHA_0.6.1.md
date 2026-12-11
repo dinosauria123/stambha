@@ -207,8 +207,10 @@ cargo build --locked --manifest-path crates/stela-boot/Cargo.toml \
 EFI パーティション (`/dev/sdb1`, 200 MiB) は `udisksctl mount -b /dev/sdb1` でユーザー権限でマウントできる。
 
 ```sh
+set -e
 OBJ=$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objcopy
 $OBJ --strip-debug target/boot/x86_64-unknown-uefi/debug/stela.efi /tmp/new.efi
+test -s /tmp/new.efi
 cp /run/media/dino/EFI/EFI/BOOT/BOOTX64.EFI /run/media/dino/STELA/stela/BOOTX64.EFI.prevN
 rm /run/media/dino/EFI/EFI/BOOT/BOOTX64.EFI
 cp /tmp/new.efi /run/media/dino/EFI/EFI/BOOT/BOOTX64.EFI

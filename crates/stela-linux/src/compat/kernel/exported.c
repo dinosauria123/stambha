@@ -85,7 +85,7 @@ static vm_fault_t mmap_fault(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	const struct exported *memory = vma->vm_private_data;
-	u64 within = (vmf->pgoff - vma->vm_pgoff) << PAGE_SHIFT;
+	u64 within = vmf->pgoff << PAGE_SHIFT;
 	u64 physical = 0;
 
 	for (size_t index = 0; index < memory->count; index++) {

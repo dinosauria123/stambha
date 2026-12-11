@@ -1893,6 +1893,18 @@ impl AppleDevices {
             if !takes_step(written, &devices, || self.dcp_due(index, now)) {
                 continue;
             }
+            // Collect a finished compose before servicing the link: a
+            // mode set in the service retimes the scanout, which a
+            // compose in flight has taken.
+            let mut finished = Ok(false);
+            if let Some(coprocessor) = self
+                .bus
+                .device_mut::<Asc>(master.asc)
+                .filter(|asc| asc.execution_enabled())
+                .and_then(Asc::firmware_mut::<dcp::Coprocessor>)
+            {
+                finished = coprocessor.finish_compose();
+            }
             self.service_dcp_link(index, cpu, memory, now)?;
             let master = &self.dcp_masters[index];
             if let Some((surface, stream)) = master.surface
@@ -1908,15 +1920,12 @@ impl AppleDevices {
                     access: &mut access,
                 });
             }
-            let mut finished = Ok(false);
             let presenting = self
                 .bus
                 .device_mut::<Asc>(master.asc)
                 .filter(|asc| asc.execution_enabled())
                 .and_then(Asc::firmware_mut::<dcp::Coprocessor>)
                 .is_some_and(|coprocessor| {
-                    // A compose that ended finishes its present first.
-                    finished = coprocessor.finish_compose();
                     coprocessor.refresh(now);
                     coprocessor.frame_ready(now)
                 });

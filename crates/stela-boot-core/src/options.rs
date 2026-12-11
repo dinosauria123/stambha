@@ -1499,7 +1499,9 @@ impl System {
     /// plugin repair mend the installed system: none needs a battery, and a
     /// battery macOS read as empty or critical, which it shuts down at, or
     /// whose `lpem` powers the laptop off, would cut that work short. The
-    /// installed macOS takes one, in single-user and safe mode too.
+    /// installed macOS takes one, in safe mode too; a plain `--single-user`
+    /// boot selects the repair driver (see the parser) and is withheld
+    /// with it, as a repair.
     pub fn battery_withheld(&self, restoring: bool) -> Option<&'static str> {
         if restoring || self.install.is_some() || self.restore {
             Some("the macOS installer")

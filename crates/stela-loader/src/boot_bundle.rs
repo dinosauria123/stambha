@@ -525,31 +525,31 @@ impl LoadedImage {
          * against the default before writing, so a different kernel or a
          * build without the global is left untouched.
          */
-        let iokit_debug = (name == "BootKC")
-            .then(|| {
-                // IOKitDebug.cpp defines this in C++: the variable is
-                // mangled unless the declaration reached it under
-                // `extern "C"`, so try both spellings.
-                ["_gIOKitDebug", "_Z11gIOKitDebug", "gIOKitDebug"]
-                    .into_iter()
-                    .find_map(|symbol| {
-                        collection
-                            .symbol_value(&bytes, "com.apple.kernel", symbol)
-                            .ok()
-                            .flatten()
-                            .map(|va| (va - collection.vm_base) as usize)
-                    })
-            })
-            .flatten()
-            .or_else(|| {
-                // An installed KC need not export the global even though the
-                // matching restore KC does. This build places it at this
-                // offset into __DATA; the value check below still guards the
-                // write, so a different layout simply leaves the kernel alone.
-                collection.segment("__DATA").map(|data| {
-                    (data.vm_address - collection.vm_base + 0xa0518) as usize
+        let iokit_debug = (name == "BootKC").then(|| {
+            // IOKitDebug.cpp defines this in C++: the variable is
+            // mangled unless the declaration reached it under
+            // `extern "C"`, so try both spellings.
+            ["_gIOKitDebug", "_Z11gIOKitDebug", "gIOKitDebug"]
+                .into_iter()
+                .find_map(|symbol| {
+                    collection
+                        .symbol_value(&bytes, "com.apple.kernel", symbol)
+                        .ok()
+                        .flatten()
+                        .map(|va| (va - collection.vm_base) as usize)
                 })
-            });
+                .or_else(|| {
+                    // An installed BootKC need not export the global even
+                    // though the matching restore KC does. This build
+                    // places it at this offset into __DATA; the value
+                    // check below still guards the write, so a different
+                    // layout simply leaves the kernel alone. Scoped to
+                    // BootKC only: AuxKC/SPTM/TXM must stay untouched.
+                    collection.segment("__DATA").map(|data| {
+                        (data.vm_address - collection.vm_base + 0xa0518) as usize
+                    })
+                })
+        }).flatten();
         let (mut memory, kept_input) = match bytes {
             Cow::Owned(bytes) if collection.file_is_memory_image(bytes.len()) => (bytes, true),
             bytes => (collection.memory_image(&bytes)?, false),

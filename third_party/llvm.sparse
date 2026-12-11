@@ -3,6 +3,7 @@
 /llvm/lib/
 !/llvm/lib/Target/*/
 /llvm/lib/Target/X86/
+/llvm/lib/Target/X86/**
 /llvm/utils/TableGen/
 /llvm/cmake/
 /llvm/CMakeLists.txt
