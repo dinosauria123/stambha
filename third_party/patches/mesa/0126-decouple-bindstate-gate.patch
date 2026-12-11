@@ -8,7 +8,7 @@ Subject: [PATCH] hasvk/stela: decouple BINDSTATE gate from EMITBATCH counter
  1 file changed, 13 insertions(+), 11 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index e3ff4ee67539a378534c67c50719649c70a3ebc9..914335e00c2eb0116e027df58a6f08f26b9db985 100644
+index 0b2529d0a5fd30c3be5f5d3aa8b1e6677930a4fc..ea363318c364313923ff6cd155f4ecf8e247890f 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
 @@ -338,19 +338,21 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
@@ -43,12 +43,12 @@ index e3ff4ee67539a378534c67c50719649c70a3ebc9..914335e00c2eb0116e027df58a6f08f2
              /* v14: for the btcount=3 (fullscreen) pipeline, also dump
               * the WM/CLIP/SF/SBE/BTP blocks from the copy. */
              if (((src[i + 2] >> 18) & 0xff) == 3) {
-@@ -368,7 +370,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
-                         continue;
-                      if (ln > 12)
-                         ln = 12;
--                     mesa_logw("STELA BINDSTATE (v14): sub=%u at=%u: "
-+                     mesa_logw("STELA BINDSTATE (v15): sub=%u at=%u: "
-                                "%08x %08x %08x %08x %08x %08x %08x %08x "
-                                "%08x %08x %08x %08x %08x %08x",
-                                sub, j * 4,
+@@ -376,7 +378,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+                         if (show > 14)
+                            show = 14;
+                         memcpy(buf, &copy_dst[j], show * 4);
+-                        mesa_logw("STELA BINDSTATE (v14): sub=%u at=%u: "
++                        mesa_logw("STELA BINDSTATE (v15): sub=%u at=%u: "
+                                   "%08x %08x %08x %08x %08x %08x %08x %08x "
+                                   "%08x %08x %08x %08x %08x %08x",
+                                   sub, j * 4,

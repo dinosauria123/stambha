@@ -8,10 +8,10 @@ Subject: [PATCH] elk/stela: unconditional green store, force uses_discard off
  1 file changed, 9 insertions(+), 9 deletions(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index 4bfc46c9893732fc5e49312403bcce084b271cf5..2f4699c033efcdc2c249cc570d0ecb1bab4cb0ad 100644
+index 6b3138f98beede0e35ef77cb3c7f70e3453bcc10..0995f561506193933ba69fe14f083ad1d52d57e6 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
-@@ -6678,18 +6678,16 @@ elk_compile_fs(const struct elk_compiler *compiler,
+@@ -6679,18 +6679,16 @@ elk_compile_fs(const struct elk_compiler *compiler,
           if (!square_logged) {
              square_logged = true;
              mesa_logw("STELA green square %s",
@@ -36,7 +36,7 @@ index 4bfc46c9893732fc5e49312403bcce084b271cf5..2f4699c033efcdc2c249cc570d0ecb1b
              /* The ELK visitor cannot emit a raw jump_return (it aborts,
               * boot 280); lower it to predicated control flow instead. */
              nir_lower_returns(nir);
-@@ -6725,8 +6723,10 @@ elk_compile_fs(const struct elk_compiler *compiler,
+@@ -6727,8 +6725,10 @@ elk_compile_fs(const struct elk_compiler *compiler,
              }
           }
        }

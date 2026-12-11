@@ -8,7 +8,7 @@ Subject: [PATCH] hasvk/stela: compare PS pack source vs copy at bind
  1 file changed, 30 insertions(+), 1 deletion(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index 6079499f39d89ebe55f2140cf2c94c8faef43de6..11b9bd6ba99803f65954381a308df7d30461538d 100644
+index 70f71abd321ffc2c727d262605a7b920df6d1a72..a6805684de2097aefa8d9d8d741f3e64e18f1295 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
 @@ -311,6 +311,7 @@ void

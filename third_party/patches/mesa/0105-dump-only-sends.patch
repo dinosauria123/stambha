@@ -4,25 +4,35 @@ Date: Wed, 9 Dec 2026 16:26:05 +0000
 Subject: [PATCH] elk/stela: dump only sends of the texture-reading shaders
 
 ---
- src/intel/compiler/elk/elk_disasm_info.c | 10 ++++++++++
+ src/intel/compiler/elk/elk_disasm_info.c | 20 ++++++++++++++++++++
  src/intel/compiler/elk/elk_fs.cpp        | 10 +++++++++-
- 2 files changed, 19 insertions(+), 1 deletion(-)
+ 2 files changed, 29 insertions(+), 1 deletion(-)
 
 diff --git a/src/intel/compiler/elk/elk_disasm_info.c b/src/intel/compiler/elk/elk_disasm_info.c
-index 59a9d1878bb1924e719a1149c18bb2457835c67c..6bd21187c0bede6935775a1d05b6a28166a46980 100644
+index 59a9d1878bb1924e719a1149c18bb2457835c67c..fa42d1c2d4dacb51bbecf4e585add62a50d87d09 100644
 --- a/src/intel/compiler/elk/elk_disasm_info.c
 +++ b/src/intel/compiler/elk/elk_disasm_info.c
-@@ -33,6 +33,16 @@ elk_dump_assembly(void *assembly, int start_offset, int end_offset,
+@@ -33,6 +33,26 @@ elk_dump_assembly(void *assembly, int start_offset, int end_offset,
        int start_offset = group->offset;
        int end_offset = next->offset;
  
 +      /* Stela diagnostic: only sends (texture/storage/RT messages) are
-+       * dumped, to keep bring-up logs readable on the huge fixed shader. */
++       * dumped, to keep bring-up logs readable on the huge fixed shader.
++       * Walk every instruction in the group (compacted: 8 bytes,
++       * otherwise 16) so sends after the first instruction are kept. */
 +      {
-+         const struct elk_inst *inst =
-+            (const struct elk_inst *)((const char *)assembly + start_offset);
-+         enum elk_opcode opcode = elk_inst_opcode(isa, inst);
-+         if (opcode != ELK_OPCODE_SEND && opcode != ELK_OPCODE_SENDC)
++         bool has_send = false;
++         for (int off = start_offset; off < end_offset;) {
++            const struct elk_inst *inst =
++               (const struct elk_inst *)((const char *)assembly + off);
++            enum elk_opcode opcode = elk_inst_opcode(isa, inst);
++            if (opcode == ELK_OPCODE_SEND || opcode == ELK_OPCODE_SENDC) {
++               has_send = true;
++               break;
++            }
++            off += elk_inst_cmpt_control(isa->devinfo, inst) ? 8 : 16;
++         }
++         if (!has_send)
 +            continue;
 +      }
 +

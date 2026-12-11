@@ -9,7 +9,7 @@ Subject: [PATCH] hasvk/stela: give Gen7.5 the whole 31-bit PPGTT for its low
  1 file changed, 6 insertions(+), 3 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
-index 38e84c69cce67d5b17b2a4dca31ec1f42097e862..b3b4e237125317c172aa5f63590f614f269adb8c 100644
+index 36f99c5480173b210e31280a0ef53f2dd930cd27..fc061c71f6c7897fe82ed24498eff0ed055116a2 100644
 --- a/src/intel/vulkan_hasvk/anv_private.h
 +++ b/src/intel/vulkan_hasvk/anv_private.h
 @@ -146,12 +146,15 @@ struct intel_perf_query_result;

@@ -4,15 +4,15 @@ Date: Fri, 11 Dec 2026 03:50:09 +0000
 Subject: [PATCH] hasvk/stela: dump bind states and state base address
 
 ---
- src/intel/vulkan_hasvk/anv_batch_chain.c | 30 ++++++++++++++++++++++++
- src/intel/vulkan_hasvk/genX_cmd_buffer.c | 19 +++++++++++++++
- 2 files changed, 49 insertions(+)
+ src/intel/vulkan_hasvk/anv_batch_chain.c | 36 ++++++++++++++++++++++++
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c | 19 +++++++++++++
+ 2 files changed, 55 insertions(+)
 
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index 17a5c86acb875a0f1be2260a1e4fabe3385792e7..e3ff4ee67539a378534c67c50719649c70a3ebc9 100644
+index c2fa2499d991f4114f960be1d991cba428ca3009..0b2529d0a5fd30c3be5f5d3aa8b1e6677930a4fc 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
-@@ -351,6 +351,36 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+@@ -351,6 +351,42 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
                        copy_dst[i], copy_dst[i+1], copy_dst[i+2],
                        copy_dst[i+3], copy_dst[i+4], copy_dst[i+5],
                        copy_dst[i+6]);
@@ -33,16 +33,22 @@ index 17a5c86acb875a0f1be2260a1e4fabe3385792e7..e3ff4ee67539a378534c67c50719649c
 +                        continue;
 +                     if (ln > 12)
 +                        ln = 12;
-+                     mesa_logw("STELA BINDSTATE (v14): sub=%u at=%u: "
-+                               "%08x %08x %08x %08x %08x %08x %08x %08x "
-+                               "%08x %08x %08x %08x %08x %08x",
-+                               sub, j * 4,
-+                               copy_dst[j], copy_dst[j+1], copy_dst[j+2],
-+                               copy_dst[j+3], copy_dst[j+4], copy_dst[j+5],
-+                               copy_dst[j+6], copy_dst[j+7], copy_dst[j+8],
-+                               copy_dst[j+9], copy_dst[j+10],
-+                               copy_dst[j+11], copy_dst[j+12],
-+                               copy_dst[j+13]);
++                     {
++                        /* Bound reads by both packet length and the
++                         * remaining copied data. */
++                        uint32_t show = MIN2(ln + 1, nsrc - j);
++                        uint32_t buf[14] = { 0 };
++                        if (show > 14)
++                           show = 14;
++                        memcpy(buf, &copy_dst[j], show * 4);
++                        mesa_logw("STELA BINDSTATE (v14): sub=%u at=%u: "
++                                  "%08x %08x %08x %08x %08x %08x %08x %08x "
++                                  "%08x %08x %08x %08x %08x %08x",
++                                  sub, j * 4,
++                                  buf[0], buf[1], buf[2], buf[3], buf[4],
++                                  buf[5], buf[6], buf[7], buf[8], buf[9],
++                                  buf[10], buf[11], buf[12], buf[13]);
++                     }
 +                  }
 +               }
 +            }
@@ -50,7 +56,7 @@ index 17a5c86acb875a0f1be2260a1e4fabe3385792e7..e3ff4ee67539a378534c67c50719649c
           }
        }
 diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
-index 18d360b20d9d273b484aff9f780e341775247416..bc5f96576041a67ebbb4a5a7249c4e4a8408a532 100644
+index 8fb85aea01f3998e4302b7967c883035fa06c11f..034de796a91133ffe139c607d296d8b614c7237d 100644
 --- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 +++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 @@ -111,6 +111,11 @@ genX(cmd_buffer_emit_state_base_address)(struct anv_cmd_buffer *cmd_buffer)

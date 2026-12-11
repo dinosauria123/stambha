@@ -4,14 +4,22 @@ Date: Thu, 10 Dec 2026 10:35:09 +0000
 Subject: [PATCH] elk/stela: strip discards from fixed_frag (kill-mask test)
 
 ---
- src/intel/compiler/elk/elk_fs.cpp | 39 +++++++++++++++++++++++++++++++
- 1 file changed, 39 insertions(+)
+ src/intel/compiler/elk/elk_fs.cpp | 41 +++++++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index 423133aecbe04891f298a7f062a1fbb34d7eace6..4bfc46c9893732fc5e49312403bcce084b271cf5 100644
+index 423133aecbe04891f298a7f062a1fbb34d7eace6..6b3138f98beede0e35ef77cb3c7f70e3453bcc10 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
-@@ -6697,6 +6697,45 @@ elk_compile_fs(const struct elk_compiler *compiler,
+@@ -27,6 +27,7 @@
+ #include "compiler/nir/nir_builder.h"
+ #include "util/log.h"
+ #include "util/os_time.h"
++#include "util/u_debug.h"
+ #include "util/u_math.h"
+ 
+ #include <memory>
+@@ -6697,6 +6698,46 @@ elk_compile_fs(const struct elk_compiler *compiler,
        }
     }
  
@@ -21,7 +29,8 @@ index 423133aecbe04891f298a7f062a1fbb34d7eace6..4bfc46c9893732fc5e49312403bcce08
 +    * framebuffer write runs unpredicated. If output appears, the
 +    * kill-mask path (f1.0 sample mask) is what blacks the screen;
 +    * if not, fragments never execute or never reach the RT. */
-+   if (fixed_frag) {
++   if (fixed_frag &&
++       debug_get_bool_option("STELA_STRIP_DISCARDS", false)) {
 +      unsigned removed = 0;
 +      nir_foreach_function_impl(impl, nir) {
 +         nir_foreach_block(block, impl) {
@@ -34,7 +43,7 @@ index 423133aecbe04891f298a7f062a1fbb34d7eace6..4bfc46c9893732fc5e49312403bcce08
 +               case nir_intrinsic_terminate:
 +               case nir_intrinsic_demote_if:
 +               case nir_intrinsic_terminate_if:
-+                  exec_node_remove(&instr->node);
++                  nir_instr_remove(instr);
 +                  removed++;
 +                  break;
 +               default:

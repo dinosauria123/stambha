@@ -8,10 +8,10 @@ Subject: [PATCH] elk/stela: entry unconditional store with lower_returns (v8)
  1 file changed, 32 insertions(+), 2 deletions(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
-index 903e19dc96d140d36dd1886fd24fdf8cd6cbb102..3bc92e6bcf0cf8cb662640d967d36de9f82048fa 100644
+index 51a55f2ccfe06e2054d49c48ef6d799eb3a64307..7b5e7fc5557e531953ebccf74b0be97823862f79 100644
 --- a/src/intel/compiler/elk/elk_fs.cpp
 +++ b/src/intel/compiler/elk/elk_fs.cpp
-@@ -6658,6 +6658,37 @@ elk_compile_fs(const struct elk_compiler *compiler,
+@@ -6659,6 +6659,37 @@ elk_compile_fs(const struct elk_compiler *compiler,
     const int64_t started = os_time_get_nano();
     int64_t postprocess_done = 0, v8_done = 0;
  
@@ -49,7 +49,7 @@ index 903e19dc96d140d36dd1886fd24fdf8cd6cbb102..3bc92e6bcf0cf8cb662640d967d36de9
     /* Stela diagnostic (v5, boots 281-288 black with the entry square,
      * EOT pin, texture-green, discard strip and both allocators):
      * store opaque green to the color0 output at the very end of
-@@ -6718,9 +6749,8 @@ elk_compile_fs(const struct elk_compiler *compiler,
+@@ -6721,9 +6752,8 @@ elk_compile_fs(const struct elk_compiler *compiler,
              }
           }
        }
