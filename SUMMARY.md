@@ -1331,3 +1331,10 @@ encode/kernel port is still the main line:
   from forced uses_discard=false (v8 kept that conditional
   and still faults; v3/v5 without entry lower_returns were
   stable). Do not reintroduce lower_returns on these shaders.
+- Build `837b73c1`: v8 entry store reverted (stable v5/v3
+  diagnostics retained: end-store, discard strip, EOT pin,
+  trivial allocator, progdata + PS/WM/BTHEAD logs), plus a
+  VUEMAP log (VS->FS vue map slots/valid/input_slots_valid)
+  at each fixed_frag compile. Marker-verified in the EFI
+  (v9 present, v8 absent). Store reset. Boot 295 (compile,
+  ~600 s) captures VUEMAP lines to compare with inputs_read.
