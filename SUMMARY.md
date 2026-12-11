@@ -1418,3 +1418,17 @@ encode/kernel port is still the main line:
   the big variant's body is not DCE'd by the end-store).
   Next build inserts the store into every successor-less
   block instead, and gates BINDSTATE on ksp0==0x80000.
+- Boot 304 (`c012aa16`, block-end stores, compile boot):
+  end-store inserted (1 block in first variant), BINDSTATE
+  fired once for the big pipeline (SBE dw1=0x01a01820:
+  readlen=3, readoff=2, nattr=6, swizzle on — sane), but no
+  WM/CLIP/SF/BTP lines from the copy scan. Fullscreen draws
+  at 711.215 s; reads at 690.747-694.002 s zero; DCP zero.
+  Powered off at 1084.682 s. Still black.
+- Boot 305 (`c012aa16`, cache hit): same BINDSTATE SBE line,
+  fullscreen draws at 251.852 s, reads at 250.424-311.724 s
+  zero, DCP zero. Powered off at 362.093 s. Still black.
+- Block-end stores everywhere still produce nothing, so
+  either fragments never spawn or FB writes never land for
+  the real prog_data. Next: dump the whole pipeline-batch
+  copy at bind (all states) for the big pipeline.
