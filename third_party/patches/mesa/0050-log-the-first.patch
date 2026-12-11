@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 07:20:05 +0000
+Subject: [PATCH] hasvk: log the first execbufs and the created context, to
+ name why an init batch is refused
+
+---
+ src/intel/vulkan_hasvk/anv_device.c |  2 ++
+ src/intel/vulkan_hasvk/anv_gem.c    | 13 +++++++++++++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 950c45f53d93b6061d3165bec840d536658510f0..2bb0b7f54f9a3570771f694a92ad8360674dfed0 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -2379,6 +2379,8 @@ anv_device_setup_context(struct anv_device *device,
+       assert(num_queues == 1);
+       if (!intel_gem_create_context(device->fd, &device->context_id))
+          result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
++      fprintf(stderr, "HASVK DEV context_id=%u engine_info=%p\n",
++              device->context_id, (void *) device->physical->engine_info);
+    }
+ 
+    if (result != VK_SUCCESS)
+diff --git a/src/intel/vulkan_hasvk/anv_gem.c b/src/intel/vulkan_hasvk/anv_gem.c
+index e4b560efe2cde60f4e297502d6d39f22d630a2b1..253d4ac648b44bfac6294e81e9dccfb621f58177 100644
+--- a/src/intel/vulkan_hasvk/anv_gem.c
++++ b/src/intel/vulkan_hasvk/anv_gem.c
+@@ -198,6 +198,19 @@ int
+ anv_gem_execbuffer(struct anv_device *device,
+                    struct drm_i915_gem_execbuffer2 *execbuf)
+ {
++   static int trace_count;
++   if (trace_count++ < 16) {
++      struct drm_i915_gem_exec_object2 *objects =
++         (struct drm_i915_gem_exec_object2 *)(uintptr_t)execbuf->buffers_ptr;
++      fprintf(stderr, "HASVK EXEC flags=%#x ctx=%#x count=%u offset=%u len=%u"
++                      " obj0 h=%u off=%#llx fl=%#x reloc=%u\n",
++              execbuf->flags, execbuf->rsvd1, execbuf->buffer_count,
++              execbuf->batch_start_offset, execbuf->batch_len,
++              execbuf->buffer_count ? objects[0].handle : 0,
++              execbuf->buffer_count ? (unsigned long long)objects[0].offset : 0,
++              execbuf->buffer_count ? objects[0].flags : 0,
++              execbuf->buffer_count ? objects[0].relocation_count : 0);
++   }
+    if (execbuf->flags & I915_EXEC_FENCE_OUT)
+       return intel_ioctl(device->fd, DRM_IOCTL_I915_GEM_EXECBUFFER2_WR, execbuf);
+    else

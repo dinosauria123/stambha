@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Tue, 1 Dec 2026 08:02:28 +0000
+Subject: [PATCH] hasvk: keep Gen7.5's state pools and low heap inside the
+ 32-bit VM the kernel can pin
+
+---
+ src/intel/vulkan_hasvk/anv_private.h | 25 ++++++++++++++-----------
+ 1 file changed, 14 insertions(+), 11 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 2b3c3d8519437163657115c8e651d896d87e2af5..38e84c69cce67d5b17b2a4dca31ec1f42097e862 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -145,18 +145,21 @@ struct intel_perf_query_result;
+  * various reasons. This healthy margin prevents reads from wrapping around
+  * 48-bit addresses.
+  */
++/* Stela: a Gen7.5 GPU softpins inside its 32-bit PPGTT, whose kernel VM is
++ * under 2 GiB on this board. Every pool and the low heap sit below 1 GiB,
++ * where the kernel can pin them, instead of spanning 1 to 7 GiB. */
+ #define GENERAL_STATE_POOL_MIN_ADDRESS     0x000000200000ULL /* 2 MiB */
+-#define GENERAL_STATE_POOL_MAX_ADDRESS     0x00003fffffffULL
+-#define LOW_HEAP_MIN_ADDRESS               0x000040000000ULL /* 1 GiB */
+-#define LOW_HEAP_MAX_ADDRESS               0x00007fffffffULL
+-#define DYNAMIC_STATE_POOL_MIN_ADDRESS     0x0000c0000000ULL /* 3 GiB */
+-#define DYNAMIC_STATE_POOL_MAX_ADDRESS     0x0000ffffffffULL
+-#define BINDING_TABLE_POOL_MIN_ADDRESS     0x000100000000ULL /* 4 GiB */
+-#define BINDING_TABLE_POOL_MAX_ADDRESS     0x00013fffffffULL
+-#define SURFACE_STATE_POOL_MIN_ADDRESS     0x000140000000ULL /* 5 GiB */
+-#define SURFACE_STATE_POOL_MAX_ADDRESS     0x00017fffffffULL
+-#define INSTRUCTION_STATE_POOL_MIN_ADDRESS 0x000180000000ULL /* 6 GiB */
+-#define INSTRUCTION_STATE_POOL_MAX_ADDRESS 0x0001bfffffffULL
++#define GENERAL_STATE_POOL_MAX_ADDRESS     0x000003ffffffULL /* 64 MiB */
++#define LOW_HEAP_MIN_ADDRESS               0x000018000000ULL /* 384 MiB */
++#define LOW_HEAP_MAX_ADDRESS               0x00002fffffffULL /* 768 MiB */
++#define DYNAMIC_STATE_POOL_MIN_ADDRESS     0x000004000000ULL /* 64 MiB */
++#define DYNAMIC_STATE_POOL_MAX_ADDRESS     0x000007ffffffULL /* 128 MiB */
++#define BINDING_TABLE_POOL_MIN_ADDRESS     0x000008000000ULL /* 128 MiB */
++#define BINDING_TABLE_POOL_MAX_ADDRESS     0x00000bffffffULL /* 192 MiB */
++#define SURFACE_STATE_POOL_MIN_ADDRESS     0x00000c000000ULL /* 192 MiB */
++#define SURFACE_STATE_POOL_MAX_ADDRESS     0x000013ffffffULL /* 320 MiB */
++#define INSTRUCTION_STATE_POOL_MIN_ADDRESS 0x000014000000ULL /* 320 MiB */
++#define INSTRUCTION_STATE_POOL_MAX_ADDRESS 0x000017ffffffULL /* 384 MiB */
+ #define CLIENT_VISIBLE_HEAP_MIN_ADDRESS    0x0001c0000000ULL /* 7 GiB */
+ #define CLIENT_VISIBLE_HEAP_MAX_ADDRESS    0x0002bfffffffULL
+ #define HIGH_HEAP_MIN_ADDRESS              0x0002c0000000ULL /* 11 GiB */

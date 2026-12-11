@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Wed, 9 Dec 2026 17:15:48 +0000
+Subject: [PATCH] elk/stela: keep NIR out of the sends dump
+
+---
+ src/intel/compiler/elk/elk_fs.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index eab2ab42492afc68080c4ef0baad9a6ab65c43c3..96e54da6c2a3c51257722a33b265f86937b63dc4 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -6720,7 +6720,9 @@ elk_compile_fs(const struct elk_compiler *compiler,
+    }
+ 
+    NIR_PASS(_, nir, elk_nir_move_interpolation_to_top);
+-   elk_postprocess_nir(nir, compiler, debug_enabled,
++   /* Stela diagnostic: keep the sends-only assembly dump readable by
++    * not printing the whole NIR for the dumped shaders. */
++   elk_postprocess_nir(nir, compiler, debug_enabled && !dump_sends,
+                        key->base.robust_flags);
+    postprocess_done = os_time_get_nano();
+ 
