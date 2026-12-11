@@ -1406,3 +1406,15 @@ encode/kernel port is still the main line:
   at 836.856 s. Still black.
 - Fix: decouple the BINDSTATE gate from the EMITBATCH
   counter; scan every bind until the btcount=3 pipeline.
+- Boot 303 (`70a665c2`, BINDSTATE gate fix): BINDSTATE fired
+  once at 259.535 s for an early small pipeline (SBE
+  readlen=1) via a false btcount match; the fullscreen
+  btcount=3 pipeline (created 532.320 s) never dumped.
+  SBA sane. Reads at 735.319-740.340 s zero after draws.
+  Still black. Powered off at 1001.184 s.
+- Working theory for the end-store: nir_impl_last_block is
+  not the exit block for some spirv_to_nir CF shapes (the
+  57-instr variant's hash is unchanged across v2/v3/v5, and
+  the big variant's body is not DCE'd by the end-store).
+  Next build inserts the store into every successor-less
+  block instead, and gates BINDSTATE on ksp0==0x80000.
