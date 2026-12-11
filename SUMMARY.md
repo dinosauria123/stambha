@@ -1441,3 +1441,32 @@ encode/kernel port is still the main line:
   ordinary dumps stay complete (0105), and the ln+2 packet
   length bias in the bind-state dump (0125). Series rebased
   cleanly (two manual stops); dist build passes.
+- Review round 2 on split PR #131 (CodeRabbit, 16 findings):
+  - EFI-swap snippet: set -e + test -s before removing the loader
+  - bundle_repair: optional-step timeouts now skip instead of
+    failing the driver; step tests follow the diagnostics-first
+    order (300 s bound).
+  - plain --single-user keeps running the repair driver, so it
+    is withheld the battery like --bundle-repair; the doc and
+    the options/laptop tests state that contract.
+  - exported.c mmap_fault uses vmf->pgoff directly (the offset
+    was applied twice).
+  - boot_bundle: the __DATA offset fallback is now inside the
+    BootKC branch only (AuxKC/SPTM/TXM untouched).
+  - restore: new Session::restart_preserving_ledger keeps the
+    caller's ledger cursor across the stale-stream restart.
+  - scanout: fixed-rate sinks accept their current rate;
+    direct_base requires premultiplied; transfer_dcp collects
+    a finished compose before servicing the link.
+  - Resources.m returns nil instead of a copied snapshot when
+    the import fails.
+  - llvm.sparse re-includes llvm/lib/Target/X86/** for
+    library_units.
+  - xtask: ensure_libdrm_link before the cached-config return;
+    selection tests set STELA_VULKAN_INTEL/AMD explicitly; the
+    anv requirements test counts substituted() entries.
+  - Split fix: xtask/src/gpu/radv/metal.rs uses the driver API
+    added by split 2, so it moved there; split 3 now compiles
+    standalone (cargo check -p xtask and its crates pass).
+    Sizes: 100 / 95 / 49 files, disjoint and covering the whole
+    haswell-wip diff exactly.
