@@ -1338,3 +1338,15 @@ encode/kernel port is still the main line:
   at each fixed_frag compile. Marker-verified in the EFI
   (v9 present, v8 absent). Store reset. Boot 295 (compile,
   ~600 s) captures VUEMAP lines to compare with inputs_read.
+- Boot 295 (`837b73c1`, vue map dump, compile boot): stable,
+  no fault. VUEMAP: params->vue_map is empty/null for FS
+  compiles (upstream hasvk behaviour on Gfx7; SF does the
+  mapping), while key->input_slots_valid is correctly rich
+  (0x1f00061001 for the big variants, matching inputs_read
+  bits 32-36). Fullscreen draws at 527.960/706.656 s, reads
+  at 682-688 s zero, encode copies run (copied>0) yet DCP
+  nonzero=0/256 — the working image really is zero. Powered
+  off at 708.875 s.
+- Next: gated batch dump (intel_print_batch for the first
+  large submits) to inspect the actual 3DSTATE_PS/SF/CLIP/SBE
+  and kernel pointers of a real fullscreen draw.
