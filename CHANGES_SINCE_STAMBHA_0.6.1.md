@@ -206,7 +206,15 @@ M4=/tmp/opencode/tools-root/usr/bin/m4 \
 cargo xtask boot build
 ```
 
-### リリース EFI（Intel ポートを残すため `xtask dist` ではなく直接ビルド）
+### リリース EFI（`STELA_RELEASE` を設定すると Intel ポートが外れる）
+
+`STELA_RELEASE` を設定したビルドでは `linked_features` が Intel ポートを外す。
+Intel ポートを残すには `STELA_RELEASE` を未設定のままにする。`cargo xtask dist` でも
+同じ選択になるため、以下は同等の直接ビルド手順（代替）である。
+
+`stela-mesa` の `build.rs` は事前にビルド済みの GPU アーカイブを要求するため、
+クリーンツリーでこのコマンドを直接実行すると失敗する。先に上の
+`cargo xtask boot build`（または `STELA_VULKAN_SWRAST=1 cargo xtask gpu nvk`）でアーカイブを作っておくこと。
 
 ```sh
 cargo build --locked --manifest-path crates/stela-boot/Cargo.toml \
@@ -220,6 +228,12 @@ cargo build --locked --manifest-path crates/stela-boot/Cargo.toml \
 
 EFI パーティション (`/dev/sdb1`, 200 MiB) は `udisksctl mount -b /dev/sdb1` でユーザー権限でマウントできる。
 
+- **必要空き容量**: 差し替えは旧 `BOOTX64.EFI` と新しい `.new` を ESP 上に並べるため、
+  空きが「新イメージ + 旧イメージ + boot.log (8 MiB)」以上必要。debug イメージは約
+  110 MB なので、200 MiB の ESP では 2 個並ばない。`df -k "$EFI"` で確認し、足りなければ
+  リリースイメージ（約 85 MB）を使うか、より大きい ESP を用意する。`cp` が途中で
+  失敗しても既存の `BOOTX64.EFI` はそのまま残る（`.new` を消して再試行する）。
+
 ```sh
 set -e
 # 直前にビルドした profile を指定する（debug ビルドなら debug、
@@ -229,6 +243,8 @@ OBJ=$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objco
 $OBJ --strip-debug "target/boot/x86_64-unknown-uefi/$PROFILE/stela.efi" /tmp/new.efi
 test -s /tmp/new.efi
 EFI=/run/media/dino/EFI/EFI/BOOT
+# 旧ローダーと .new が並ぶだけの空きがあるか（上記の必要量）。
+df -k "$EFI"
 # Stage beside the loader first: the rename within the same filesystem is
 # atomic, so a failed copy never leaves the stick without a bootloader.
 cp /tmp/new.efi "$EFI/BOOTX64.EFI.new"
@@ -241,10 +257,14 @@ backup="$STELA/stela/BOOTX64.EFI.prev$(date +%Y%m%d-%H%M%S)"
 test ! -e "$backup"
 cp "$EFI/BOOTX64.EFI" "$backup"
 mv "$EFI/BOOTX64.EFI.new" "$EFI/BOOTX64.EFI"
-# setup.json の stela_version を sha256 の先頭 16 hex に更新（JSON 妥当性を確認）
+# setup.json の stela_version を sha256 の先頭 16 hex に更新し、
+# stela_release もビルドのバージョン（例: 0.6.5）に更新（JSON 妥当性を確認）
 ```
 退避済み: `BOOTX64.EFI.stela-backup`（0.6.1 オリジナル）, `.prev`〜`.prev6`。
 `setup.json.bak`〜`.bak7` も退避済み。
+
+`stela_release` を更新しないと、CLI はこのスティックを古いリリース（`Older`）と
+判定する。`stela_version` と `stela_release` は必ず同じ差し替えで更新すること。
 
 ---
 
@@ -256,8 +276,9 @@ mv "$EFI/BOOTX64.EFI.new" "$EFI/BOOTX64.EFI"
 
 ```sh
 # 先に ./resume-haswell-build.sh（または cargo xtask dist）で CLI を作る。
-./target/release/stambha log /run/media/dino/EFI/EFI/stela/boot.log -o /tmp/boot.txt -y -n
-grep -n '^=== STAMBHA BOOT ' /tmp/boot.txt | tail -3   # 最新ブートの区間
+# `log` は -o の出力ファイルを上書きする（ドライランなし）。消してよいパスを指定する。
+./target/release/stambha log /run/media/dino/EFI/EFI/stela/boot.log -o /tmp/boot.txt -y
+grep -nE '^=== (STAMBHA|STELA) BOOT ' /tmp/boot.txt | tail -3   # 最新ブートの区間（0.6.1 以前は STELA）
 ```
 
 FATAL は `STAMBHA FATAL`、停止は `STAMBHA STOPPED code=0x..`、再起動は
@@ -301,7 +322,8 @@ FATAL は `STAMBHA FATAL`、停止は `STAMBHA STOPPED code=0x..`、再起動は
   （`704cfb10276f8509`, 70 MB, `BOOTX64.EFI.debug-final` に旧 EFI を退避）。
   リリースビルドは 61 分 48 秒（Linux C の再コンパイルを含む）
 - Wi-Fi `8086:08b1` と HD Audio は引き続き非対応（fatal ではない）
-- 実機でインストール完了・macOS 起動の確認はまだ
+- 実機でのインストールは完了している（19-20）。残るのはディスプレイ／デスクトップ表示の検証で、
+  インストーラの成否ではない
 
 ## 9. 別 AI が同じ編集をするときのチェックリスト
 

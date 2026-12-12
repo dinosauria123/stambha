@@ -35,16 +35,19 @@ The stock EFI stopped at `no driver here runs Stambha's Metal device on this Int
 - New Linux patch `0234-a-haswell-panel-left-on.patch`: skip PPS `PP_READY` waits when the panel
   was left on (keep eDP registered — dropping it caused `dotclock = 0`), plus `0235-debug-i915-init.patch`
   early-return in `__engines_record_defaults`.
-- SEP credentials: environment slots 69/75 changed from `PROVIDER` to plain data — removes
-  `performCommand err=-536870201` / `environment variable 75 needs its data provider`.
+- SEP credentials: environment slots 69/75 keep their `PROVIDER` hook (the data
+  provider), so an unstored read is still refused as unmodeled; the temporary
+  plain-data behavior is not used.
 - New boot flags `--no-guest-hid` and `--no-guest-gpu-kext` (current config uses the former) to
   avoid IOUSBHostInterface busy matching and an IORegistry root busy chain.
 
 ## 4. Guest Metal plugin (`guest/stela-gpu/`)
-- `supportsFamily:` answers Apple8/9/10 and the negative "Common" families from the Apple7
-  capability table (macOS 27 QuartzCore/MPSCore ask for them).
-- `newBufferWithBytesNoCopy:` no longer returns `nil` when import fails — it falls back to a
-  private allocation plus copy, logging `(copying)`.
+- `supportsFamily:` answers Apple8/9 and the negative "Common" families from the Apple7
+  capability table (macOS 27 QuartzCore/MPSCore ask for them); Apple10 stays NO until its
+  sampler features are modeled.
+- `newBufferWithBytesNoCopy:` returns `nil` when the guest's pages cannot be wired:
+  it reports the failure instead of falling back to a private allocation plus copy,
+  which would break sharing (later caller writes and GPU writes would miss it).
 - IORegistry dump instrumentation in the kext; `OSBundleRequired = Root` in `Info.plist`.
 - UART console text is mirrored onto the GOP framebuffer and reclaimed after GPU retirement.
 
@@ -65,7 +68,12 @@ The stock EFI stopped at `no driver here runs Stambha's Metal device on this Int
   SEP ACM loop fixed, UART→framebuffer mirroring works, boot log is a 16 MiB ring.
 - Still unsupported (non-fatal): Wi-Fi `8086:08b1`, HD Audio.
 - Build: Rust 1.99.1, `/usr/bin/clang-22`, `STELA_VULKAN_SWRAST=1`,
-  `BISON_PKGDATADIR`/`M4` from `/tmp/opencode/tools-root`. Release EFI is built with
+  `BISON_PKGDATADIR`/`M4` from `/tmp/opencode/tools-root`. Every command below needs the full
+  split series merged (#129 patch series, #130 driver+boot, #131 this PR): a split branch alone
+  has no software Metal device (lavapipe's driver ID is excluded and physical-device selection
+  still requires a PCI identity). The GPU archives must also be built first (`cargo xtask boot
+  build` or `cargo xtask gpu nvk`): on a clean tree `stela-mesa`'s `build.rs` requires them.
+  Release EFI is then built with
   `cargo build --locked --manifest-path crates/stela-boot/Cargo.toml --target x86_64-unknown-uefi
   --target-dir target/boot --release --features nvk,amdgpu,intel`, stripped with `llvm-objcopy`,
   then copied to the ESP as `EFI/BOOT/BOOTX64.EFI`.

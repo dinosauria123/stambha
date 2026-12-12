@@ -2027,16 +2027,18 @@ cd /home/dino/stambha-recovered
 USBまで書き込む場合（USBを挿したまま）:
 
 ```sh
-./resume-haswell-build.sh --write-usb
+./resume-haswell-build.sh --write-usb /run/media/dino/STELA
 ```
 
 手動で実行する場合:
 
 ```sh
+set -e   # a failed build must not reach `stambha update` with an older binary
 export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_TARGET_DIR="$PWD/target"
 export STELA_VULKAN_AMD=1
 export STELA_VULKAN_INTEL_HASVK=1
-unset STELA_RELEASE CLANG CXX
+unset STELA_RELEASE STELA_VULKAN_INTEL STELA_VULKAN_SWRAST CLANG CXX
 
 cargo xtask gpu nvk --jobs 8
 cargo xtask dist
@@ -2053,8 +2055,9 @@ cargo xtask dist
 - **`CLANG`/`CXX`を設定しない**: 現在のGPUツールチェーン指紋は
   `/usr/bin/clang`。変更すると`target/gpu`が削除され、LLVMのフルビルド
   （約1.5時間）が再実行されます。
-- **`cargo xtask gpu fetch --force`を実行しない**: Mesaのhasvkコミットと
-  パッチシリーズが破棄されます。
+- **`cargo xtask gpu fetch --force`を実行しない**: submoduleをリセットして
+  `third_party/patches/mesa` を再適用します。export済みのパッチは復元されますが、
+  exportしていないコミットや作業ツリーの編集は失われます。
 - `third_party/patches/mesa/`と`third_party/mesa`は作業ツリー上で変更あり
   （export済み）。`git checkout -- third_party/patches`や`git clean`で
   消さないでください。

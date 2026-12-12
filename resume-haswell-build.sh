@@ -20,15 +20,47 @@ set -euo pipefail
 # before the build's cd.
 caller_pwd=$PWD
 
+# Validate the write target before any build work: a missing path must not
+# leave the caller waiting through fetch/nvk/dist first.
+write_usb=
+if [[ "${1:-}" == "--write-usb" ]]; then
+    target="${2:-}"
+    if [[ -z "$target" ]]; then
+        echo "usage: $0 --write-usb /run/media/<user>/STELA" >&2
+        echo "mount the stick's Stambha volume first (udisksctl mount -b /dev/sda2)" >&2
+        exit 1
+    fi
+    # A relative path belongs to the caller's directory, not this one.
+    if [[ "$target" != /* ]]; then
+        target="$caller_pwd/$target"
+    fi
+    write_usb="$target"
+fi
+
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 export STELA_VULKAN_AMD=1
 export STELA_VULKAN_INTEL_HASVK=1
-unset STELA_RELEASE CLANG CXX 2>/dev/null || true
+unset STELA_RELEASE STELA_VULKAN_INTEL STELA_VULKAN_SWRAST CLANG CXX 2>/dev/null || true
+# The build, the artifact check and `stambha update` name this directory.
+export CARGO_TARGET_DIR="$PWD/target"
 
 # The .tools/gpu Python venv was copied from an older checkout.  Its scripts
 # keep that checkout's absolute shebang; meson then fails with ENOENT.
 old_prefix='/run/media/dino/4b8444f7-7e98-465f-a723-8260395ac96a/stambha'
+# A venv interpreter link is not text, so the sed repair cannot retarget it:
+# remove a venv whose python3 link dangles, and the install step recreates it.
+if [ -L .tools/gpu/generators/bin/python3 ] && [ ! -e .tools/gpu/generators/bin/python3 ]; then
+    echo "== removing venv with a dangling interpreter link =="
+    rm -rf .tools/gpu/generators
+fi
+# A launcher's shebang rewritten to a path with spaces cannot be executed.
+# Remove the copied venv so the installer recreates its launchers instead;
+# the sed repair below is for other text files only.
+if grep -rIl "$old_prefix" .tools/gpu/generators/bin >/dev/null 2>&1; then
+    echo "== recreating GPU venv launchers for this checkout =="
+    rm -rf .tools/gpu/generators
+fi
 if grep -rIl "$old_prefix" .tools/gpu >/dev/null 2>&1; then
     echo "== fixing stale venv scripts in .tools/gpu =="
     # Escape the replacement for sed: the path may hold \ & or the delimiter.
@@ -44,6 +76,9 @@ fi
 # the vendored libdrm headers; `cargo xtask gpu nvk` recreates it on every
 # setup, including when it reuses a cached configuration (the temp directory
 # may have been cleaned since it was made), so nothing to repair here.
+
+echo "== installing the pinned GPU build tools =="
+cargo xtask gpu fetch
 
 echo "== GPU build: nouveau + intel_hasvk + amd =="
 cargo xtask gpu nvk --jobs 8
@@ -66,19 +101,7 @@ echo "Build complete.  To write the stick, mount its Stambha volume first:"
 echo "  udisksctl mount -b /dev/sda2        # or the partition holding STELA"
 echo "  ./resume-haswell-build.sh --write-usb /run/media/<user>/STELA"
 
-if [[ "${1:-}" == "--write-usb" ]]; then
-    # The CLI selects only mounted volumes, and an explicit path is taken
-    # literally: require the caller's mount path rather than a fixed one.
-    target="${2:-}"
-    # A relative path belongs to the caller's directory, not this one.
-    if [[ -n "$target" && "$target" != /* ]]; then
-        target="$caller_pwd/$target"
-    fi
-    if [[ -z "$target" ]]; then
-        echo "usage: $0 --write-usb /run/media/<user>/STELA" >&2
-        echo "mount the stick's Stambha volume first (udisksctl mount -b /dev/sda2)" >&2
-        exit 1
-    fi
-    echo "== writing the USB at $target =="
-    ./target/release/stambha update "$target"
+if [[ -n "$write_usb" ]]; then
+    echo "== writing the USB at $write_usb =="
+    ./target/release/stambha update "$write_usb"
 fi

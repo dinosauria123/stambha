@@ -1412,6 +1412,27 @@ impl Methods {
             return;
         }
         self.apply_power();
+        // A display taken after start can run another rate than the one the
+        // guest asked for (the firmware framebuffer's, or the output's
+        // nearest): follow the scanout's actual rate, so vblanks and the
+        // published refresh move together with the monitor instead of
+        // pacing at the refused one.
+        let actual = self
+            .scanout
+            .as_ref()
+            .map(|scanout| scanout.refresh_millihertz());
+        if let Some(rate) = actual {
+            let ticks = refresh_ticks(rate);
+            if ticks != self.refresh_ticks {
+                self.refresh_ticks = ticks;
+                if let Err(reason) = self.publish_property(
+                    DISPLAY_REFRESH,
+                    modes::display_refresh(self.refresh_ticks, COUNTER_HZ),
+                ) {
+                    self.refusal(format!("DCP refresh property not published: {reason}"));
+                }
+            }
+        }
         if let Some(scanout) = self.scanout.as_mut()
             && scanout.queued()
             && let Err(reason) = scanout.flush()
@@ -2139,7 +2160,9 @@ impl Methods {
         let ticks = refresh_ticks(refresh);
         // Set the scanout even when the rate did not move: the DCP's mode
         // set is also what leaves the firmware panel's backlight off, and the
-        // scanout's set_refresh re-applies it.
+        // scanout's set_refresh re-applies it. A failure at the same rate is
+        // still a failed reapplication and is reported (an unattached
+        // display accepts the advertised rate in the scanout itself).
         self.scanout
             .as_mut()
             .ok_or_else(|| refuse!("the DCP has no scanout to set the refresh of"))?

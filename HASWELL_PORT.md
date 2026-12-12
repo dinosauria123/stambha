@@ -22,12 +22,12 @@
 
 - `third_party/linux` は **Linux 7.2.12**。`include/drm/intel/pciids.h:222-232` に `INTEL_HSW_GT2_IDS`（`0x0a16` と `0x0416`）、`drivers/gpu/drm/i915/i915_pci.c:386-408` に `G75_FEATURES` / `HSW_PLATFORM` / `hsw_gt2_info`、`:822` で登録済み。
 - つまり「Linux に Haswell ドライバが無い」のが原因ではない。塞いでいるのは `crates/stela-driver-gpu/src/i915.rs:53-62` の `admits()` が `anv::opens()` を要求し、`anv.rs:58-66` が Haswell を hasvk に回すこと。
-- Stela の Linux 設定は `CONFIG_ACPI` / `CONFIG_INPUT` を外しており（`crates/stela-linux/src/compat/generated/autoconf.h:146-148`）、独自 ACPICA は namespace のみ。`aml.rs:1253-1257` の `capabilities = 0` でハードウェアモードは常にオフ。
+- Stela の Linux 設定は `CONFIG_ACPI` / `CONFIG_INPUT` を外しており（`crates/stela-linux/src/compat/generated/autoconf.h:146-148`）、独自 ACPICA は namespace のみ。`--acpi-hardware` を指定すると（`--no-acpi-hardware` が優先しない限り）hardware mode が有効になり、`HostAcpi` は `FULL_CAPABILITIES` を選ぶ。有効化は条件付きで、ファームウェア/EC の実装によっては失敗し得る。
 - Haswell に効き得る既存パッチ: `0229`（GTT mmap）、`0231`/`0232`（drm cache writeback）、`0233`（i915 パネル PWM バックライト）。Haswell 専用パッチはなし。
 
 ## ブート／実機側の追加事実（調査結果）
 
-- このブランチには `--acpi-hardware` は存在しない。代わりに `--laptop auto` が battery/lid/brightness/trackpad を付与するが、`crates/stela-boot/src/engine/aml.rs:1253-1257` が `capabilities = 0` を固定しており、EC・バッテリー・AC・蓋・UCSI は常にオフ。代替は `--test-battery PERCENT,STATE`。
+- `--acpi-hardware` は存在し、`--no-acpi-hardware` が優先しない限り hardware mode を有効にする（`aml.rs` の capabilities は固定 0 ではない）。有効化は条件付きで、ファームウェア/EC の実装によっては初期化に失敗し得る。`--laptop auto` が battery/lid/brightness/trackpad を付与する。代替は `--test-battery PERCENT,STATE`。
 - Wi-Fi 8086:08b1 は `crates/stela-driver-net/src/wifi/unsupported.rs:17-19` で明示的に非対応。対応カード（Intel AX2xx / MT7925 / RTL8822CE / RTL8852CE）または USB Ethernet + `--guest-network` が必要。
 - キーボードは `--input` を明示すれば i8042 が使える見込み。非 precision タッチパッドは非対応。
 - log の Data ボリューム error 66 は「初期 mount」ではなく repair のオプション step 8 の **read-only 再マウント** (`mount -u -r /System/Volumes/Data`) の失敗。step 8 は `required: false` で続行され、`reboot -q` 後に fsck boot task が kill されて panic したが、因果は推測（未証明）。再インストール / `stambha repair` / step 8 と reboot 手順の修正が選択肢。

@@ -259,20 +259,13 @@ std::string getProcessTriple() { return "x86_64-unknown-linux-gnu"; }
 
 // These classes' private headers are not on the include path. Their names
 // and method signatures are enough for the linker: the image loads no COFF
-// or Mach-O object, so a null loader is never used.
-struct RuntimeDyldCOFF {
-	static std::unique_ptr<RuntimeDyldCOFF>
-	create(Triple::ArchType, RuntimeDyld::MemoryManager &, JITSymbolResolver &);
-};
+// or Mach-O object, so a null loader is never used. RuntimeDyldCOFF's real
+// factory is built (the software JIT emits COFF objects); only MachO's
+// source is skipped, so its factory is defined here alone.
 struct RuntimeDyldMachO {
 	static std::unique_ptr<RuntimeDyldMachO>
 	create(Triple::ArchType, RuntimeDyld::MemoryManager &, JITSymbolResolver &);
 };
-std::unique_ptr<RuntimeDyldCOFF>
-RuntimeDyldCOFF::create(Triple::ArchType, RuntimeDyld::MemoryManager &, JITSymbolResolver &)
-{
-	return nullptr;
-}
 std::unique_ptr<RuntimeDyldMachO>
 RuntimeDyldMachO::create(Triple::ArchType, RuntimeDyld::MemoryManager &, JITSymbolResolver &)
 {

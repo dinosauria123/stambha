@@ -52,6 +52,12 @@ struct Transfer<H> {
 }
 /// Leave capacity for the control stream and an independently owned proxy.
 const DATA_STREAMS: usize = 6;
+/// How long a restore waits for the guest to reconnect after its USB reset
+/// before the interruption is a failure: long enough for a detach and
+/// re-enumeration, short enough that a guest which never returns is told.
+const RECONNECT_SECONDS: u64 = 120;
+/// The same bound in polls, for a host without a wall clock.
+const RECONNECT_POLLS: u32 = 60_000;
 #[derive(Clone, Copy)]
 enum Handshake {
     Type,
@@ -76,6 +82,11 @@ pub struct Driver<R, H> {
     complete: bool,
     /// How many stale-stream restarts this driver has made.
     retries: u32,
+    /// After a stale-stream restart, the wall-clock second (and the polls
+    /// without a clock, [`RECONNECT_POLLS`]) past which the guest not
+    /// reconnecting is a failure instead of an endless wait.
+    reconnect_deadline: Option<u64>,
+    reconnect_polls: u32,
     /// The job [`Self::prefetch`] reads for first: the one a call left
     /// unread when its time was over.
     prefetch_next: usize,
@@ -99,6 +110,8 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
             failure: None,
             complete: false,
             retries: 0,
+            reconnect_deadline: None,
+            reconnect_polls: 0,
             prefetch_next: 0,
         })
     }
@@ -142,7 +155,39 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
         if self.complete {
             return Poll::Ready(Ok(()));
         }
+        // A reply accepted in the previous poll's `work` leaves the
+        // handshake at Hardware/Started after `poll_inner` returned: the
+        // reconnect wait ended then, even if the clock crossed the deadline
+        // before this poll.
+        if self.control.is_some() && !matches!(self.handshake, Handshake::Type) {
+            self.reconnect_deadline = None;
+            self.reconnect_polls = 0;
+        }
+        // A guest that does not come back after the restore's USB reset must
+        // not leave the restore pending forever: after the restart, bound the
+        // wait with the host's wall clock (or, without one, a poll count).
+        if let Some(deadline) = self.reconnect_deadline {
+            let expired = match self.answers.clock.as_mut() {
+                Some(clock) => clock() >= deadline,
+                None => false,
+            };
+            if expired || self.reconnect_polls >= RECONNECT_POLLS {
+                let error =
+                    Error::Transport("the guest did not reconnect after the restore's USB reset".into());
+                self.failure = Some(error.clone());
+                self.reconnect_deadline = None;
+                return Poll::Ready(Err(error));
+            }
+            self.reconnect_polls = self.reconnect_polls.saturating_add(1);
+        }
         let result = self.step(ports, read_ahead_only);
+        // A handle alone is only a connecting stream: keep the reconnect
+        // deadline until the control session answers (the handshake leaves
+        // QueryType), so an unanswered SYN still reaches its bound.
+        if self.control.is_some() && !matches!(self.handshake, Handshake::Type) {
+            self.reconnect_deadline = None;
+            self.reconnect_polls = 0;
+        }
         if let Poll::Ready(Err(error)) = &result {
             // A USB detach resets the mux and invalidates every stream handle.
             // This happens late in the restore, after the GPU has started, so
@@ -161,6 +206,11 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
                     return Poll::Ready(Ok(()));
                 }
                 self.retries += 1;
+                self.reconnect_deadline = Some(match self.answers.clock.as_mut() {
+                    Some(clock) => clock().saturating_add(RECONNECT_SECONDS),
+                    None => u64::MAX,
+                });
+                self.reconnect_polls = 0;
                 self.control = None;
                 self.jobs.clear();
                 self.received = None;

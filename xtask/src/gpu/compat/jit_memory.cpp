@@ -10,8 +10,10 @@
 
 // The hooks are declared here rather than in stela/host.h: adding them to
 // that header would make every Mesa C unit that reads it compile again. The
-// image supplies the definitions in stela-boot's GPU code module; the hosted
-// harnesses supply them in their own hosts.
+// image supplies the definitions in stela-boot's GPU code module, which is
+// part of the companion split PR (#130); the hosted harnesses supply them in
+// their own hosts. A standalone #131 SWRAST image (without #130) has no
+// definitions for these three symbols and does not link a usable image.
 extern "C" {
 void *stela_libc_code_alloc(size_t size);
 int stela_libc_code_release(void *address, size_t size);
@@ -67,7 +69,13 @@ std::error_code sys::Memory::protectMappedMemory(const MemoryBlock &Block, unsig
 	int writable = (Flags & MF_WRITE) != 0;
 	int result = stela_libc_code_protect(Block.base(), Block.allocatedSize(), executable,
 					     writable);
-	return code_error(reinterpret_cast<void *>(static_cast<intptr_t>(result)));
+	if (result == 0)
+		return std::error_code();
+	// The hook answers a positive value for a rejected request and a
+	// negative errno for an error; LLVM treats only zero as success.
+	if (result > 0)
+		return std::error_code(EINVAL, std::generic_category());
+	return std::error_code(-result, std::generic_category());
 }
 
 void sys::Memory::InvalidateInstructionCache(const void *Addr, size_t Len)

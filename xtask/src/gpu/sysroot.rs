@@ -140,9 +140,10 @@ impl Sysroot {
         link.push("-lc".to_owned());
         link_cxx.extend(["-lc++".to_owned(), "-lc".to_owned()]);
         // lavapipe needs LLVM's code generator; Meson's LLVM dependency in a
-        // cross build looks for llvm-config, and expects the shared library
-        // its `--link-shared` reports to exist. Distributions keep that one
-        // beside /usr/bin while the toolchain's own static release has none.
+        // cross build looks for llvm-config, and expects the shared libraries
+        // its `--link-shared --libfiles` names to exist in its libdir.
+        // Distributions keep them beside /usr/bin while the toolchain's own
+        // static release has none.
         let candidates = [
             toolchain.clang.parent().map(|dir| dir.join("llvm-config")),
             Some(std::path::PathBuf::from(format!(
@@ -155,22 +156,62 @@ impl Sysroot {
             .into_iter()
             .flatten()
             .find(|path| {
-                path.is_file()
-                    && std::process::Command::new(path)
-                        .arg("--libdir")
-                        .output()
-                        .ok()
-                        .is_some_and(|out| {
-                            out.status.success()
-                                && std::fs::read_dir(String::from_utf8_lossy(&out.stdout).trim())
-                                    .is_ok_and(|entries| {
-                                        entries.filter_map(Result::ok).any(|entry| {
-                                            let name = entry.file_name();
-                                            let name = name.to_string_lossy();
-                                            name.starts_with("libLLVM") && name.contains(".so")
-                                        })
-                                    })
-                        })
+                if !path.is_file() {
+                    return false;
+                }
+                let Ok(libdir) = std::process::Command::new(path).arg("--libdir").output()
+                else {
+                    return false;
+                };
+                if !libdir.status.success() {
+                    return false;
+                }
+                let libdir = String::from_utf8_lossy(&libdir.stdout).trim().to_owned();
+                let has_shared = std::fs::read_dir(&libdir).is_ok_and(|entries| {
+                    entries.filter_map(Result::ok).any(|entry| {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        name.starts_with("libLLVM") && name.contains(".so")
+                    })
+                });
+                if !has_shared {
+                    return false;
+                }
+                // `--link-shared --libfiles` names the shared library paths
+                // Meson links; each must exist in the libdir this candidate
+                // reports, or another version's library would be selected
+                // beside it. `--quote-paths` quotes a path containing spaces;
+                // an older llvm-config without it falls back to the plain
+                // form.
+                let quoted = std::process::Command::new(path)
+                    .args(["--link-shared", "--libfiles", "--quote-paths"])
+                    .output();
+                let files = match quoted {
+                    Ok(output) if output.status.success() => output,
+                    _ => {
+                        let Ok(output) = std::process::Command::new(path)
+                            .args(["--link-shared", "--libfiles"])
+                            .output()
+                        else {
+                            return false;
+                        };
+                        output
+                    }
+                };
+                if !files.status.success() {
+                    return false;
+                }
+                let files = String::from_utf8_lossy(&files.stdout);
+                // `--libfiles` prints the paths as shell words: LLVM's
+                // shared component libraries can share one line.
+                let Some(words) = shlex::split(&files) else {
+                    return false;
+                };
+                !words.is_empty()
+                    && words.iter().all(|word| {
+                        let file = std::path::Path::new(word);
+                        file.is_file() && file.starts_with(&libdir)
+                    })
             })
             .map_or(String::new(), |path| {
                 format!("llvm-config = '{}'\n", slashed(&path))

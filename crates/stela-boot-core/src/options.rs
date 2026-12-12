@@ -406,6 +406,25 @@ pub const fn intel_ccs_line(on: bool) -> &'static str {
     }
 }
 
+/// Turns on the hasvk/ELK bring-up diagnostics (`STELA_TRACE=1` for Mesa;
+/// `--stela-trace`). The boot target has no environment for Mesa's
+/// `getenv` to read, so the compat libc that links Mesa (with the GPU
+/// stack, not in this crate) answers `STELA_TRACE` from this flag
+/// instead; without it every diagnostic gate stays off and the boot
+/// log carries none of the hasvk/ELK lines the bring-up relies on. A
+/// hand-written opt-in setup never writes, so the options revision stays.
+pub const STELA_TRACE: &str = "--stela-trace";
+
+/// The boot log's line of what [`STELA_TRACE`] chose.
+pub const fn stela_trace_line(on: bool) -> &'static str {
+    if on {
+        "GPU STELA TRACE on (--stela-trace): hasvk/ELK bring-up diagnostics are logged"
+    } else {
+        "GPU STELA TRACE off: hasvk/ELK bring-up diagnostics are silent; \
+         --stela-trace on the startup choice's line turns them on"
+    }
+}
+
 /// `--gpu-aspm`'s value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum GpuAspm {
@@ -734,13 +753,18 @@ pub struct System {
     /// partition instead (`SERIAL:GUID`).
     pub preboot: Option<Target>,
     /// Allow SIP-protected filesystem writes for this explicit maintenance boot.
+    /// `--bundle-repair`'s parse sets it too: the automatic repair is a
+    /// maintenance boot with protection off, recorded at its own trigger
+    /// rather than inferred from `bundle_repair` in the engine.
     pub maintenance_write: bool,
     /// Boot the installed system single-user, for maintenance at its console.
     pub single_user: bool,
-    /// This boot is the automatic Metal plugin repair NVRAM asked for
-    /// (`--bundle-repair`, never from `stela.cfg`): single-user with
-    /// filesystem protection off, its console driven by the engine
-    /// (`bundle_repair`).
+    /// Run the repair maintenance driver at the console: the automatic
+    /// Metal plugin repair NVRAM asked for (`--bundle-repair`, never from
+    /// `stela.cfg`), and a plain `--single-user` boot, whose otherwise
+    /// unanswered shell the driver types commands into. Single-user with
+    /// filesystem protection off is the repair's alone, through
+    /// `maintenance_write`; `--single-user` keeps protection on.
     pub bundle_repair: bool,
     /// Keep the newest presented frame in host memory for a debugger to read:
     /// a passed-through GPU's picture otherwise leaves only through its port.
@@ -750,6 +774,8 @@ pub struct System {
     pub gpu_strict_families: bool,
     /// Keep Intel's CCS compression on ([`INTEL_CCS`]).
     pub intel_ccs: bool,
+    /// Log the hasvk/ELK bring-up diagnostics ([`STELA_TRACE`]).
+    pub stela_trace: bool,
     /// The NVRAM boot volume the loader chose (`--boot-volume`), naming the
     /// Preboot disk's container and volume group.
     pub boot_volume: Option<BootVolume>,
@@ -1074,6 +1100,7 @@ impl Default for System {
             scanout_mirror: false,
             gpu_strict_families: false,
             intel_ccs: false,
+            stela_trace: false,
             boot_command: None,
             upgrade: false,
             recovery: None,
@@ -1730,10 +1757,20 @@ impl fmt::Display for System {
         line.flag(boot_selection::SAFE_BOOT_OPTION, self.safe_boot)?;
         line.flag(MAINTENANCE_WRITE, self.maintenance_write)?;
         line.flag(SINGLE_USER, self.single_user)?;
-        line.flag(boot_selection::BUNDLE_REPAIR_OPTION, self.bundle_repair)?;
+        // `--bundle-repair` is written only with its automatic-repair
+        // provenance (`maintenance_write`, set by that token's parse): a
+        // `bundle_repair` the parser derived from `--single-user` is
+        // written as `--single-user` alone and re-derived there, so the
+        // token never turns a single-user boot into a repair boot (with
+        // filesystem protection off) on the next parse.
+        line.flag(
+            boot_selection::BUNDLE_REPAIR_OPTION,
+            self.bundle_repair && self.maintenance_write,
+        )?;
         line.flag(SCANOUT_MIRROR, self.scanout_mirror)?;
         line.flag(GPU_STRICT_FAMILIES, self.gpu_strict_families)?;
         line.flag(INTEL_CCS, self.intel_ccs)?;
+        line.flag(STELA_TRACE, self.stela_trace)?;
         line.flag(boot_selection::UPGRADE_OPTION, self.upgrade)?;
         line.flag(
             boot_selection::PAIRED_RECOVERY_OPTION,

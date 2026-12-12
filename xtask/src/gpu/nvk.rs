@@ -767,7 +767,7 @@ fn setup(
         packages.join("libdrm.pc"),
         format!(
             "Name: libdrm\nDescription: vendored headers\nVersion: {LIBDRM_VERSION}\n\
-             Cflags: -I{0} -I{0}/include/drm\n",
+             Cflags: -I\"{0}\" -I\"{0}/include/drm\"\n",
             slashed(&linked)
         ),
     )?;
@@ -775,7 +775,7 @@ fn setup(
         packages.join("libdrm_amdgpu.pc"),
         format!(
             "Name: libdrm_amdgpu\nDescription: built from its sources\nVersion: {LIBDRM_VERSION}\n\
-             Cflags: -I{0} -I{0}/amdgpu -I{0}/include/drm\n",
+             Cflags: -I\"{0}\" -I\"{0}/amdgpu\" -I\"{0}/include/drm\"\n",
             slashed(&linked)
         ),
     )?;
@@ -1186,7 +1186,15 @@ fn units(
         let (file, words) = model(driver)?;
         for name in driver.stand_ins {
             let source = compat.join("mesa").join(format!("{name}.c"));
-            units.push(like(file, words, &source, name, &[]));
+            // The ELK/BRW nir_options return form is the build's choice,
+            // not a header's presence: ANV's include path sees the ELK
+            // header too. Define the discriminator for hasvk stand-ins.
+            let added: Vec<String> = if driver.name == "intel_hasvk" {
+                vec!["-DSTELA_HASVK_ANV".to_string()]
+            } else {
+                Vec::new()
+            };
+            units.push(like(file, words, &source, name, &added));
         }
         for library in driver.libraries {
             let mut defines: Vec<String> = library
@@ -1464,6 +1472,11 @@ pub fn build(jobs: u16) -> Result<()> {
     common.push(format!("-I{}", gpu().join("compat/mesa").display()));
     let ninja = tool("ninja", GENERATORS)?;
     let cxx = super::llvm::cxx_flags(&common);
+    // A failed rebuild leaves this marker: image-test must not consume the
+    // old response files against sources that no longer match them. It is
+    // removed only after both archives and their response files publish.
+    let incomplete = directory.join("incomplete");
+    fs::write(&incomplete, b"")?;
     let units = units(&build, &objects, &ninja, &path, &common, &cxx, &choice)?;
     compile(&toolchain.clang, &build, &units, jobs)?;
 
@@ -1478,23 +1491,68 @@ pub fn build(jobs: u16) -> Result<()> {
                 .to_string_lossy(),
         )
     });
+    let names: Vec<&str> = choice.drivers.iter().map(|driver| driver.name).collect();
+    let list = names.join("\n") + "\n";
+    let changed = fs::read_to_string(&linked).ok().as_deref() != Some(list.as_str());
+    if changed {
+        // The archives below replace their old contents member by member: an
+        // interrupted rebuild must not leave the old driver names beside a
+        // half-replaced archive, so drop the list before touching them and
+        // write it only once both archives are whole.
+        let _ = fs::remove_file(&linked);
+    }
     let archive = directory.join("libstela-nvk.a");
     for (name, members) in [("libstela-vulkan.a", &whole), ("libstela-nvk.a", &lazy)] {
-        let archive = directory.join(name);
-        if archive.is_file() {
-            fs::remove_file(&archive)?;
+        // Build the replacement beside the old archive: a failed build must
+        // not leave a record naming a driver whose archive was removed.
+        let staged = directory.join(format!("{name}.tmp"));
+        if staged.is_file() {
+            fs::remove_file(&staged)?;
         }
         super::support::archive(
             &toolchain.archiver,
-            &archive,
+            &staged,
             members.iter().map(|unit| &unit.output),
         )?;
     }
-    let names: Vec<&str> = choice.drivers.iter().map(|driver| driver.name).collect();
-    let list = names.join("\n") + "\n";
-    if fs::read_to_string(&linked).ok().as_deref() != Some(list.as_str()) {
+    // A failed publication must not leave a record naming a mixed archive
+    // or a stale response file: image-test accepts the record and reads the
+    // response files directly.
+    let unpublish = |directory: &std::path::PathBuf, linked: &std::path::PathBuf| {
+        for name in ["libstela-vulkan.a", "libstela-nvk.a"] {
+            let _ = fs::remove_file(directory.join(name));
+            let _ = fs::remove_file(directory.join(format!("{name}.tmp")));
+            let _ = fs::remove_file(directory.join(format!("{name}.rsp")));
+            let _ = fs::remove_file(directory.join(format!("{name}.a.rsp")));
+        }
+        let _ = fs::remove_file(linked);
+    };
+    for name in ["libstela-vulkan.a", "libstela-nvk.a"] {
+        if let Err(error) =
+            fs::rename(directory.join(format!("{name}.tmp")), directory.join(name))
+        {
+            // A mixed pair (one new archive, one old) must not survive: the
+            // archive-existence check would accept it.
+            unpublish(&directory, &linked);
+            return Err(error.into());
+        }
+    }
+    // `support::archive` names a staged archive's response file after the
+    // staged path (`libstela-vulkan.a.rsp`), while image-test reads
+    // `libstela-vulkan.rsp`: publish the expected names after both archives.
+    for name in ["libstela-vulkan", "libstela-nvk"] {
+        let staged = directory.join(format!("{name}.a.rsp"));
+        if staged.is_file()
+            && let Err(error) = fs::rename(&staged, directory.join(format!("{name}.rsp")))
+        {
+            unpublish(&directory, &linked);
+            return Err(error.into());
+        }
+    }
+    if changed {
         fs::write(&linked, list)?;
     }
+    let _ = fs::remove_file(&incomplete);
     println!(
         "{} objects of Vulkan drivers {} in {}",
         units.len(),
@@ -1605,7 +1663,13 @@ mod tests {
     /// and whose libraries Meson links whole are linked whole.
     #[test]
     fn the_drivers_follow_the_host_tools() {
-        let without = Choice::new(Err("no glslangValidator on PATH".to_owned()), false).unwrap();
+        let without = Choice::of_with(
+            &DRIVERS,
+            Err("no glslangValidator on PATH".to_owned()),
+            false,
+            |_| false,
+        )
+        .unwrap();
         assert_eq!(without.drivers.len(), 1);
         assert_eq!(without.drivers[0].name, "nouveau");
         assert!(

@@ -32,7 +32,7 @@ void dump(unsigned round)
 {
 	IOLog("STELA-IOREG round=%u BEGIN\n", round);
 
-	IOService *root = OSDynamicCast(IOService, IORegistryEntry::getRegistryRoot());
+	IOService *root = IOService::getServiceRoot();
 	IOLog("STELA-IOREG root busy=%u\n", root ? root->getBusyState() : 0);
 
 	IORegistryIterator *iterator =
@@ -62,6 +62,9 @@ void dump(unsigned round)
 			break;
 		}
 	}
+	/* The pinned XNU iterator retains the entries it visited until it is
+	 * released, on every finish or break path out of the loop above. */
+	iterator->release();
 
 	IOLog("STELA-IOREG round=%u END seen=%u busy=%u\n", round, seen, named);
 }
