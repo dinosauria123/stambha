@@ -67,6 +67,14 @@ const RECYCLED_BYTES: u64 = 256 << 20;
 pub(super) const RECYCLED_TEXTURES: usize = 128;
 const RECYCLED_TEXTURE_BYTES: u64 = 64 << 20;
 
+/// Whether an attachment storage binding came from the descriptor heap,
+/// or the heap has no slot for it (a capacity answer, not a backend
+/// allocation failure).
+pub(crate) enum AttachmentStorage {
+    Bound(ResourceId),
+    DescriptorsExhausted,
+}
+
 /// A destroyed private texture kept whole, with its image, memory, views and
 /// descriptors, for the next `newTexture` of an equal descriptor once the
 /// work submitted before its destruction completes.
@@ -317,7 +325,7 @@ pub struct RecycleReport {
 /// Whose memory the readers of a destroyed resource read
 /// ([`Device::add_readers`]).
 #[derive(Clone, Copy, Debug)]
-enum Readers {
+pub(super) enum Readers {
     Buffer,
     Texture,
     Heap,
@@ -690,7 +698,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
 
     /// Notes that the readers of what is released now read the memory of
     /// `owner`'s `slot`.
-    fn add_readers(&mut self, owner: Readers, slot: u32) {
+    pub(super) fn add_readers(&mut self, owner: Readers, slot: u32) {
         let readers = match owner {
             Readers::Buffer => &mut self.resources.buffer_readers,
             Readers::Texture => &mut self.resources.texture_readers,
@@ -703,8 +711,24 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         readers.insert(slot, scope);
     }
 
+    /// Refuses a decoded block texture on a device whose decode kernels have
+    /// no buffer device addresses to reach their arguments with: creation,
+    /// writes and commits then agree instead of queuing a decode the recorder
+    /// refuses at commit.
+    fn ensure_decodable(&self, descriptor: &TextureDescriptor) -> Result<()> {
+        if descriptor.pixel_format.describe().decoder().is_some()
+            && !self.backend.physical_device().features.buffer_device_address
+        {
+            return Err(Error::Unsupported(
+                "decoded block textures need buffer device addresses",
+            ));
+        }
+        Ok(())
+    }
+
     /// `newTextureWithDescriptor:`.
     pub fn new_texture(&mut self, descriptor: &TextureDescriptor) -> Result<TextureId> {
+        self.ensure_decodable(descriptor)?;
         let start = self.timing.now();
         let plan = resource::texture(&self.capabilities, descriptor)?;
         let start = self.timing.since(Phase::TexturePlan, start);
@@ -935,10 +959,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     // call that needs one now must not fail while either
                     // could return: ask the queue and empty the recycle
                     // cache, which costs only recreating a texture, then
-                    // retry as a commit would.
-                    let _ = self.poll();
+                    // retry as a commit would. A lost device stays lost and
+                    // any other poll error (a failed invalidation) reaches
+                    // the caller here, before any descriptor is written.
+                    self.poll()?;
                     let _ = self.trim_recycled(0, 0);
-                    let _ = self.poll();
+                    self.poll()?;
                     allocated = self.descriptors.allocate_run(HeapArray::SampledImages, run);
                 }
                 match allocated {
@@ -954,9 +980,19 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 }
             }
         };
-        for (index, view) in (sampled..).zip(sampled_views) {
-            self.backend
-                .write_descriptor(index, Descriptor::SampledImage(*view));
+        for (written, (index, view)) in (sampled..).zip(sampled_views).enumerate() {
+            if let Err(error) =
+                self.backend
+                    .write_descriptor(index, Descriptor::SampledImage(*view))
+            {
+                self.fail_run(
+                    HeapArray::SampledImages,
+                    sampled,
+                    written as u32,
+                    sampled_run,
+                );
+                return Err(self.rollback_error(error));
+            }
         }
         if storage.is_empty() {
             return Ok(ResourceId::new(sampled, NULL_DESCRIPTOR));
@@ -972,10 +1008,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // kept for reuse hold theirs too. Poll, empty the recycle cache
             // (which costs only recreating a texture), poll again, and retry
             // instead of refusing a texture the next commit would have
-            // allowed.
-            let _ = self.poll();
+            // allowed. Any poll error (a lost device or a failed
+            // invalidation) unwinds the sampled run already written and
+            // reaches the caller.
+            if let Err(error) = self.poll() {
+                self.fail_run(HeapArray::SampledImages, sampled, sampled_run, sampled_run);
+                return Err(self.rollback_error(error));
+            }
             let _ = self.trim_recycled(0, 0);
-            let _ = self.poll();
+            if let Err(error) = self.poll() {
+                self.fail_run(HeapArray::SampledImages, sampled, sampled_run, sampled_run);
+                return Err(self.rollback_error(error));
+            }
             first = self.descriptors.allocate_run(HeapArray::StorageImages, levels);
         }
         let first = match first {
@@ -994,9 +1038,30 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 return Err(error);
             }
         };
-        for (level, view) in (first..).zip(storage) {
-            self.backend
-                .write_descriptor(level, Descriptor::StorageImage(*view));
+        for (written, (level, view)) in (first..).zip(storage).enumerate() {
+            if let Err(error) =
+                self.backend
+                    .write_descriptor(level, Descriptor::StorageImage(*view))
+            {
+                self.fail_run(HeapArray::StorageImages, first, written as u32, levels);
+                if !self.is_lost() {
+                    for index in sampled..sampled.saturating_add(sampled_run) {
+                        if matches!(
+                            self.null_descriptor(HeapArray::SampledImages, index),
+                            Err(Error::DeviceLost)
+                        ) {
+                            self.mark_lost();
+                            break;
+                        }
+                    }
+                }
+                self.release_id(
+                    ResourceId::new(sampled, NULL_DESCRIPTOR),
+                    TEXTURE_ARRAYS,
+                    sampled_run,
+                );
+                return Err(self.rollback_error(error));
+            }
         }
         Ok(ResourceId::texture(sampled, first, levels))
     }
@@ -1126,12 +1191,33 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             let read = if usage.is_empty()
                 || usage.contains(crate::metal::abi::TextureUsage::SHADER_READ)
             {
-                self.descriptor(Descriptor::UniformTexelBuffer(view))?
+                match self.descriptor(Descriptor::UniformTexelBuffer(view)) {
+                    Ok(index) => index,
+                    Err(error) => {
+                        self.backend.destroy(Object::BufferView(view));
+                        return Err(error);
+                    }
+                }
             } else {
                 super::super::binding::NULL_DESCRIPTOR
             };
             let write = if usage.contains(crate::metal::abi::TextureUsage::SHADER_WRITE) {
-                self.descriptor(Descriptor::StorageTexelBuffer(view))?
+                match self.descriptor(Descriptor::StorageTexelBuffer(view)) {
+                    Ok(index) => index,
+                    Err(error) => {
+                        // Null the written read slot before its view goes.
+                        if read != super::super::binding::NULL_DESCRIPTOR {
+                            self.fail_run(
+                                HeapArray::UniformTexelBuffers,
+                                read,
+                                1,
+                                1,
+                            );
+                        }
+                        self.backend.destroy(Object::BufferView(view));
+                        return Err(self.rollback_error(error));
+                    }
+                }
             } else {
                 super::super::binding::NULL_DESCRIPTOR
             };
@@ -1345,9 +1431,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 views.push(self.backend.create_image_view(image, &info)?);
             }
             let first = self.descriptors.allocate_run(HeapArray::SampledImages, 2)?;
-            for (index, view) in (first..).zip(&views) {
-                self.backend
-                    .write_descriptor(index, Descriptor::SampledImage(*view));
+            for (written, (index, view)) in (first..).zip(&views).enumerate() {
+                if let Err(error) =
+                    self.backend
+                        .write_descriptor(index, Descriptor::SampledImage(*view))
+                {
+                    self.fail_run(HeapArray::SampledImages, first, written as u32, 2);
+                    return Err(self.rollback_error(error));
+                }
             }
             let format = descriptor.pixel_format;
             let flag = |set: bool, flag: u32| if set { flag } else { 0 };
@@ -1466,14 +1557,24 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// The `gpuResourceID`-shaped identifier through which framebuffer
     /// reads access a pass's color attachment: a storage view of the raw
     /// texels of its attached level and layers, created on first use and
-    /// kept with the texture.
-    pub fn attachment_storage(
+    /// kept with the texture. Descriptor-heap exhaustion is reported as
+    /// [`AttachmentStorage::DescriptorsExhausted`]; backend allocation
+    /// failures propagate as their errors.
+    pub(crate) fn attachment_storage_for_pass(
         &mut self,
         id: TextureId,
         view: AttachmentView<()>,
-    ) -> Result<ResourceId> {
+    ) -> Result<AttachmentStorage> {
         if self.has_extended_planes(id) {
-            return Ok(self.extended_working(id, view)?.id);
+            if let Some(copy) = self.existing_working(id, view) {
+                return Ok(AttachmentStorage::Bound(copy.id));
+            }
+            if !self.descriptors.has_space(HeapArray::StorageImages, 1) {
+                return Ok(AttachmentStorage::DescriptorsExhausted);
+            }
+            return Ok(AttachmentStorage::Bound(
+                self.extended_working(id, view)?.id,
+            ));
         }
         let texture = self.resources.textures.get(id.0)?;
         if let Some(&(_, _, descriptor)) = texture
@@ -1481,7 +1582,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .iter()
             .find(|(key, ..)| *key == view)
         {
-            return Ok(ResourceId::texture(NULL_DESCRIPTOR, descriptor, 1));
+            return Ok(AttachmentStorage::Bound(ResourceId::texture(
+                NULL_DESCRIPTOR,
+                descriptor,
+                1,
+            )));
         }
         let image = texture
             .image
@@ -1496,8 +1601,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             usage: crate::metal::vulkan::ImageUsage::STORAGE,
             min_lod: 0.0,
         };
+        let needed = if texture.second_plane.is_some() { 2 } else { 1 };
+        if !self.descriptors.has_space(HeapArray::StorageImages, needed) {
+            return Ok(AttachmentStorage::DescriptorsExhausted);
+        }
         if let Some(second) = texture.second_plane {
-            return self.two_plane_storage(
+            return Ok(AttachmentStorage::Bound(self.two_plane_storage(
                 id,
                 view,
                 [image, second],
@@ -1512,7 +1621,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                             .ok_or(Error::Invalid("a second plane has raw texels"))?,
                     ),
                 ],
-            );
+            )?));
         }
         let created = self.backend.create_image_view(image, &info(format))?;
         let descriptor = match self.descriptor(Descriptor::StorageImage(created)) {
@@ -1527,7 +1636,24 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .get_mut(id.0)?
             .attachment_storage
             .push((view, created, descriptor));
-        Ok(ResourceId::texture(NULL_DESCRIPTOR, descriptor, 1))
+        Ok(AttachmentStorage::Bound(ResourceId::texture(
+            NULL_DESCRIPTOR,
+            descriptor,
+            1,
+        )))
+    }
+
+    /// [`Self::attachment_storage_for_pass`] with descriptor exhaustion
+    /// reported as [`Error::OutOfMemory`].
+    pub fn attachment_storage(
+        &mut self,
+        id: TextureId,
+        view: AttachmentView<()>,
+    ) -> Result<ResourceId> {
+        match self.attachment_storage_for_pass(id, view)? {
+            AttachmentStorage::Bound(id) => Ok(id),
+            AttachmentStorage::DescriptorsExhausted => Err(Error::OutOfMemory),
+        }
     }
 
     /// [`Self::attachment_storage`] of a two-plane texture: storage views
@@ -1561,13 +1687,24 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 return Err(error);
             }
         };
-        let texture = self.resources.textures.get_mut(id.0)?;
-        for (index, view_handle) in (first..).zip(&created) {
-            texture.attachment_storage.push((view, *view_handle, index));
+        // Publish the cache entries only once both writes succeed: a
+        // failed write must not leave an unwritten descriptor cached for
+        // the next pass to take as this view's storage.
+        for (written, (index, view_handle)) in (first..).zip(created.iter()).enumerate() {
+            if let Err(error) =
+                self.backend
+                    .write_descriptor(index, Descriptor::StorageImage(*view_handle))
+            {
+                self.fail_run(HeapArray::StorageImages, first, written as u32, 2);
+                for view in created {
+                    self.backend.destroy(Object::ImageView(view));
+                }
+                return Err(self.rollback_error(error));
+            }
         }
+        let texture = self.resources.textures.get_mut(id.0)?;
         for (index, view_handle) in (first..).zip(created) {
-            self.backend
-                .write_descriptor(index, Descriptor::StorageImage(view_handle));
+            texture.attachment_storage.push((view, view_handle, index));
         }
         Ok(ResourceId::texture(NULL_DESCRIPTOR, first, 1))
     }
@@ -1797,6 +1934,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             },
         };
         self.attachment_storage(id, view)
+    }
+
+    /// Whether the storage view [`Self::texel_storage`] returns for texture
+    /// `id` is the full-float IOSurface working image rather than the
+    /// texture's own packed half texels: a texel kernel stores four float
+    /// components in the first and two packed half pairs in the second.
+    pub fn texel_storage_is_full_float(&self, id: TextureId) -> bool {
+        self.has_extended_planes(id)
     }
 
     /// `region` as bands that each hold whole block rows of one image, whose
@@ -2396,6 +2541,20 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             (texture.id, resource::sampled_descriptors(view_type))
         };
         self.release_id(id, arrays, low_length);
+        for &(_, _, descriptor) in &texture.attachment_storage {
+            self.release_descriptor(HeapArray::StorageImages, descriptor);
+        }
+        for copy in &texture.tested_copies {
+            self.release_descriptor(HeapArray::StorageImages, copy.descriptor);
+        }
+        // Restore the freed descriptor runs now where the backend can (no
+        // pending readers, no blocked heap): only a null that cannot land
+        // yet keeps the views and images below alive with it. A lost device
+        // is recorded at once, so no later call enters the backend before a
+        // poll notices; the freed handles stay with lost-device cleanup.
+        if let Err(error) = self.flush_pending_nulls() {
+            self.lost |= matches!(error, Error::DeviceLost);
+        }
         for view in texture
             .views
             .iter()
@@ -2404,12 +2563,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         {
             self.defer(Object::ImageView(*view));
         }
-        for &(_, _, descriptor) in &texture.attachment_storage {
-            self.release_descriptor(HeapArray::StorageImages, descriptor);
-        }
         for copy in texture.tested_copies {
             self.defer(Object::ImageView(copy.image_view));
-            self.release_descriptor(HeapArray::StorageImages, copy.descriptor);
             self.defer(Object::Image(copy.copy.image));
             self.release_memory(copy.memory, copy.bytes);
         }
@@ -2537,12 +2692,62 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         let float = self.backend.create_sampler(&plan.float)?;
         let mut samplers = alloc::vec![float];
-        let float_index = self.descriptor(Descriptor::Sampler(float))?;
+        let float_index = match self.descriptor(Descriptor::Sampler(float)) {
+            Ok(index) => index,
+            Err(error) => {
+                self.backend.destroy(Object::Sampler(float));
+                return Err(error);
+            }
+        };
         let integer_index = match plan.integer {
             Some(info) => {
-                let integer = self.backend.create_sampler(&info)?;
+                let integer = match self.backend.create_sampler(&info) {
+                    Ok(sampler) => sampler,
+                    Err(error) => {
+                        // Restore the live null sampler in the written slot
+                        // before destroying the float sampler it names. A
+                        // failed restore leaves the slot naming it: keep it
+                        // for the deferred release that destroys it after
+                        // the null lands.
+                        let restored =
+                            self.null_descriptor(HeapArray::Samplers, float_index);
+                        self.release_descriptor(HeapArray::Samplers, float_index);
+                        if matches!(&restored, Err(Error::DeviceLost)) {
+                            // The restoring null met a real loss: keep the
+                            // deferred sampler for lost-device cleanup and
+                            // answer the loss, not the allocation error.
+                            self.mark_lost();
+                        }
+                        if restored.is_ok() {
+                            self.backend.destroy(Object::Sampler(float));
+                        } else {
+                            let release = self.release_now();
+                            self.deferred_samplers
+                                .push_back((release, alloc::vec![float]));
+                        }
+                        return Err(self.rollback_error(error));
+                    }
+                };
                 samplers.push(integer);
-                self.descriptor(Descriptor::Sampler(integer))?
+                match self.descriptor(Descriptor::Sampler(integer)) {
+                    Ok(index) => index,
+                    Err(error) => {
+                        let restored = self.null_descriptor(HeapArray::Samplers, float_index);
+                        self.release_descriptor(HeapArray::Samplers, float_index);
+                        if matches!(&restored, Err(Error::DeviceLost)) {
+                            self.mark_lost();
+                        }
+                        if restored.is_ok() {
+                            for sampler in samplers {
+                                self.backend.destroy(Object::Sampler(sampler));
+                            }
+                        } else {
+                            let release = self.release_now();
+                            self.deferred_samplers.push_back((release, samplers));
+                        }
+                        return Err(self.rollback_error(error));
+                    }
+                }
             }
             None => float_index,
         };
@@ -2636,8 +2841,22 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 );
             }
         }
-        for sampler in sampler.samplers {
-            self.defer(Object::Sampler(sampler));
+        // Restore the freed sampler slots now where the backend can: the
+        // sampler objects are destroyed at once then, and only a null that
+        // cannot land yet keeps them alive. A lost device is recorded at
+        // once, so no later call enters the backend before a poll notices.
+        if let Err(error) = self.flush_pending_nulls() {
+            self.lost |= matches!(error, Error::DeviceLost);
+        }
+        if !sampler.samplers.is_empty() {
+            let release = self.release_now();
+            if self.lost || self.pending_nulls.iter().any(|(held, ..)| held == &release) {
+                self.deferred_samplers.push_back((release, sampler.samplers));
+            } else {
+                for sampler in sampler.samplers {
+                    self.destroy_now(Object::Sampler(sampler));
+                }
+            }
         }
     }
 
@@ -2812,6 +3031,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let (memory, offset) = self.place(id, options, requirement, offset)?;
         let plan = resource::buffer(&self.capabilities, length, options)?;
         let heap = self.resources.heaps.get_mut(id.0)?;
+        let imported = heap.imported;
         let real = match &mut heap.real {
             Some(real) => real
                 .take(offset, requirement.size)
@@ -2867,7 +3087,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             length,
             options,
             backing,
-            imported: false,
+            imported,
             dependents: 0,
         })))
     }
@@ -2884,6 +3104,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         descriptor: &TextureDescriptor,
         offset: Option<u64>,
     ) -> Result<TextureId> {
+        self.ensure_decodable(descriptor)?;
         if self.resources.heaps.get(id.0)?.sparse.is_some() {
             ensure(offset.is_none(), "sparse heaps place textures themselves")?;
             return self.new_sparse_texture(id, descriptor);

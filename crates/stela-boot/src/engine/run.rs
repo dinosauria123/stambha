@@ -1153,13 +1153,33 @@ pub(super) fn run<H: Host>(
         // its own (`super::watch_guest`).
         // A stop the machine made itself, a reset among them, goes first.
         let slice_ended = waiting || matches!(stop, Stop::Budget) && !budget_reached;
-        let panicked = super::watch_guest().filter(|_| slice_ended);
+        // A crash halt (`--stop-on-crash`) outranks a guest reset requested
+        // in the same slice: the halt is the dev boot's whole point. A timed
+        // panic-hold expiry (same Halt transition) does not.
+        let panicked = super::watch_guest().filter(|halt| {
+            slice_ended
+                || (matches!(halt, Stop::Reset(reset) if reset.transition == Transition::Halt)
+                    && super::first_crash_halt())
+        });
         let sliced = slice_ended && panicked.is_none();
         let now = host::rdtsc();
         if !sliced {
             // Every guest line, the last ones before the stop first of all.
             let taken = machine.devices.with(|_| super::take_guest_output());
             super::write_guest_output(taken, || true);
+            // That drain may have delivered the panic line that made the
+            // crash, after `watch_guest` above looked: a first-crash halt
+            // outranks the stop the machine made in the same slice. A timed
+            // panic-hold expiry (same Halt transition) does not.
+            let panicked = panicked.or_else(|| {
+                super::watch_guest().filter(|halt| {
+                    matches!(halt, Stop::Reset(reset) if reset.transition == Transition::Halt)
+                        && super::first_crash_halt()
+                })
+            });
+            // The drained backtrace may name a native Wi-Fi driver after
+            // the last poll: take that report before the halt returns.
+            super::record_pending_wifi();
             service.report(tsc_hz);
             // The interval before the stop, which no beat reports: whether a
             // PE was kept from guest code, and whether the count held for it.

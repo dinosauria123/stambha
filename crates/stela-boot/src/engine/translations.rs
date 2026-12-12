@@ -1889,9 +1889,7 @@ pub fn set_partition(partition: Box<dyn BlockDevice>, writable: bool) {
             partition: None,
         });
         boot.partition = Some(partition);
-        output::arguments(format_args!(
-            "STORE partition set writable={writable}\n"
-        ));
+        output::arguments(format_args!("STORE partition set writable={writable}\n"));
         if writable {
             AVAILABLE
                 .capabilities
@@ -2865,11 +2863,16 @@ fn report_preload() {
 /// At a quiescent point (the guest restarts or powers off): the writer's
 /// stop ([`Writer::stop`]), carried out on the partition directly.
 pub fn write() {
+    // Whether this boot may write the pack, read before the capabilities
+    // are cleared: a loader that supplied a nonwritable partition (the RAM
+    // budget below the pack's floor) still records it for the store's files,
+    // but its pack must stay unchanged at shutdown.
+    let writable = available(WRITE_PACK)
+        && BOOT.with(|boot| boot.as_ref().is_some_and(|boot| boot.partition.is_some()));
     AVAILABLE.capabilities.store(0, Ordering::SeqCst);
     AVAILABLE.shared_bound.store(0, Ordering::Release);
     let started = output::now();
     let held = WRITER.holding(true, Option::take).flatten();
-    let writable = BOOT.with(|boot| boot.as_ref().is_some_and(|boot| boot.partition.is_some()));
     if let Some(mut held) = held.filter(|_| writable) {
         let stats = held.writer.stats();
         output::arguments(format_args!(

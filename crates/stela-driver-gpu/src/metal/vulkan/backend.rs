@@ -373,8 +373,26 @@ pub trait Backend {
     ) -> Result<Requirements>;
     fn destroy(&mut self, object: Object);
 
-    /// `vkUpdateDescriptorSets` into heap slot `index`.
-    fn write_descriptor(&mut self, index: u32, descriptor: Descriptor);
+    /// `vkUpdateDescriptorSets` into heap slot `index`. Fails without
+    /// writing when the set may not be rewritten yet: a backend without
+    /// update-after-bind must first prove no pending submission reads it.
+    fn write_descriptor(&mut self, index: u32, descriptor: Descriptor) -> Result<()>;
+
+    /// The backend-owned sampler a freed sampler slot is restored to: a
+    /// real sampler, valid without `nullDescriptor`. Zero by default,
+    /// which only a mock backend with no sampler objects ever writes.
+    fn null_sampler(&self) -> Sampler {
+        Sampler(0)
+    }
+
+    /// Whether a descriptor write would have to wait for pending work
+    /// before it may rewrite the heap set: retirement nulling defers
+    /// instead of blocking completion polling on unrelated submissions.
+    /// A lost device's failed readiness check propagates instead of
+    /// reading as a ready heap.
+    fn descriptor_write_blocked(&self) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Whether [`Self::host_word`] gives the host's view of mapped memory,
     /// so the device keeps a completion marker.
@@ -671,11 +689,10 @@ pub fn requirements(features: &Features, emulations: Emulations) -> [Requirement
                 && features.descriptor_binding_update_unused_while_pending,
             Emulations::DESCRIPTORS,
         ),
-        substituted(
+        requirement(
             "shaderImageArrayNonUniformIndexing",
             features.shader_sampled_image_array_non_uniform_indexing
                 && features.shader_storage_image_array_non_uniform_indexing,
-            Emulations::UNIFORM_IMAGE_INDEXING,
         ),
         requirement(
             "extendedDynamicState",

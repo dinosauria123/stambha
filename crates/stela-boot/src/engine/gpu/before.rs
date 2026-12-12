@@ -569,9 +569,15 @@ fn select_firmware(
             request.target.board.as_deref(),
         ),
         None => {
-            let target = fallback
-                .ok_or(ServiceError::Refused("the GPU has no pinned firmware recipe"))?;
-            (target.driver, target.hardware, target.revision, target.board)
+            let target = fallback.ok_or(ServiceError::Refused(
+                "the GPU has no pinned firmware recipe",
+            ))?;
+            (
+                target.driver,
+                target.hardware,
+                target.revision,
+                target.board,
+            )
         }
     };
     let from = firmware::Target {
@@ -677,9 +683,7 @@ fn select_firmware(
                 let view = request.view();
                 (*image, view.name, view.target)
             })
-            .chain(
-                read.iter().map(|(image, name)| (*image, *name, from)),
-            ),
+            .chain(read.iter().map(|(image, name)| (*image, *name, from))),
     )
     .map_err(|_| ServiceError::Refused("the GPU firmware cannot be bound to its requests"))?;
     PciFirmware::new(target, Arc::new(catalog), names.into_boxed_slice())

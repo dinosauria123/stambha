@@ -5362,7 +5362,15 @@ fn note_step(ticks: u64, shot: u64, serving: [u32; 4]) {
 /// Since when the environment has had work ready, as a TSC value: events
 /// raised or its deadline passed.
 fn ready_since(gpu: &Installed, now: u64) -> Option<u64> {
-    let raised = gpu.events.pending.load(Ordering::Acquire).then(|| {
+    // A relight requested after a pump applied the previous one — in the
+    // window between that and the pump's event consumption — has had its
+    // event cleared: the request itself keeps the environment ready, so a
+    // pump is scheduled to apply it.
+    #[cfg(feature = "nvk")]
+    let relight = display::relight_pending();
+    #[cfg(not(feature = "nvk"))]
+    let relight = false;
+    let raised = (gpu.events.pending.load(Ordering::Acquire) || relight).then(|| {
         // An event raised as a pump cleared its time ages from here.
         match PENDING_SINCE.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => now,
@@ -5525,8 +5533,15 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
         return;
     };
     // A DCP mode set or power-on asked for the panel's backlight back; the
-    // request is applied here, where the GPU service's turn is held.
-    display::apply_relight();
+    // request is applied here, where the GPU service's turn is held. A
+    // resumable job slice must not wait for the posted call while holding
+    // the turn: its suspension leaves no other pump to serve the call, so
+    // the request stays pending for the run loop's next pump, which waits
+    // without suspending.
+    #[cfg(feature = "nvk")]
+    if !slice::can_end() {
+        display::apply_relight();
+    }
     let entered = host::rdtsc();
     let budget = gpu.tsc_after(if boot { PUMP_NS } else { WAITING_PUMP_NS });
     let mut steps = 0u32;
@@ -5642,6 +5657,23 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
             // The host drivers' lock was taken: whoever holds it runs Linux
             // or a driver, and the work stays pending for the next pump.
             PUMPS.turn_busy.fetch_add(1, Ordering::Relaxed);
+            // Work raised while this processor held the turn called no core
+            // ([`call_for_work`]); giving the turn back with the same
+            // pending check as the normal exit calls one for it now.
+            if turn.release(|| {
+                gpu.events.pending.load(Ordering::Acquire) || {
+                    #[cfg(feature = "nvk")]
+                    {
+                        display::relight_pending()
+                    }
+                    #[cfg(not(feature = "nvk"))]
+                    {
+                        false
+                    }
+                }
+            }) {
+                call_for_work();
+            }
             return;
         }
     }
@@ -5657,7 +5689,18 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
     // processor (`gate::relax`). Kept, every pump found the turn taken
     // until the call was withdrawn. Work raised while it was held called
     // no core ([`call_for_work`]), so one is called for it now.
-    if turn.release(|| gpu.events.pending.load(Ordering::Acquire)) {
+    if turn.release(|| {
+        gpu.events.pending.load(Ordering::Acquire) || {
+            #[cfg(feature = "nvk")]
+            {
+                display::relight_pending()
+            }
+            #[cfg(not(feature = "nvk"))]
+            {
+                false
+            }
+        }
+    }) {
         call_for_work();
     }
     #[cfg(feature = "nvk")]
@@ -6188,7 +6231,18 @@ pub(super) fn slice(ticks: u64) -> u64 {
                 recheck.min(longest)
             }
         }
-        None => gpu.next.load(Ordering::Relaxed),
+        None => {
+            let next = gpu.next.load(Ordering::Relaxed);
+            // A delayed temporary backlight retry wakes the pump at its
+            // deadline, not only at unrelated Linux work.
+            #[cfg(feature = "nvk")]
+            match display::relight_wake_at() {
+                Some(retry) => next.min(retry),
+                None => next,
+            }
+            #[cfg(not(feature = "nvk"))]
+            next
+        }
     };
     let left = end.saturating_sub(now);
     let left = u128::from(left) * u128::from(host::COUNTER_HZ) / u128::from(gpu.tsc_hz.max(1));

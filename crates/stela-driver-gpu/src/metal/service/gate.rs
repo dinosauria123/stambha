@@ -68,6 +68,9 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         caller.read(record, &mut raw)?;
         let mut call: GateCall = wire::read(&raw).expect("a record of its own size");
         let mut caller = Caller(caller);
+        // A detail an earlier call recorded must not name this call's
+        // failure: the OutOfMemory line reads only what this call records.
+        self.device.take_allocation_refusal();
         let outcome = self.dispatch_gate(connection, &call, &mut caller);
         while let Some(what) = self.device.take_unsupported() {
             self.refused.push(format!(
@@ -213,6 +216,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                 // A completion query that cannot be trusted must fail every
                 // waiter consistently, rather than merely waking it once.
                 self.device.mark_lost();
+                self.loss_event = true;
                 u64::MAX
             }
         };

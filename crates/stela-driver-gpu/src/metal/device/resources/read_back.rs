@@ -113,6 +113,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             Encoding::Exact => rows.packed_bytes,
             _ => stored_len(description, rows.packed_bytes),
         };
+        if stored == 0 {
+            // A zero-sized region packs no texels; Vulkan refuses a
+            // zero-sized buffer, and the read would copy nothing.
+            return Err(Error::Invalid("an image read of an empty region"));
+        }
         let info = BufferInfo {
             size: stored as u64,
             usage: BufferUsage::TRANSFER_DST,
@@ -205,6 +210,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .begin_blit()
             .and_then(|()| {
                 commands.copy_buffer(source, source_offset, destination, 0, length)
+            })
+            .and_then(|()| {
+                // The copy's writing must be visible to the host read the
+                // completion publishes, even without a completion marker
+                // (host coherence removes invalidation, not synchronization).
+                commands.synchronize()
             })
             .and_then(|()| commands.end_encoding(&mut self.resolver()));
         let committed = match recorded {

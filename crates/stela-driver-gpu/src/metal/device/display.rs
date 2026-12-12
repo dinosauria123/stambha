@@ -50,14 +50,24 @@ pub struct ScanoutBuffer {
     /// A buffer in the device's own memory that the compose kernel writes,
     /// which the copy engine then moves into the imported buffer. A shader's
     /// raw stores reach the device's memory but not every imported dma-buf,
-    /// while the copy engine reaches both.
-    native: Option<(Memory, Buffer)>,
+    /// while the copy engine reaches both. The bytes are the allocation's,
+    /// charged to the device and released with it.
+    native: Option<(Memory, Buffer, u64)>,
 }
 
 impl ScanoutBuffer {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
+}
+
+/// Why a scanout import failed, and whether the driver already owns the
+/// descriptor: the import succeeded before a later step failed, so a caller
+/// closing `descriptors.skip(consumed)` must count this one as taken.
+#[derive(Debug)]
+pub struct ImportFailure {
+    pub error: Error,
+    pub taken: bool,
 }
 
 /// A plane of a display layer in guest RAM: its pages in the order the
@@ -143,17 +153,26 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     }
 
     /// Imports the dma-buf `fd` of `bytes`, a display's scanout buffer.
-    /// The driver owns `fd` once this succeeds, and after an error once
-    /// the memory was imported but no buffer could be placed on it.
-    pub fn import_scanout(&mut self, fd: i32, bytes: u64) -> Result<ScanoutBuffer> {
-        self.ensure_admission()?;
-        let memory = self.backend.import_dma_buf(fd, bytes)?;
-        self.book_memory(memory, bytes, || format!("scanout buffer of {bytes} bytes"));
-        let (buffer, imported_address) = self.addressed(memory, bytes)?;
+    /// The driver owns `fd` once this succeeds, and after an error once the
+    /// memory was imported but no buffer could be placed on it: the failure
+    /// says whether it took the descriptor ([`ImportFailure::taken`]).
+    pub fn import_scanout(
+        &mut self,
+        fd: i32,
+        bytes: u64,
+    ) -> core::result::Result<ScanoutBuffer, ImportFailure> {
+        let pre = |error| ImportFailure {
+            error,
+            taken: false,
+        };
+        let taken = |error| ImportFailure { error, taken: true };
+        self.ensure_admission().map_err(pre)?;
         // The compose kernel writes a buffer of the device's own memory, and
         // the copy engine moves those rows into the imported buffer. Without
         // the memory to spare, compositions write the import directly, which
-        // some drivers drop.
+        // some drivers drop. Try that allocation before importing: once the
+        // import succeeds the driver owns `fd`, so no later failure may
+        // hand it back to a caller that closes it.
         let info = BufferInfo {
             size: bytes,
             usage: ADDRESSED
@@ -166,16 +185,54 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             preferred: MemoryProperties::EMPTY,
             mapped: false,
         };
-        let (address, native) = match self.make_buffer(&info, request) {
-            Ok(allocation) => (
-                allocation.address,
-                Some((allocation.memory, allocation.buffer)),
-            ),
-            Err(Error::OutOfMemory) => (imported_address, None),
-            Err(error) => {
-                self.release_imported(Imported { memory, buffer });
-                return Err(error);
+        let native_allocation = match self.make_buffer(&info, request) {
+            Ok(allocation) => {
+                self.allocated += allocation.allocated;
+                Some(allocation)
             }
+            // The staging buffer is optional: any failure but the device's
+            // loss falls back to composing into the import directly, even
+            // when direct import would work. A lost device refuses the
+            // import itself.
+            Err(error) if !matches!(error, Error::DeviceLost) => {
+                // The fallback consumes this attempt's refusal: it must not
+                // ride along to a later operation's refusal line.
+                self.clear_allocation_refusal();
+                None
+            }
+            Err(error) => return Err(pre(error)),
+        };
+        let memory = match self.backend.import_dma_buf(fd, bytes) {
+            Ok(memory) => memory,
+            Err(error) => {
+                if let Some(allocation) = native_allocation {
+                    self.release_for(Scope::DEVICE, |device| {
+                        device.defer(Object::Buffer(allocation.buffer));
+                        device.release_memory(allocation.memory, allocation.allocated);
+                    });
+                }
+                return Err(pre(error));
+            }
+        };
+        self.book_memory(memory, bytes, || format!("scanout buffer of {bytes} bytes"));
+        let (buffer, imported_address) = match self.addressed(memory, bytes) {
+            Ok(addressed) => addressed,
+            Err(error) => {
+                if let Some(allocation) = native_allocation {
+                    self.release_for(Scope::DEVICE, |device| {
+                        device.defer(Object::Buffer(allocation.buffer));
+                        device.release_memory(allocation.memory, allocation.allocated);
+                    });
+                }
+                return Err(taken(error));
+            }
+        };
+        let (address, native) = match native_allocation {
+            Some(allocation) => (
+                allocation.address,
+                Some((allocation.memory, allocation.buffer, allocation.allocated)),
+            ),
+            None => (imported_address, None),
         };
         Ok(ScanoutBuffer {
             memory,
@@ -194,10 +251,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             native,
             ..
         } = scanout;
-        if let Some((native_memory, native_buffer)) = native {
+        if let Some((native_memory, native_buffer, native_bytes)) = native {
             self.release_for(Scope::DEVICE, |device| {
                 device.defer(Object::Buffer(native_buffer));
-                device.release_memory(native_memory, 0);
+                device.release_memory(native_memory, native_bytes);
             });
         }
         self.release_imported(Imported { memory, buffer });
@@ -246,14 +303,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.ensure_admission()?;
         let layer = frame
             .layers
-            .iter()
-            .find(|layer| {
-                matches!(layer.format, ComposeFormat::Xr10A8) && layer.surface != 0
-            })
+            .first()
+            .filter(|layer| matches!(layer.format, ComposeFormat::Xr10A8) && layer.surface != 0)
             .ok_or(Error::Unsupported(
-                "a display frame without a two-plane surface",
+                "the display's bottom layer is not a two-plane surface",
             ))?;
-        let (source, color_offset, bytes_per_row, height) = self
+        let (source, color_offset, bytes_per_row, height, _width, texture) = self
             .display_copy(layer.surface)
             .ok_or(Error::Unsupported("the surface keeps no device copy"))?;
         let color_bytes = u64::from(bytes_per_row) * u64::from(height);
@@ -275,6 +330,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         match recorded {
             Ok(()) => {
                 let serial = self.commit_on(0, DISPLAY_QUEUE, commands)?;
+                // Pin the source texture for this key-0 copy only now that
+                // the copy is committed: its connection-scoped release must
+                // wait for it. A failed prepare submitted nothing.
+                self.add_readers(super::resources::Readers::Texture, texture);
                 Ok((serial, bytes_per_row as u32, height))
             }
             Err(error) => {
@@ -311,22 +370,25 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// the same one `getBytes` takes for a texture, which does not hang on a
     /// device without buffer device addresses, and the CPU converts its
     /// texels to BGRA once it completes. Answers the read, the row's bytes,
-    /// the image's height, the bytes of one of its texels and its texture.
+    /// the image's height, the bytes of one of its texels, its texture and
+    /// whether the writer stores sRGB-encoded display levels (the working
+    /// image holds linear values, which the decode encodes like the plane).
     pub fn begin_display_read_back(
         &mut self,
         key: u64,
         surface: u32,
-    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
-        let (texture, _, working_format, image, descriptor, base_layer, layers, extent) = self
+    ) -> Result<(ReadBack, u32, u32, u32, u32, bool)> {
+        let (texture, _, working_format, image, descriptor, _base_layer, layers, extent) = self
             .display_image(surface)
             .ok_or(Error::Unsupported("the surface keeps no working image"))?;
+        let srgb = descriptor.pixel_format.describe().srgb;
         self.begin_working_read_back(
             key,
             texture,
             working_format,
+            srgb,
             image,
             descriptor,
-            base_layer,
             layers,
             extent,
         )
@@ -339,33 +401,35 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         key: u64,
         surface: u32,
         texture: u32,
-    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
-        let (texture, _, working_format, image, descriptor, base_layer, layers, extent) = self
+    ) -> Result<(ReadBack, u32, u32, u32, u32, bool)> {
+        let (texture, _, working_format, image, descriptor, _base_layer, layers, extent) = self
             .display_image_of(surface, texture)
             .ok_or(Error::Unsupported("the texture keeps no working image"))?;
+        let srgb = descriptor.pixel_format.describe().srgb;
         self.begin_working_read_back(
             key,
             texture,
             working_format,
+            srgb,
             image,
             descriptor,
-            base_layer,
             layers,
             extent,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn begin_working_read_back(
         &mut self,
         key: u64,
         texture: u32,
         working_format: Option<crate::metal::vulkan::Format>,
+        srgb: bool,
         image: Image,
         mut descriptor: TextureDescriptor,
-        base_layer: u64,
         layers: u32,
         extent: [u32; 2],
-    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
+    ) -> Result<(ReadBack, u32, u32, u32, u32, bool)> {
         self.ensure_admission()?;
         let [width, height] = extent;
         // The working image holds its texels in the format it was made with,
@@ -379,8 +443,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         descriptor.pixel_format = pixel_format;
         descriptor.array_length = u64::from(layers) + 2;
         let bytes_per_row = u64::from(width) * texel;
+        // The working image is zero-based, whatever array layer the source
+        // view was named through: its passes rendered layer 0 first, and the
+        // layer after them mirrors the planes. Reading at the view's base
+        // would take that mirror or another layer, not the rendered pixels.
         let region = Region {
-            slice: base_layer,
+            slice: 0,
             level: 0,
             origin: [0, 0, 0],
             size: [u64::from(width), u64::from(height), 1],
@@ -393,30 +461,40 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .map_err(|_| Error::Unsupported("a working image larger than the address space"))?;
         let read_back =
             self.begin_image_read_back(key, image, &descriptor, &region, strides, length)?;
+        // Register this read's reader only now that its copy is committed:
+        // the copy runs under key 0, which the texture's connection-scoped
+        // release would not otherwise see, so that release must wait for
+        // it. A failed start submitted nothing and pins nothing.
+        self.add_readers(super::resources::Readers::Texture, texture);
         Ok((
             read_back,
             bytes_per_row as u32,
             height,
             texel as u32,
             texture,
+            srgb,
         ))
     }
 
     /// Starts the read of the device copy of `surface`'s color plane — the
     /// codes its encode wrote, which the host cannot reach through the guest
     /// planes on a GPU without device addresses — into host-cached memory.
-    /// Answers the read, the codes' bytes per row and the plane's height.
+    /// Answers the read, the codes' bytes per row, the plane's height and the
+    /// writer's logical width.
     pub fn begin_display_planes_read_back(
         &mut self,
         key: u64,
         surface: u32,
-    ) -> Result<(ReadBack, u32, u32)> {
+    ) -> Result<(ReadBack, u32, u32, u32)> {
         self.ensure_admission()?;
-        let (source, offset, bytes_per_row, height) = self
+        let (source, offset, bytes_per_row, height, width, texture) = self
             .display_copy(surface)
             .ok_or(Error::Unsupported("the surface keeps no device copy"))?;
         let read = self.begin_buffer_read_back(key, source, offset, bytes_per_row, height)?;
-        Ok((read, bytes_per_row, height))
+        // The copy is committed: its connection-scoped release must wait
+        // for it.
+        self.add_readers(super::resources::Readers::Texture, texture);
+        Ok((read, bytes_per_row, height, width))
     }
 
     fn compose_layers(
@@ -486,7 +564,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             count,
             layers,
         };
-        let native = scanout.native.as_ref().map(|(_, buffer)| *buffer);
+        let native = scanout.native.as_ref().map(|(_, buffer, _)| *buffer);
         let bytes = scanout.bytes;
         let rows = frame.rows.clone();
         let pitch = u64::from(frame.pitch);
@@ -503,6 +581,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             length: bytes,
         };
         let mut commands = self.new_command_buffer();
+        // The span both transfers cover: pitch between rows, visible
+        // bytes only in the final row (above which the compose bounds were
+        // validated), zero for an empty row range.
+        let offset = u64::from(rows.start) * pitch;
+        let span = {
+            let count = u64::from(rows.end.saturating_sub(rows.start));
+            if count == 0 {
+                0
+            } else {
+                (count - 1) * pitch + u64::from(frame.width) * 4
+            }
+        };
         let recorded = commands
             .begin_blit()
             .and_then(|()| {
@@ -510,10 +600,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 // the previous frame (and, on the first one, a sentinel the
                 // CPU wrote): a compose that writes none of it then leaves
                 // the sentinel for the copy back, not a guess at zero memory.
+                // Only the span copied back is seeded.
                 let Some(native) = native else {
                     return Ok(());
                 };
-                commands.copy_buffer(imported_ref(), 0, native_ref(native), 0, bytes)
+                if span == 0 {
+                    return Ok(());
+                }
+                commands.copy_buffer(imported_ref(), offset, native_ref(native), offset, span)
             })
             .and_then(|()| commands.compose(&mut self.resolver(), &arguments))
             .and_then(|()| {
@@ -522,9 +616,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 let Some(native) = native else {
                     return Ok(());
                 };
-                let offset = u64::from(rows.start) * pitch;
-                let size = u64::from(rows.end.saturating_sub(rows.start)) * pitch;
-                commands.copy_buffer(native_ref(native), offset, imported_ref(), offset, size)
+                if span == 0 {
+                    return Ok(());
+                }
+                commands.copy_buffer(native_ref(native), offset, imported_ref(), offset, span)
             })
             .and_then(|()| commands.end_encoding(&mut self.resolver()));
         match recorded {

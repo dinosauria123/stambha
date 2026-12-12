@@ -39,6 +39,36 @@ pub(super) const NOTED_TEXTURES: usize = 6;
 
 static PROFILE: AtomicBool = AtomicBool::new(false);
 
+/// A short lock for the diagnostic records below: their related atomics are
+/// read and reset as one snapshot, never as a mixed old/new record. The
+/// sections hold only a few atomic operations, no call or allocation.
+struct Spin(AtomicBool);
+
+impl Spin {
+    const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    fn lock(&self) -> SpinGuard<'_> {
+        while self
+            .0
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        SpinGuard(&self.0)
+    }
+}
+
+struct SpinGuard<'a>(&'a AtomicBool);
+
+impl Drop for SpinGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Stela: the two-plane conversions since the last beat, and the last
 /// IOSurface pass that stored one, reported as `GPU EXTENDED`. The display's
 /// main surface is a two-plane XR10 one, and the panel stayed black: these
@@ -63,30 +93,25 @@ static LAST_ROWS: AtomicU64 = AtomicU64::new(0);
 static LAST_FLAGS: AtomicU64 = AtomicU64::new(0);
 static LAST_ENCODING: AtomicU64 = AtomicU64::new(0);
 static ENC_SURFACE: AtomicU64 = AtomicU64::new(0);
-static ENC_COPY: AtomicU64 = AtomicU64::new(0);
 static ENC_STORES: AtomicU64 = AtomicU64::new(0);
 static ENC_CONVERSIONS: AtomicU64 = AtomicU64::new(0);
 static ENC_ZERO: AtomicU64 = AtomicU64::new(0);
+static CONVERSION_LOCK: Spin = Spin::new();
 
-/// Notes the end of a pass over the named extended-range IOSurface: whether
-/// its store action made it store, how many conversions it ran (zero when
-/// the encode was skipped), and the address of the device copy it encoded,
-/// so the display can take the copy that holds the frame.
-pub fn note_encode(surface: u32, copy: u64, stores: bool, conversions: u32) {
+/// Notes the end of a pass over the named extended-range IOSurface for the
+/// profile's report: whether its store action made it store, and how many
+/// conversions it ran (zero when the encode was skipped). Which copy the
+/// display takes is device state published at commit, not this recorder's.
+pub fn note_encode(surface: u32, _copy: u64, stores: bool, conversions: u32) {
+    // The record and the zero count are one update: a snapshot reads them
+    // together, and the zero count drains with them.
+    let _held = CONVERSION_LOCK.lock();
     ENC_SURFACE.store(u64::from(surface), Ordering::Relaxed);
-    ENC_COPY.store(copy, Ordering::Relaxed);
     ENC_STORES.store(u64::from(stores), Ordering::Relaxed);
     ENC_CONVERSIONS.store(u64::from(conversions), Ordering::Relaxed);
     if conversions == 0 {
         ENC_ZERO.fetch_add(1, Ordering::Relaxed);
     }
-}
-
-/// The device copy address the last encode of IOSurface `surface` wrote,
-/// when that was its last encode: the copy that holds its current frame.
-pub fn encoded_copy(surface: u32) -> Option<u64> {
-    let copy = ENC_COPY.load(Ordering::Relaxed);
-    (copy != 0 && ENC_SURFACE.load(Ordering::Relaxed) == u64::from(surface)).then_some(copy)
 }
 
 static BUF_IMPORTED: AtomicU64 = AtomicU64::new(0);
@@ -96,6 +121,7 @@ static BUF_BYTES: AtomicU64 = AtomicU64::new(0);
 /// imported memory (which the display scans) or an allocation of the
 /// device's own (which the display never sees).
 pub fn note_buffer(imported: bool, bytes: u64) {
+    let _held = CONVERSION_LOCK.lock();
     BUF_IMPORTED.store(u64::from(imported), Ordering::Relaxed);
     BUF_BYTES.store(bytes, Ordering::Relaxed);
 }
@@ -113,13 +139,17 @@ pub fn note_conversion(decoded: bool, staged: bool, stamped: bool, texels: u32) 
     } else {
         1
     };
+    let _held = CONVERSION_LOCK.lock();
     CONVERSIONS[index].fetch_add(1, Ordering::Relaxed);
     CONVERSION_TEXELS[index].fetch_add(u64::from(texels), Ordering::Relaxed);
 }
 
-/// Notes the last extended-range IOSurface pass that stored its planes:
-/// `surface` (zero when the guest named none), the plane addresses and rows,
-/// and what the pass loads, stores and considers current.
+/// Notes the last extended-range IOSurface pass *planned*: `surface` (zero
+/// when the guest named none), the plane addresses and rows the pass is to
+/// store into, and what it loads, stores and considers current. The
+/// destination is planned here; the encode fields of the report come from
+/// [`note_encode`] at the pass's end, so each group is labelled for what it
+/// is rather than read as one pass's pair.
 #[allow(clippy::too_many_arguments)]
 pub fn note_extended(
     surface: u32,
@@ -134,6 +164,9 @@ pub fn note_extended(
     copy: bool,
     encoding: u32,
 ) {
+    // One pass's record, stored as a unit: the reporter never pairs one
+    // pass's surface with another's addresses or rows.
+    let _held = CONVERSION_LOCK.lock();
     LAST_SURFACE.store(u64::from(surface), Ordering::Relaxed);
     LAST_COLOR.store(color, Ordering::Relaxed);
     LAST_ALPHA.store(alpha, Ordering::Relaxed);
@@ -155,30 +188,68 @@ pub fn note_extended(
 /// `GPU EXTENDED`'s line since the last call, or the empty string while
 /// nothing converted.
 pub fn take_extended_line() -> alloc::string::String {
-    let decoded = CONVERSIONS[0].swap(0, Ordering::Relaxed);
-    let direct = CONVERSIONS[1].swap(0, Ordering::Relaxed);
-    let copied = CONVERSIONS[2].swap(0, Ordering::Relaxed);
-    let stamped = CONVERSIONS[3].swap(0, Ordering::Relaxed);
-    let decoded_texels = CONVERSION_TEXELS[0].swap(0, Ordering::Relaxed);
-    let direct_texels = CONVERSION_TEXELS[1].swap(0, Ordering::Relaxed);
-    let copied_texels = CONVERSION_TEXELS[2].swap(0, Ordering::Relaxed);
-    let stamped_texels = CONVERSION_TEXELS[3].swap(0, Ordering::Relaxed);
-    let encode_zero = ENC_ZERO.swap(0, Ordering::Relaxed);
-    if decoded | direct | copied | stamped | encode_zero == 0 {
+    // Every counter and every metadata record is read under one lock, so
+    // the line pairs one pass's surface with its own addresses, rows and
+    // encode, never with another pass's.
+    let (
+        decoded,
+        direct,
+        copied,
+        stamped,
+        decoded_texels,
+        direct_texels,
+        copied_texels,
+        stamped_texels,
+        encode_zero,
+        rows,
+        flags,
+        surface,
+        color,
+        alpha,
+        encoding,
+        encode_surface,
+        encode_stores,
+        encode_conversions,
+        buffer_imported,
+        buffer_bytes,
+    ) = {
+        let _held = CONVERSION_LOCK.lock();
+        (
+            CONVERSIONS[0].swap(0, Ordering::Relaxed),
+            CONVERSIONS[1].swap(0, Ordering::Relaxed),
+            CONVERSIONS[2].swap(0, Ordering::Relaxed),
+            CONVERSIONS[3].swap(0, Ordering::Relaxed),
+            CONVERSION_TEXELS[0].swap(0, Ordering::Relaxed),
+            CONVERSION_TEXELS[1].swap(0, Ordering::Relaxed),
+            CONVERSION_TEXELS[2].swap(0, Ordering::Relaxed),
+            CONVERSION_TEXELS[3].swap(0, Ordering::Relaxed),
+            ENC_ZERO.swap(0, Ordering::Relaxed),
+            LAST_ROWS.load(Ordering::Relaxed),
+            LAST_FLAGS.load(Ordering::Relaxed),
+            LAST_SURFACE.load(Ordering::Relaxed),
+            LAST_COLOR.load(Ordering::Relaxed),
+            LAST_ALPHA.load(Ordering::Relaxed),
+            LAST_ENCODING.load(Ordering::Relaxed),
+            ENC_SURFACE.load(Ordering::Relaxed),
+            ENC_STORES.load(Ordering::Relaxed),
+            ENC_CONVERSIONS.load(Ordering::Relaxed),
+            BUF_IMPORTED.load(Ordering::Relaxed),
+            BUF_BYTES.load(Ordering::Relaxed),
+        )
+    };
+    if decoded | direct | copied | stamped | encode_zero == 0
+        && decoded_texels | direct_texels | copied_texels | stamped_texels == 0
+    {
         return alloc::string::String::new();
     }
-    let rows = LAST_ROWS.load(Ordering::Relaxed);
-    let flags = LAST_FLAGS.load(Ordering::Relaxed);
     alloc::format!(
         "decoded={decoded}/{decoded_texels} direct={direct}/{direct_texels} \
          copied={copied}/{copied_texels} stamped={stamped}/{stamped_texels} \
-         surface={} color={:#x} alpha={:#x} color_bpr={} alpha_bpr={} \
+         planned_surface={surface} planned_color={color:#x} planned_alpha={alpha:#x} \
+         planned_color_bpr={} planned_alpha_bpr={} \
          loads={} stores={} settled={} current={} copy={} encoding={} \
-         encode_surface={} encode_stores={} encode_conversions={} encode_zero={} \
-         buffer_imported={} buffer_bytes={}",
-        LAST_SURFACE.load(Ordering::Relaxed),
-        LAST_COLOR.load(Ordering::Relaxed),
-        LAST_ALPHA.load(Ordering::Relaxed),
+         encode_surface={encode_surface} encode_stores={} encode_conversions={} \
+         encode_zero={encode_zero} last_buffer_imported={} last_buffer_bytes={}",
         rows as u32,
         (rows >> 32) as u32,
         flags & 1 != 0,
@@ -186,13 +257,11 @@ pub fn take_extended_line() -> alloc::string::String {
         flags & 4 != 0,
         flags & 8 != 0,
         flags & 16 != 0,
-        LAST_ENCODING.load(Ordering::Relaxed) as u32,
-        ENC_SURFACE.load(Ordering::Relaxed),
-        ENC_STORES.load(Ordering::Relaxed) != 0,
-        ENC_CONVERSIONS.load(Ordering::Relaxed),
-        encode_zero,
-        BUF_IMPORTED.load(Ordering::Relaxed) != 0,
-        BUF_BYTES.load(Ordering::Relaxed),
+        encoding as u32,
+        encode_stores != 0,
+        encode_conversions,
+        buffer_imported != 0,
+        buffer_bytes,
     )
 }
 
@@ -716,12 +785,14 @@ static PROBE_CLEAR_LO: AtomicU64 = AtomicU64::new(0);
 static PROBE_CLEAR_HI: AtomicU64 = AtomicU64::new(0);
 static PROBE_FLAGS: AtomicU64 = AtomicU64::new(0);
 static PROBE_VALID: AtomicU64 = AtomicU64::new(0);
+static PROBE_LOCK: Spin = Spin::new();
 
 /// Stela: notes the largest render pass's clear colour, the frame's backing
 /// and what the guest clears it to: a display that stays black under a clear
 /// of a colour is not the guest's empty frame.
 pub fn note_render(extent: [u32; 2], clear: [f32; 4], clears: bool, stores: bool) {
     let area = u64::from(extent[0]) * u64::from(extent[1]);
+    let _held = PROBE_LOCK.lock();
     if area >= PROBE_AREA.load(Ordering::Relaxed) {
         PROBE_AREA.store(area, Ordering::Relaxed);
         PROBE_EXTENT.store(
@@ -741,14 +812,27 @@ pub fn note_render(extent: [u32; 2], clear: [f32; 4], clears: bool, stores: bool
     }
 }
 
-/// [`Self::note_render`]'s line since the last call, or the empty string.
+/// [`note_render`]'s line since the last call, or the empty string.
 pub fn take_render_line() -> String {
-    if PROBE_VALID.swap(0, Ordering::Relaxed) == 0 {
+    let Some((extent, lo, hi, flags)) = ({
+        let _held = PROBE_LOCK.lock();
+        if PROBE_VALID.load(Ordering::Relaxed) == 0 {
+            None
+        } else {
+            let snapshot = (
+                PROBE_EXTENT.load(Ordering::Relaxed),
+                PROBE_CLEAR_LO.load(Ordering::Relaxed),
+                PROBE_CLEAR_HI.load(Ordering::Relaxed),
+                PROBE_FLAGS.load(Ordering::Relaxed),
+            );
+            // The next interval selects its own largest pass from zero.
+            PROBE_VALID.store(0, Ordering::Relaxed);
+            PROBE_AREA.store(0, Ordering::Relaxed);
+            Some(snapshot)
+        }
+    }) else {
         return String::new();
-    }
-    let extent = PROBE_EXTENT.load(Ordering::Relaxed);
-    let lo = PROBE_CLEAR_LO.load(Ordering::Relaxed);
-    let hi = PROBE_CLEAR_HI.load(Ordering::Relaxed);
+    };
     let channel = |packed: u64, high: bool| {
         let bits = if high {
             (packed >> 32) as u32
@@ -757,7 +841,6 @@ pub fn take_render_line() -> String {
         };
         f32::from_bits(bits)
     };
-    let flags = PROBE_FLAGS.load(Ordering::Relaxed);
     alloc::format!(
         "extent={}x{} clear={} store={} clear=[{:.3},{:.3},{:.3},{:.3}]",
         extent >> 32,

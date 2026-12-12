@@ -18,6 +18,7 @@ use super::{
         SparsePageSize, TextureType,
     },
     pixel_format::{Compression, Description, Encoding, Kind, PixelFormat, Planes, Realization},
+    binding::{HeapArray, HeapLayout as DescriptorHeapLayout},
     resource::{raw_rendered, raw_texel_format},
     vertex::VertexFormat,
     vulkan::{
@@ -926,8 +927,37 @@ impl Derivation<'_> {
         // the 64-bit GPU addresses it also lacks, yet macOS opens a Metal
         // device only inside an Apple family. The shader lowering decides
         // what actually runs.
-        if self.platform.architecture == "llvmpipe" ||
-            self.platform.architecture == "HASWELL"
+        if (self.platform.architecture == "llvmpipe"
+            || self.platform.architecture == "HASWELL")
+            && !self.strict_families
+            && requirement.api != ApiFeatures::PROGRAMMABLE_SAMPLE_POSITIONS
+            // An explicitly unsupported driver feature stays unsupported:
+            // the shim admits what this port's lowering makes work, not a
+            // capability that has no implementation behind it. Ray tracing
+            // is no admission requirement, so its real compiler check stays.
+            && requirement.name != "primitive motion blur"
+            && requirement.name != "ray tracing"
+            && requirement.name != "ray tracing from render"
+            // Dynamic line fill and depth clamp need
+            // VK_EXT_extended_dynamic_state3; without it the pipeline keeps
+            // the static path and explicit line/clamp requests are refused.
+            && requirement.name != "triangle line fill"
+            && requirement.name != "depth clamping"
+            // A view minLOD without the native feature would chain
+            // VkImageViewMinLodCreateInfoEXT unsupported: keep the runtime
+            // capability on the real feature check.
+            && requirement.name != "texture view minimum LODs"
+            // Pinned hasvk reports rectangularLines=false; a rectangular
+            // mode must not be claimed or chained without the feature.
+            && requirement.name != "line rasterization modes"
+            // Barycentric coordinates have no runtime substitute here: keep
+            // the support query on the native feature check (hasvk reports
+            // fragment_shader_barycentric=false).
+            && requirement.name != "shader barycentric coordinates"
+            // Statistic sampling accumulates through a buffer device
+            // address, which Haswell lacks: the shim must not claim the
+            // capability its real prerequisites refuse.
+            && requirement.name != "statistic counters"
         {
             return None;
         }
@@ -1118,9 +1148,12 @@ impl Derivation<'_> {
             limits.timestamp_compute_and_graphics && limits.timestamp_period > 0.0,
             ApiFeatures::TIMESTAMP_COUNTERS,
         ));
+        // Sampling accumulates each run through a buffer device address,
+        // which a device without one cannot supply: the native recorder
+        // would reject every run and discard the command buffer.
         let statistics = self.check(api(
             "statistic counters",
-            features.pipeline_statistics_query,
+            features.pipeline_statistics_query && features.buffer_device_address,
             ApiFeatures::STATISTIC_COUNTERS,
         ));
         let counters = timestamps || statistics;
@@ -1767,11 +1800,25 @@ impl Derivation<'_> {
             && features.shader_storage_image_array_non_uniform_indexing
             && features.buffer_device_address;
         let capacity = limits.max_descriptor_set_update_after_bind_sampled_images
-            >= TIER2_ARGUMENT_RESOURCES
+            > TIER2_ARGUMENT_RESOURCES
             && limits.max_descriptor_set_update_after_bind_storage_images
-                >= TIER2_ARGUMENT_RESOURCES
-            && limits.max_descriptor_set_update_after_bind_samplers >= TIER2_ARGUMENT_SAMPLERS
-            && limits.max_sampler_allocation_count >= TIER2_ARGUMENT_SAMPLERS;
+                > TIER2_ARGUMENT_RESOURCES
+            && limits.max_descriptor_set_update_after_bind_samplers > TIER2_ARGUMENT_SAMPLERS
+            && limits.max_sampler_allocation_count > TIER2_ARGUMENT_SAMPLERS
+            // The heap actually allocated must hold the tier's counts: the
+            // layout clamps some devices (Haswell's hasvk to a few hundred
+            // descriptors) far below what their limits advertise. Every
+            // array reserves index zero as its null descriptor, so one more
+            // slot than the tier's count is the usable minimum.
+            && DescriptorHeapLayout::of(self.device)
+                .count(HeapArray::Samplers)
+                > TIER2_ARGUMENT_SAMPLERS
+            && DescriptorHeapLayout::of(self.device)
+                .count(HeapArray::SampledImages)
+                > TIER2_ARGUMENT_RESOURCES
+            && DescriptorHeapLayout::of(self.device)
+                .count(HeapArray::StorageImages)
+                > TIER2_ARGUMENT_RESOURCES;
         let tier1 = self.check(shader(
             "argument buffers",
             bindless,
@@ -1856,7 +1903,11 @@ impl Derivation<'_> {
                         ShaderFeatures::LAYERED_RENDERING,
                     ),
                     tessellation(&features),
-                    driver("depth clamping", capabilities.depth_clamp),
+                    // Family admission does not depend on depth clamping:
+                    // the runtime capability keeps the real check, so an
+                    // explicit clamp request is still refused without
+                    // VK_EXT_extended_dynamic_state3.
+                    driver("depth clamping in a GPU family", capabilities.depth_clamp),
                     driver("dual-source blending", capabilities.dual_source_blending),
                 ],
             );

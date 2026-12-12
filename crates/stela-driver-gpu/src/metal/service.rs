@@ -460,6 +460,10 @@ pub struct Service<B: Backend, C: Compiler> {
     served: (u32, Status),
     /// Whether a refusal named the work the device was lost running.
     loss_described: bool,
+    /// A device loss (not a stale connection's refusal) since the last
+    /// served call, for the platform's trusted crash-stop signal
+    /// (`Served::lost`).
+    loss_event: bool,
     /// The boot's faults left to dump when a loss is described
     /// ([`crate::metal::fault_dump`]).
     faults: &'static crate::metal::fault_dump::Limiter,
@@ -538,6 +542,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             dropped: Dropped::default(),
             served: (0, Status::Ok),
             loss_described: false,
+            loss_event: false,
             faults: crate::metal::fault_dump::Limiter::boot(),
             pins_reported: false,
             staged_library: None,
@@ -639,8 +644,10 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             .and_then(|open| open.process.as_deref())
     }
 
-    /// Counts a call the connection made and names its operation: its close
-    /// reports both, for a client that stops without presenting.
+    /// Counts a call that reached the service turn and names its operation:
+    /// its close reports both, for a client that stops without presenting.
+    /// Fast-path answers (a published poll, a finished read) reach no turn
+    /// and are not counted; the summary labels the count `dispatched`.
     fn note_served(&mut self, connection: NonZeroU64, operation: u32) {
         if let Some(held) = self.connections.get_mut(&connection) {
             held.calls = held.calls.saturating_add(1);
@@ -654,7 +661,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
     pub fn connection_summary(&self, connection: NonZeroU64) -> Option<String> {
         let held = self.connections.get(&connection)?;
         Some(format!(
-            "process={} made={} objects={} allocated={}M calls={} last_op={:#x}",
+            "process={} made={} objects={} allocated={}M dispatched={} last_op={:#x}",
             held.process.as_deref().unwrap_or("unnamed"),
             held.made,
             held.objects.len(),
@@ -1038,6 +1045,9 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             .into();
         if outcome.status == Status::DeviceLost && !self.stale(connection) {
             self.device.mark_lost();
+            // A loss of the device served now: the platform's crash-stop
+            // signal. A stale connection's refusal above is not one.
+            self.loss_event = true;
         }
         outcome
     }

@@ -324,7 +324,7 @@ impl Composition {
             .map(|buffer| (buffer.fd, buffer.bytes as u64))
             .collect();
         match service.share_scanouts(&descriptors) {
-            Ok(target) => {
+            (Ok(target), _) => {
                 let again = self.lost.take().is_some();
                 self.shared = Some(Shared {
                     service,
@@ -346,17 +346,17 @@ impl Composition {
                 }
                 Ok(())
             }
-            Err(Error::DeviceLost) => {
-                // A lost device took none of the descriptors. Its reopened
-                // successor takes the buffers, exported anew.
-                for (fd, _) in descriptors {
-                    client::close_descriptor(fd);
+            (Err(error), consumed) => {
+                // Whatever the error, only the descriptors the driver took
+                // (the consumed prefix) stay open; close the unconsumed
+                // suffix so a failed import does not leak them.
+                for (fd, _) in descriptors.iter().skip(consumed) {
+                    client::close_descriptor(*fd);
                 }
-                self.lost = Some(generation);
-                Err(LOST)
-            }
-            Err(error) => {
-                // The descriptors stay open: the driver may have taken some.
+                if matches!(error, Error::DeviceLost) {
+                    self.lost = Some(generation);
+                    return Err(LOST);
+                }
                 self.report(name, "imports no scanout buffer", error);
                 Err(self.refuse("the display's GPU imports no scanout buffer"))
             }

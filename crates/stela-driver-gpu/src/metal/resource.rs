@@ -337,6 +337,7 @@ pub fn texture(capabilities: &Capabilities, descriptor: &TextureDescriptor) -> R
     }
     let range = full_range(descriptor, description);
     let views = one_storage_level(
+        capabilities,
         descriptor,
         shader_views(
             view_type(descriptor.texture_type),
@@ -890,11 +891,23 @@ fn shader_views(
 }
 
 /// Stela: a texture made without `SHADER_WRITE` gains it for Core Animation's
-/// compute passes, which write level 0. Its storage views stop at the first
-/// level: one per mip level of every render target exhausted hasvk's
-/// 240-entry binding table (a 10-level texture asked for ten).
-fn one_storage_level(descriptor: &TextureDescriptor, mut views: ShaderViews) -> ShaderViews {
-    if !descriptor.usage.contains(TextureUsage::SHADER_WRITE)
+/// compute passes, which write level 0. On the backend with the descriptor
+/// constraint (Haswell's 240-entry binding table) its storage views stop
+/// at the first level: one per mip level of every render target exhausted
+/// that table (a 10-level texture asked for ten). Other backends keep every
+/// level. A texture made
+/// with default (empty) usage gains shader writes like an explicit
+/// `SHADER_WRITE` one ([`effective_usage`]), so it keeps every level, as
+/// does an explicit `SHADER_ATOMIC` one (its mip count is shader-visible).
+fn one_storage_level(
+    capabilities: &Capabilities,
+    descriptor: &TextureDescriptor,
+    mut views: ShaderViews,
+) -> ShaderViews {
+    if capabilities.architecture == "HASWELL"
+        && !descriptor.usage.is_empty()
+        && !descriptor.usage.contains(TextureUsage::SHADER_WRITE)
+        && !descriptor.usage.contains(TextureUsage::SHADER_ATOMIC)
         && let Some(storage) = views.storage.as_mut()
     {
         storage.range.level_count = 1;
@@ -968,7 +981,13 @@ pub fn texture_view(
     let mut usage = ImageUsage::EMPTY;
     let parent_format = capabilities.format(parent.pixel_format);
     let view_format = capabilities.format(view.pixel_format);
-    if parent.usage.is_empty() || parent.usage.contains(TextureUsage::SHADER_READ) {
+    // A view is sampled wherever its parent can be read, including a render
+    // target that gains effective SHADER_READ (a fragment function may read
+    // what it renders to): read-write texture reads select that view.
+    let readable = parent.usage.is_empty()
+        || effective_usage(capabilities, parent)
+            .is_ok_and(|usage| usage.contains(TextureUsage::SHADER_READ));
+    if readable {
         usage = usage.with(
             ImageUsage::SAMPLED,
             view_format.contains(C::READ) && parent_format.contains(C::READ),
@@ -996,6 +1015,7 @@ pub fn texture_view(
         range.base_mip_level as f32 + view.min_lod
     };
     Ok(one_storage_level(
+        capabilities,
         parent,
         shader_views(
             view_type(view.texture_type),

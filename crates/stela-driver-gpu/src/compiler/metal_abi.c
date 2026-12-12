@@ -154,9 +154,12 @@ static nir_variable *heap(nir_shader *shader, enum stela_metal_heap_array array,
        * recorded real surfaces for every binding (boot 238 bind log).
        * Formatless, the variable is never lowered: writes take the bound
        * view's own typed surface, as they do on ANV. Reads of storage
-       * images no longer exist on this path (sampled views above), and
-       * `nir_opt_access` marks the variable write-only besides. */
-      var->data.access |= ACCESS_RESTRICT;
+       * images no longer exist on this path (sampled views above). The
+       * variable is not restricted: `heap()` makes one variable per
+       * element type of the same array, and those variables alias the
+       * same descriptors, so no single one may claim exclusivity (an
+       * access analysis would otherwise reorder a mutable attachment
+       * read whose stores went through the other variable). */
       var->data.image.format = PIPE_FORMAT_NONE;
    }
    return var;
@@ -1732,15 +1735,18 @@ nir_shader *stela_metal_store_texels_kernel(const nir_shader_compiler_options *o
             &b, 4, 32, &t.image->def, t.coord, nir_undef(&b, 1, 32), nir_imm_int(&b, 0),
             .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true, .format = PIPE_FORMAT_NONE,
             .dest_type = nir_type_uint32);
-         nir_def *kept_alpha = nir_f2f32(&b, nir_unpack_32_2x16_split_y(&b, nir_channel(&b, kept, 1)));
+         nir_def *kept_alpha = nir_channel(&b, kept, 3);
          nir_def *a = nir_bcsel(&b, has_alpha, nir_fmul_imm(&b, nir_u2f32(&b, byte), 1.0 / 255.0),
                                 kept_alpha);
          nir_def *blue = nir_iand_imm(&b, lo, 0x3ff);
          nir_def *green = nir_iand_imm(&b, nir_ushr_imm(&b, lo, 10), 0x3ff);
          nir_def *red = nir_iand_imm(&b, nir_ushr_imm(&b, lo, 20), 0x3ff);
+         /* The working image is full floats, stored through its raw uint
+          * view: the float values' bits go in as they are (no numeric
+          * conversion), as the write-back path below stores them. */
          nir_image_deref_store(&b, &t.image->def, t.coord, nir_undef(&b, 1, 32),
-                               halves(&b, xr_value(&b, red, srgb), xr_value(&b, green, srgb),
-                                      xr_value(&b, blue, srgb), a),
+                               nir_vec4(&b, xr_value(&b, red, srgb), xr_value(&b, green, srgb),
+                                        xr_value(&b, blue, srgb), a),
                                nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
                                .image_array = true, .format = PIPE_FORMAT_NONE,
                                .src_type = nir_type_uint32);

@@ -92,9 +92,30 @@ int stela_linux_backlight_set(u32 level)
 int stela_linux_backlight_power(int on)
 {
 	struct backlight_device *bd = backlight_device_get_by_type(BACKLIGHT_RAW);
+	int power = on ? FB_BLANK_UNBLANK : FB_BLANK_POWERDOWN;
+	int error = 0;
 
 	if (!bd)
 		return -ENODEV;
-	bd->props.power = on ? FB_BLANK_UNBLANK : FB_BLANK_POWERDOWN;
-	return backlight_update_status(bd);
+	/* As Linux's bl_power_store: the check, the property change and the
+	 * driver update are one locked step, and a refused update restores the
+	 * previous power so the properties never claim a state the hardware
+	 * did not take. */
+	mutex_lock(&bd->ops_lock);
+	if (!bd->ops) {
+		error = -ENXIO;
+	} else if (bd->props.power != power) {
+		int old_power = bd->props.power;
+		bd->props.power = power;
+		error = backlight_update_status(bd);
+		if (error)
+			bd->props.power = old_power;
+		else if (on && bd->props.power != FB_BLANK_UNBLANK)
+			/* The driver accepted the call but left the panel off (a
+			 * disabled panel writes its off state back): a caller must not
+			 * treat this as powered on. */
+			error = -EIO;
+	}
+	mutex_unlock(&bd->ops_lock);
+	return error;
 }

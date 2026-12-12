@@ -330,9 +330,10 @@ pub struct AirCompiler {
     deferred: Vec<CompileJob>,
     /// A reflection the cache missed, deferred as a compilation is.
     reflecting: Option<ReflectJob>,
-    /// The entry of the last deferred reflection, for the report while it
-    /// runs: a stuck one names itself.
-    deferred_entry: Option<String>,
+    /// The key and entry of the last deferred reflection, for the report
+    /// while it runs: a stuck one names itself. The key keeps another
+    /// reflection's completion from clearing this entry.
+    deferred_entry: Option<(ReflectionKey, String)>,
     /// A stitched library deferred as a compilation is, what such jobs
     /// made for their calls' next runs, and the functions of the AIR the
     /// last one taken stitched, for its library's listing.
@@ -706,7 +707,15 @@ impl AirCompiler {
             result,
             packed,
         } = reflected;
-        self.deferred_entry = None;
+        // Another reflection may have deferred while this one ran, replacing
+        // the entry: clear only the entry this reflection left.
+        if self
+            .deferred_entry
+            .as_ref()
+            .is_some_and(|(deferred, _)| deferred == &key)
+        {
+            self.deferred_entry = None;
+        }
         self.keep_serialized(&digest, packed.as_deref());
         match (result, self.reflections.as_mut()) {
             (Some((reflection, provenance)), Some(cache)) => {
@@ -731,6 +740,13 @@ impl AirCompiler {
             nir.unpin();
         }
         self.release_doomed();
+    }
+
+    /// Forgets the entry of a deferred reflection whose job was dropped
+    /// without running: only the call that left it (or the job adopting it)
+    /// names it, and neither will.
+    pub fn forget_deferred(&mut self) {
+        self.deferred_entry = None;
     }
 
     fn release_doomed(&mut self) {
@@ -777,7 +793,7 @@ impl AirCompiler {
             self.recalled,
             self.recompiled,
         );
-        if let Some(entry) = &self.deferred_entry {
+        if let Some((_, entry)) = &self.deferred_entry {
             line.push_str(&alloc::format!(" entry={entry:?}"));
         }
         line
@@ -823,7 +839,7 @@ impl AirCompiler {
                     .ok_or(Error::Invalid("unknown library"))?
                     .clone();
                 self.deferrals += 1;
-                self.deferred_entry = Some(String::from(entry));
+                self.deferred_entry = Some((key.clone(), String::from(entry)));
                 self.reflecting = Some(ReflectJob {
                     service: self.service,
                     library,

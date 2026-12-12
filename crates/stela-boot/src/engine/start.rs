@@ -94,11 +94,13 @@ fn from_disk(
     defaults
         .boot_args
         .push_str(" hidrm_enabled=0 hidrm_default=0");
-    defaults.overlay.push(stela_formats::boot_bundle::schema::OverlayProperty {
-        path: "/defaults".into(),
-        property: "hidrm-enabled".into(),
-        value: 0u32.to_le_bytes().to_vec(),
-    });
+    defaults
+        .overlay
+        .push(stela_formats::boot_bundle::schema::OverlayProperty {
+            path: "/defaults".into(),
+            property: "hidrm-enabled".into(),
+            value: 0u32.to_le_bytes().to_vec(),
+        });
     defaults
         .boot_args
         .push_str(&lock_timeout_arguments(tsc_hz, options.profile));
@@ -108,18 +110,25 @@ fn from_disk(
         .boot_args
         .push_str(&stela_boot_core::guest_timeouts::iokit_debug_argument());
     // The automatic Metal plugin repair NVRAM asked for is the manual
-    // remedy's boot: single-user, filesystem protection off.
-    let maintenance_write = options.maintenance_write || options.bundle_repair;
+    // remedy's boot: single-user, filesystem protection off. The bit
+    // comes from `maintenance_write` (`--maintenance-write`, or
+    // `--bundle-repair` at parse time in boot-core). The fallback covers
+    // an options line that carries `--bundle-repair` without that
+    // normalization: the repair token alone (no `--single-user` beside
+    // it) is the automatic repair. `--single-user` also sets
+    // `bundle_repair`, for the repair driver, but keeps protection on.
+    let maintenance_write =
+        options.maintenance_write || (options.bundle_repair && !options.single_user);
     let single_user = options.single_user || options.bundle_repair;
     if maintenance_write {
         // CSR_ALLOW_UNRESTRICTED_FS; the kext grant and other policy bits stay separate.
         defaults.security.sip_bits |= 2;
         output::arguments(format_args!(
             "MAINTENANCE filesystem protection disabled for this boot ({})\n",
-            if options.maintenance_write {
-                "--maintenance-write"
-            } else {
+            if options.bundle_repair {
                 "the automatic Metal plugin repair"
+            } else {
+                "--maintenance-write"
             }
         ));
     }
@@ -491,7 +500,9 @@ fn open_host(
     // The volume the store lives on and whether this boot's pack is
     // written: the pipeline store beside the pack is written either way.
     let store_partition = translation_store.as_ref().and_then(|store| store.partition);
-    let store_writable = translation_store.as_ref().is_some_and(|store| store.writable);
+    let store_writable = translation_store
+        .as_ref()
+        .is_some_and(|store| store.writable);
     // The previous translator's pack, which a first boot refills from.
     if let Some(file) = handoff.files[..handoff.file_count]
         .iter()
@@ -986,6 +997,7 @@ fn describe_host(
             .map(|byte| alloc::format!("{byte:02x}"))
             .collect::<alloc::string::String>(),
     );
+    #[cfg(feature = "nvk")]
     for index in 0..gates {
         if let Some(bytes) = gpu::client::vram_bytes(index as u32) {
             number(alloc::format!("GPU{index}VRAMBytes"), bytes);
@@ -2034,13 +2046,17 @@ fn place_devices(
                 crate::console::reclaim_after_retirement();
                 screen.unfenced()
             };
-            let scanout = display::GopScanout::new(screen, options.scanout_mirror, handoff.tsc_hz);
+            let scanout = display::GopScanout::new(
+                screen,
+                options.scanout_mirror,
+                options.display_trace,
+                handoff.tsc_hz,
+            );
             let scanout = match copied {
                 true => scanout.copying_gpu_frames(),
                 false => scanout,
             };
-            alloc::boxed::Box::new(scanout)
-                as alloc::boxed::Box<dyn stela_soc::machine::Scanout>
+            alloc::boxed::Box::new(scanout) as alloc::boxed::Box<dyn stela_soc::machine::Scanout>
         })
     };
     // amdgpu retired the firmware's screen to claim its GPU and gave no
@@ -2071,8 +2087,19 @@ fn place_devices(
     #[cfg(feature = "nvk")]
     hardware_step("scanout");
     #[cfg(feature = "nvk")]
+    let retired_screen = handoff.screen.is_some_and(|screen| !screen.available());
+    #[cfg(feature = "nvk")]
     let scanout = gpu::display::scanout()
         .map(mirrored)
+        // A retired firmware screen prefers the awaited native scanout,
+        // which retries late connectors; only without one does the
+        // reclaimed GOP fallback take the frames.
+        .or_else(|| {
+            retired_screen
+                .then(|| gpu::display::awaited(handoff.screen))
+                .flatten()
+                .map(mirrored)
+        })
         .or_else(|| firmware_scanout(gpu::display::drawn_without_display()))
         .or_else(|| gpu::display::awaited(handoff.screen).map(mirrored))
         .or_else(headless_scanout);
@@ -3919,6 +3946,11 @@ fn start_devices(
                 output::arguments(format_args!(
                     "{}\n",
                     stela_boot_core::options::intel_ccs_line(options.intel_ccs)
+                ));
+                gpu::client::keep_stela_trace(options.stela_trace);
+                output::arguments(format_args!(
+                    "{}\n",
+                    stela_boot_core::options::stela_trace_line(options.stela_trace)
                 ));
             }
             if options.boots_macos()

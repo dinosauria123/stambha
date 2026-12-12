@@ -410,7 +410,9 @@ pub struct UsbCables {
     pub system_control: bool,
     /// Leave the keyboard and pointer's hub port disconnected. macOS then
     /// creates no `IOUSBHostInterface`s for the modeled HID function, whose
-    /// DriverKit match can hold the IORegistry root busy.
+    /// DriverKit match can hold the IORegistry root busy. A `system_control`
+    /// input keeps the port connected (its sleep report rides it), so this
+    /// flag has no effect then.
     pub hide_input: bool,
     /// An emulated Magic Trackpad 2 fed the host's touch frames, on the
     /// hub's last port at full speed; refused by a build without
@@ -1906,9 +1908,12 @@ impl AppleDevices {
                 finished = coprocessor.finish_compose();
             }
             // Record the completion before the link service, which may
-            // refuse: the finish is already consumed.
-            if let Ok(true) = finished {
-                self.frame_presented = true;
+            // refuse: the finish is already consumed. A failed compose must
+            // reach its handler before the link call can return earlier.
+            match finished {
+                Ok(true) => self.frame_presented = true,
+                Ok(false) => {}
+                Err(error) => return Err(DeviceError::TransferRefused(error)),
             }
             self.service_dcp_link(index, cpu, memory, now)?;
             let master = &self.dcp_masters[index];

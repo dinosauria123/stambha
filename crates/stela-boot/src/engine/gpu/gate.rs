@@ -113,10 +113,36 @@ pub(super) fn relax() {
     hint::spin_loop();
 }
 
+/// Whether this processor's MONITOR reliably wakes MWAIT, the same policy
+/// the doorbell tier uses (`stela_boot_core::doorbell::hint`): Goldmont and
+/// Lunar Lake miss stores to the armed line, so their waits end only on an
+/// interrupt and must keep the spin loop.
+fn monitor_parks() -> bool {
+    let identity = core::arch::x86_64::__cpuid(0);
+    let max_leaf = identity.eax;
+    let leaf5 = if max_leaf >= 5 {
+        core::arch::x86_64::__cpuid(5)
+    } else {
+        identity
+    };
+    let leaf1 = core::arch::x86_64::__cpuid(1);
+    stela_boot_core::doorbell::hint(stela_boot_core::doorbell::Cpuid {
+        max_leaf,
+        // "GenuineIntel".
+        intel: (identity.ebx, identity.edx, identity.ecx)
+            == (0x756e_6547, 0x4965_6e69, 0x6c65_746e),
+        leaf1_eax: leaf1.eax,
+        leaf1_ecx: leaf1.ecx,
+        leaf5_ecx: leaf5.ecx,
+        leaf5_edx: leaf5.edx,
+    })
+    .is_some()
+}
+
 /// Parks a processor waiting for the compile lock on its word: MONITOR the
 /// word and MWAIT until the holder stores to it or an interrupt comes. The
 /// boot processor keeps spinning, since its guest's Linux work runs nowhere
-/// else. Only set where MONITOR/MWAIT is present.
+/// else. Only set where MONITOR/MWAIT is present and wakes reliably.
 fn park_on_lock(word: *const core::sync::atomic::AtomicBool) {
     if host::processor() == BOOT_CPU.load(Ordering::Relaxed) {
         return;
@@ -126,12 +152,22 @@ fn park_on_lock(word: *const core::sync::atomic::AtomicBool) {
     unsafe {
         core::arch::asm!(
             "monitor",
-            "mwait",
             in("rax") word,
             in("ecx") 0u32,
             in("edx") 0u32,
             options(nostack, preserves_flags)
         );
+        // The holder may have released the lock between the failed CAS and
+        // the monitor: MONITOR only wakes on a store after it, so read the
+        // word again and skip the sleep if it is already clear.
+        if (*word).load(Ordering::Acquire) {
+            core::arch::asm!(
+                "mwait",
+                in("eax") 0u32,
+                in("ecx") 0u32,
+                options(nostack, preserves_flags)
+            );
+        }
     }
 }
 
@@ -476,14 +512,16 @@ unsafe fn with_interrupts<R>(body: impl FnOnce() -> R) -> R {
 /// lost device's fault dump is logged as it comes, as `GPU FAULT` lines:
 /// the service bounds it, and each of its lines says something new; its
 /// opening is followed by the kernel's lines of the fault.
+/// The service traces every call and pipeline step. At WindowServer's
+/// rate that is thousands of lines a second; the boot log thins them and
+/// the formatting slows the very work the guest waits on. The timing
+/// (`GPU SLOW`/`GPU PHASES`) and refusal (`GPU REFUSED`) lines stay.
+/// Set to true when a boot needs the per-call trace again; the service
+/// reads the same switch to skip preparing trace records while it is off.
+const TRACE_ENABLED: bool = false;
+
 fn trace(line: &str) {
-    // The service traces every call and pipeline step. At WindowServer's
-    // rate that is thousands of lines a second; the boot log thins them and
-    // the formatting slows the very work the guest waits on. The timing
-    // (`GPU SLOW`/`GPU PHASES`) and refusal (`GPU REFUSED`) lines stay.
-    // Set to true when a boot needs the per-call trace again.
-    const ENABLED: bool = false;
-    if ENABLED {
+    if TRACE_ENABLED {
         output::arguments(format_args!("GPU TRACE {line}\n"));
     }
 }
@@ -492,8 +530,9 @@ fn report(reason: &str) {
     static SEEN: Seen<512> = Seen::new();
     if let Some(dump) = reason.strip_prefix(fault_dump::PREFIX) {
         output::arguments(format_args!("GPU FAULT {dump}\n"));
-        // A lost GPU is the crash a dev boot stops at (`--stop-on-crash`).
-        crate::engine::session::note_crash();
+        // A dump is diagnostic data, whether the service made it or a guest
+        // sent it as a report: the crash stop is set from the trusted
+        // device-loss status in `served`, never from this text.
         if let Some(fault) = fault_dump::opening_fault(reason) {
             for line in gpu_fault::kernel_lines(fault, &FAULTS.kept(), FAULTS.seen()) {
                 output::arguments(format_args!("GPU FAULT {line}\n"));
@@ -611,7 +650,6 @@ fn driver_message(text: &str) {
     if let Some(unheld) = SEEN.first_time(text) {
         slice::without_yields(|| {
             output::arguments(format_args!("GPU DRIVER {text}{unheld}\n"));
-            output::flush_log();
             report_peaks();
         });
     }
@@ -809,7 +847,19 @@ static UNREACHED: AtomicU64 = AtomicU64::new(0);
 
 /// Counts a call the gate served: the PE that rang runs no guest code until
 /// it returns, so a call that holds the service long is guest time lost.
+/// A standalone turn (an interrupt's completion look) found the device
+/// lost, the same trusted crash stop a served call's `Served::lost` gives.
+fn lost() {
+    crate::engine::session::note_crash();
+}
+
 fn served(served: Served) {
+    // A real device loss, the service's own trusted status, is the crash a
+    // dev boot stops at (`--stop-on-crash`). Guest-supplied report text
+    // cannot set it, and a stale connection's refusal is not a loss.
+    if served.lost {
+        crate::engine::session::note_crash();
+    }
     report_long_turn(&served);
     note_exit(&served);
     // A record out of reach names no operation and leaves the call closed.
@@ -1001,11 +1051,12 @@ pub(in crate::engine) fn report_calls(tsc_hz: u64) {
     if !extended.is_empty() {
         output::arguments(format_args!("GPU EXTENDED {extended}\n"));
     }
-    // Stela: the display pass's clear colour, to tell an empty frame from a
-    // clear that never reached the image.
+    // Stela: the largest render pass's clear colour, to tell an empty
+    // frame from a clear that never reached the image (an offscreen pass can
+    // be larger than the display's).
     let render = stela_drivers::gpu::metal::device::pass_times::take_render_line();
     if !render.is_empty() {
-        output::arguments(format_args!("GPU RENDER {render}\n"));
+        output::arguments(format_args!("GPU RENDER largest {render}\n"));
     }
     // Stela: where the CPU composes the main display layer and what its first
     // word held, against the address the GPU encoded into.
@@ -1314,16 +1365,8 @@ fn report_lock(tsc_hz: u64) {
             let waited = calls.waited.load(Ordering::Relaxed);
             // `then_some` evaluates its argument even when the condition is
             // false; a zero key would then underflow before being filtered.
-            (key != 0 && (held | waited | compiled) != 0).then(|| {
-                (
-                    key - 1,
-                    held,
-                    waited,
-                    longest_wait,
-                    compiled,
-                    deferrals,
-                )
-            })
+            (key != 0 && (held | waited | compiled) != 0)
+                .then(|| (key - 1, held, waited, longest_wait, compiled, deferrals))
         })
         .collect();
     if rows.is_empty() {
@@ -1474,7 +1517,9 @@ fn service(
             stack,
             run,
             report,
+            loss: lost,
             trace,
+            trace_enabled: TRACE_ENABLED,
             note,
             ticks: host::rdtsc,
             served,
@@ -1514,7 +1559,7 @@ pub(in crate::engine) fn open_from(first: usize) -> Vec<(usize, String)> {
             .filter_map(|&index| match open_gpu(gpu, index, &bound[index]) {
                 Ok(service) => Some((index, service)),
                 Err(why) => {
-                    if bound[index].stack.draws() {
+                    if bound_draws(&bound[index]) {
                         failed.push((index, why));
                     }
                     None
@@ -1598,8 +1643,7 @@ pub(super) fn metal_choice(
         .map(|(index, bound)| {
             // A Haswell GPU whose own Vulkan driver cannot serve Metal still
             // draws on lavapipe while its kernel driver shows the display.
-            let draws = bound.stack.draws()
-                || stela_drivers::gpu::stack::software_for(u32::from(bound.drm.device)).is_some();
+            let draws = bound_draws(bound);
             stela_drivers::gpu::stack::Candidate {
                 draws,
                 integrated: integrated(index, bound),
@@ -1608,6 +1652,15 @@ pub(super) fn metal_choice(
         })
         .collect();
     stela_drivers::gpu::stack::metal_devices(&candidates)
+}
+
+/// Whether the bound GPU draws for Metal: its own Vulkan driver, or the
+/// software stack it falls back to while its kernel driver shows the
+/// display. The selection's `draws` and the failures a start reports both
+/// take this answer.
+fn bound_draws(bound: &Bound) -> bool {
+    bound.stack.draws()
+        || stela_drivers::gpu::stack::software_for(u32::from(bound.drm.device)).is_some()
 }
 
 /// Whether the bound GPU at `index` is integrated: its kernel driver's
@@ -1808,8 +1861,8 @@ fn open_gpu(gpu: &Installed, index: usize, bound: &Bound) -> Result<Arc<Shared>,
                 service.set_job_slicer(slice::start);
                 stela_boot_core::heap::set_allocation_hook(slice::allocation_point);
                 // A processor waiting for the compile lock parks on its
-                // word where the CPU offers MONITOR/MWAIT.
-                if core::arch::x86_64::__cpuid(1).ecx & (1 << 3) != 0 {
+                // word where MONITOR/MWAIT is present and wakes reliably.
+                if monitor_parks() {
                     compiler::set_park(park_on_lock);
                 }
                 core::mem::forget(compiling);

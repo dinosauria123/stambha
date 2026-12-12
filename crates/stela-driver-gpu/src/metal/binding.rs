@@ -1248,11 +1248,18 @@ impl HeapLayout {
             // viewed attachment's raw view take a slot. Storage took 128
             // then, sampled 64 and samplers 40, but boot 239 ran out of
             // sampled images at 63 of 64 on WindowServer's first textures
-            // (storage 106, samplers 8). Sampled takes 80 now, storage 112
-            // and samplers 40, texel buffers 2 each: 234 of the 238 the
-            // table leaves.
+            // (storage 106, samplers 8). Sampled takes 78 now, storage 112
+            // and samplers 40, texel buffers 4 each: 238 of the 238 the
+            // table leaves. Each texel array's index zero is the null
+            // descriptor, so four entries keep three live texture buffers
+            // (two R32Uint TextureBuffers used to exhaust the array).
             if !physical.features.descriptor_indexing {
-                layout.counts = [80, 112, 40, 2, 2];
+                // hasvk's ordinary maxPerStageDescriptorStorageImages is 64
+                // (`MAX_IMAGES`), and the four storage texel buffers count
+                // against the same per-stage budget: 60 storage images keep
+                // the pipeline layout valid. The five arrays still fit the
+                // 238-entry binding table.
+                layout.counts = [78, 60, 40, 4, 4];
             }
         }
         layout
@@ -1385,6 +1392,11 @@ impl DescriptorIndices {
         self.in_use
     }
 
+    /// Whether a run of `length` consecutive indices is free now.
+    pub fn has_free_run(&self, length: u32) -> bool {
+        self.free.values().any(|&free| free >= length)
+    }
+
     /// Indices released but not yet past the GPU.
     pub fn retiring(&self) -> u32 {
         self.retiring.iter().map(|&(_, _, length)| length).sum()
@@ -1438,6 +1450,12 @@ impl DescriptorHeap {
 
     pub fn in_use(&self, array: HeapArray) -> u32 {
         self.arrays[array.raw() as usize].in_use()
+    }
+
+    /// Whether `array` can allocate a run of `length` consecutive indices
+    /// now, without writing descriptors.
+    pub fn has_space(&self, array: HeapArray, length: u32) -> bool {
+        self.arrays[array.raw() as usize].has_free_run(length)
     }
 
     pub fn retiring(&self, array: HeapArray) -> u32 {

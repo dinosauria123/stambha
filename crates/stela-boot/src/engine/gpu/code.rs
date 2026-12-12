@@ -23,6 +23,7 @@ use stela_drivers::bus::dma::memory::{CacheAttribute, PageSource, PinnedPages};
 const ENODEV: c_int = 19;
 const EINVAL: c_int = 22;
 const ENOMEM: c_int = 12;
+const EBUSY: c_int = 16;
 
 /// One JIT allocation: the window addresses and the pages behind them.
 struct Allocation {
@@ -74,20 +75,42 @@ fn with<T>(body: impl FnOnce(&mut Table) -> T) -> T {
 const REPORT_SLOTS: usize = 8;
 static REPORT_BASE: [AtomicU64; REPORT_SLOTS] = [const { AtomicU64::new(0) }; REPORT_SLOTS];
 static REPORT_END: [AtomicU64; REPORT_SLOTS] = [const { AtomicU64::new(0) }; REPORT_SLOTS];
+/// Odd while a slot's record is being replaced: a fault read retries and
+/// answers unknown rather than pair a new end with the old base (or the
+/// reverse) when the eight-slot ring wraps.
+static REPORT_STAMP: [AtomicU64; REPORT_SLOTS] = [const { AtomicU64::new(0) }; REPORT_SLOTS];
 static REPORT_NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn report(address: u64, end: u64) {
     let slot = REPORT_NEXT.fetch_add(1, Ordering::Relaxed) % REPORT_SLOTS;
+    REPORT_STAMP[slot].fetch_add(1, Ordering::Relaxed);
     REPORT_END[slot].store(end, Ordering::Relaxed);
-    REPORT_BASE[slot].store(address, Ordering::Release);
+    REPORT_BASE[slot].store(address, Ordering::Relaxed);
+    REPORT_STAMP[slot].fetch_add(1, Ordering::Release);
 }
 
 /// Whether `address` lies in one of the recent code allocations.
 pub(crate) fn fault_allocation(address: u64) -> Option<(u64, u64)> {
     (0..REPORT_SLOTS).find_map(|slot| {
-        let base = REPORT_BASE[slot].load(Ordering::Acquire);
-        (base != 0 && (base..REPORT_END[slot].load(Ordering::Relaxed)).contains(&address))
-            .then_some((base, REPORT_END[slot].load(Ordering::Relaxed)))
+        // Bounded snapshot validation: a reused slot's new end must not be
+        // paired with the old base (or vice versa); if the slot keeps
+        // changing under the read, report unknown rather than wait.
+        for _ in 0..3 {
+            let stamp = REPORT_STAMP[slot].load(Ordering::Acquire);
+            if stamp & 1 != 0 {
+                continue;
+            }
+            let base = REPORT_BASE[slot].load(Ordering::Relaxed);
+            if base == 0 {
+                return None;
+            }
+            let end = REPORT_END[slot].load(Ordering::Relaxed);
+            if REPORT_STAMP[slot].load(Ordering::Acquire) != stamp {
+                continue;
+            }
+            return (base..end).contains(&address).then_some((base, end));
+        }
+        None
     })
 }
 
@@ -97,15 +120,14 @@ fn allocate(size: usize) -> Result<u64, c_int> {
         return Err(EINVAL);
     }
     let count = size.div_ceil(PAGE as usize);
+    // `count` pages' bytes, which the allocator and the report both name;
+    // reject a request whose rounded size does not fit rather than wrap.
+    let bytes = count.checked_mul(PAGE as usize).ok_or(ENOMEM)?;
     // The window's locks are taken below, so no yield may happen here.
     slice::without_yields(|| {
         let gpu = installed().ok_or(ENODEV)?;
         let held = SOURCE
-            .allocate(
-                count * PAGE as usize,
-                PAGE as usize,
-                CacheAttribute::WriteBack,
-            )
+            .allocate(bytes, PAGE as usize, CacheAttribute::WriteBack)
             .map_err(|_| ENOMEM)?;
         let address = gpu.window.reserve(count).ok_or(ENOMEM);
         let address = match address {
@@ -128,51 +150,76 @@ fn allocate(size: usize) -> Result<u64, c_int> {
             unmapped(Unmapped::Code);
             if gpu.window.remove(address, count) {
                 gpu.window.release(address, count);
+                return Err(ENOMEM);
             }
+            // A processor may hold the old translations still: the backing
+            // pages stay pinned (leaked) with their reservation rather
+            // than returning to the heap under a live translation.
+            core::mem::forget(held);
             return Err(ENOMEM);
         }
         with(|table| {
-            table
-                .allocations
-                .insert(address, Allocation { pages: count, _held: held })
+            table.allocations.insert(
+                address,
+                Allocation {
+                    pages: count,
+                    _held: held,
+                },
+            )
         });
-        report(address, address + count as u64 * PAGE);
+        report(address, address + bytes as u64);
         output::arguments(format_args!(
-            "GPU JIT code alloc {address:#x} +{:#x} bytes ({count} pages)\n",
-            count * PAGE as usize
+            "GPU JIT code alloc {address:#x} +{bytes:#x} bytes ({count} pages)\n"
         ));
         Ok(address)
     })
 }
 
 fn release(address: u64, size: usize) -> Result<(), c_int> {
-    let count = size.div_ceil(PAGE as usize);
-    let taken = with(|table| {
-        let starts = table.allocations.get(&address).map(|a| a.pages);
-        if starts == Some(count) {
-            table.allocations.remove(&address)
-        } else {
-            None
+    // No slice suspension while the window lock is held below: the table
+    // guard ends before the window operations, whose shootdown may
+    // allocate, and a suspended owner would strand spinners behind it.
+    slice::without_yields(|| {
+        let count = size.div_ceil(PAGE as usize);
+        let taken = with(|table| {
+            let starts = table.allocations.get(&address).map(|a| a.pages);
+            if starts == Some(count) {
+                table.allocations.remove(&address)
+            } else {
+                None
+            }
+        });
+        let Some(allocation) = taken else {
+            return Err(EINVAL);
+        };
+        let Some(gpu) = installed() else {
+            return Ok(());
+        };
+        unmapped(Unmapped::Code);
+        // A processor that kept the translation keeps the pages until the
+        // shootdown completes; `allocation` keeps its pins until then too.
+        // If the shootdown times out, the reservation stays and the backing
+        // stays pinned with it (leaked deliberately): dropping it would
+        // return pages another processor can still translate to the heap.
+        if !gpu.window.remove(address, count) {
+            // The retirement did not complete (no record could be reserved, or
+            // a shootdown timed out): the backing and its reservation stay
+            // pinned, and the caller is told the release did not finish rather
+            // than promised one that happened.
+            core::mem::forget(allocation);
+            output::arguments(format_args!(
+                "GPU JIT code release {address:#x} +{size:#x} bytes retained: the window did not \
+             complete the retirement\n"
+            ));
+            return Err(EBUSY);
         }
-    });
-    let Some(allocation) = taken else {
-        return Err(EINVAL);
-    };
-    let Some(gpu) = installed() else {
-        return Ok(());
-    };
-    unmapped(Unmapped::Code);
-    // A processor that kept the translation keeps the pages until the
-    // shootdown completes; `allocation` keeps its pins until then too.
-    if gpu.window.remove(address, count) {
         gpu.window.release(address, count);
-    }
-    output::arguments(format_args!(
-        "GPU JIT code release {address:#x} +{:#x} bytes\n",
-        size
-    ));
-    drop(allocation);
-    Ok(())
+        drop(allocation);
+        output::arguments(format_args!(
+            "GPU JIT code release {address:#x} +{size:#x} bytes\n"
+        ));
+        Ok(())
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -185,7 +232,9 @@ extern "C" fn stela_libc_code_alloc(size: usize) -> *mut c_void {
 
 #[unsafe(no_mangle)]
 extern "C" fn stela_libc_code_release(address: *mut c_void, size: usize) -> c_int {
-    release(address as u64, size).map_or_else(|error| error, |()| 0)
+    // LLVM's adapter recognizes a negative errno; a positive one reads as
+    // success and leaves the mapping retained.
+    release(address as u64, size).map_or_else(|error| -error, |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -196,23 +245,86 @@ extern "C" fn stela_libc_code_protect(
     writable: c_int,
 ) -> c_int {
     let address = address as u64;
-    let known = with(|table| {
+    if size == 0 {
+        return 0;
+    }
+    // LLVM protects a section of an allocation rather than the whole of it,
+    // so accept any range inside one allocation and apply the requested
+    // bits to every page the range reaches.
+    let Some(end) = address.checked_add(size as u64) else {
+        return -EINVAL;
+    };
+    let found = with(|table| {
         table
             .allocations
-            .get(&address)
-            .is_some_and(|a| size <= a.pages * PAGE as usize)
+            .range(..=address)
+            .next_back()
+            .and_then(|(&base, allocation)| {
+                let bytes = allocation.pages.checked_mul(PAGE as usize)?;
+                let allocation_end = base.checked_add(bytes as u64)?;
+                if end > allocation_end {
+                    return None;
+                }
+                // The page the range starts in and the one it ends in.
+                let first = ((address - base) / PAGE as u64) as usize;
+                let last = ((end - 1 - base) / PAGE as u64) as usize;
+                let pages = allocation._held.physical_pages().to_vec();
+                Some((base, first, last, pages))
+            })
     });
-    if !known {
-        return 1;
+    let Some((base, first, last, pages)) = found else {
+        return -EINVAL;
+    };
+    let executable = executable != 0;
+    let writable = writable != 0;
+    // The allocation installed executable, writable leaves; only a request
+    // that narrows either bit needs the leaves replaced.
+    if executable && writable {
+        return 0;
     }
-    // The leaves are writable and executable from the start. The IRETQ
+    const LEAF_WRITABLE: u64 = 1 << 1;
+    let leaves: alloc::vec::Vec<u64> = (first..=last)
+        .map(|page| {
+            let mut leaf = if executable {
+                page_window::code_leaf(pages[page])
+            } else {
+                page_window::leaf(pages[page], page_window::Cache::WriteBack)
+            };
+            if !writable {
+                leaf &= !LEAF_WRITABLE;
+            }
+            leaf
+        })
+        .collect();
+    let Some(gpu) = installed() else {
+        return -ENODEV;
+    };
+    let start = base + (first as u64) * PAGE;
+    let count = last - first + 1;
+    // Replacing an installed leaf needs the window's own lock: clearing the
+    // range and its translations first, then installing the requested
+    // leaves, so no processor keeps an old translation. The IRETQ
     // serialization the translator uses for its own code window corrupts
-    // register state in this release image when called from LLVM's memory
-    // manager; x86 keeps its instruction cache coherent with stores, so no
-    // barrier is needed here.
-    output::arguments(format_args!(
-        "GPU JIT code protect {address:#x} +{size:#x} bytes exec={executable} write={writable} known={known}\n"
-    ));
-    let _ = (executable, writable);
-    0
+    // register state in this release image; x86 keeps its instruction cache
+    // coherent with stores, so no barrier is needed here.
+    let applied = slice::without_yields(|| {
+        if !gpu.window.remove(start, count) {
+            return Err(EBUSY);
+        }
+        for (page, leaf) in leaves.iter().enumerate() {
+            if !gpu.window.install_client(start + page as u64 * PAGE, *leaf) {
+                return Err(ENOMEM);
+            }
+        }
+        Ok(())
+    });
+    match applied {
+        Ok(()) => {
+            output::arguments(format_args!(
+                "GPU JIT code protect {address:#x} +{size:#x} bytes exec={executable} write={writable} pages={count}\n"
+            ));
+            0
+        }
+        Err(error) => -error,
+    }
 }
