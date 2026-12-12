@@ -5,11 +5,11 @@ Subject: [PATCH] elk/stela: bound NIR optimization for large WindowServer
  shaders
 
 ---
- src/intel/compiler/elk/elk_nir.c | 22 ++++++++++++++++++----
- 1 file changed, 18 insertions(+), 4 deletions(-)
+ src/intel/compiler/elk/elk_nir.c | 25 +++++++++++++++++++++----
+ 1 file changed, 21 insertions(+), 4 deletions(-)
 
 diff --git a/src/intel/compiler/elk/elk_nir.c b/src/intel/compiler/elk/elk_nir.c
-index 9a01418d694476bbd0f0a7028431ba27c290cfc9..af3fc5e0e16f3acf3a59df94c5f0dcf1cee4dfcb 100644
+index 9a01418d694476bbd0f0a7028431ba27c290cfc9..a9c5f9459e1ffbbeb7b90420dc9e90685ca36508 100644
 --- a/src/intel/compiler/elk/elk_nir.c
 +++ b/src/intel/compiler/elk/elk_nir.c
 @@ -10,6 +10,8 @@
@@ -30,7 +30,7 @@ index 9a01418d694476bbd0f0a7028431ba27c290cfc9..af3fc5e0e16f3acf3a59df94c5f0dcf1
  
     OPT(nir_opt_uub, &(nir_opt_uub_options){});
  
-@@ -754,14 +758,24 @@ elk_nir_optimize(nir_shader *nir, bool is_scalar,
+@@ -754,14 +758,27 @@ elk_nir_optimize(nir_shader *nir, bool is_scalar,
           .discard_ok = true,
        };
        OPT(nir_opt_peephole_select, &peephole_discard_options);
@@ -47,7 +47,10 @@ index 9a01418d694476bbd0f0a7028431ba27c290cfc9..af3fc5e0e16f3acf3a59df94c5f0dcf1
        OPT(nir_opt_undef);
        OPT(nir_lower_pack);
 -   } while (progress);
-+   } while (progress && ++iterations < 8);
++      /* Every completed pass counts, including a first pass that made no
++       * progress (the loop's short-circuit skipped the increment before). */
++      iterations++;
++   } while (progress && iterations < 8);
 +
 +   const int64_t elapsed = os_time_get_nano() - started;
 +   if (elapsed > 2000000000LL) {

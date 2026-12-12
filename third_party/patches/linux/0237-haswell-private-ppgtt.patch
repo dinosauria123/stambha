@@ -1,6 +1,6 @@
-From c410f43e649f79cbab40668d83025953e7acf7df Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: dino <dino@localhost>
-Date: Tue, 1 Dec 2026 21:00:11 +0900
+Date: Tue, 1 Dec 2026 12:00:11 +0000
 Subject: [PATCH] i915: give Haswell a private PPGTT per context and name the
  ENOSPC causes
 
@@ -17,7 +17,7 @@ paths so a future failure names its cause.
  4 files changed, 60 insertions(+), 11 deletions(-)
 
 diff --git a/drivers/gpu/drm/i915/gt/intel_ggtt.c b/drivers/gpu/drm/i915/gt/intel_ggtt.c
-index 64ca5bbc5..3732c4b9f 100644
+index 64ca5bbc53c686b6c083459216aa30516e39ed83..3732c4b9f10c697cb13fb1e9995aec32f6084a4e 100644
 --- a/drivers/gpu/drm/i915/gt/intel_ggtt.c
 +++ b/drivers/gpu/drm/i915/gt/intel_ggtt.c
 @@ -1070,6 +1070,10 @@ int i915_init_ggtt(struct drm_i915_private *i915)
@@ -32,7 +32,7 @@ index 64ca5bbc5..3732c4b9f 100644
  
  	return 0;
 diff --git a/drivers/gpu/drm/i915/i915_gem_gtt.c b/drivers/gpu/drm/i915/i915_gem_gtt.c
-index 25295eb62..ff11c1c66 100644
+index 25295eb626dca0ac955fb12158c6040e1af06102..ff11c1c66dd82a0cd55586a636647806a141b43b 100644
 --- a/drivers/gpu/drm/i915/i915_gem_gtt.c
 +++ b/drivers/gpu/drm/i915/i915_gem_gtt.c
 @@ -15,6 +15,8 @@
@@ -107,7 +107,7 @@ index 25295eb62..ff11c1c66 100644
  
  	if (unlikely(range_overflows(start, size, end)))
 diff --git a/drivers/gpu/drm/i915/i915_pci.c b/drivers/gpu/drm/i915/i915_pci.c
-index 2f03f9594..92bd8db6d 100644
+index 2f03f95945f1b9a243a61db163576d0071d53e9c..92bd8db6d1aae285a124085cee6ba5fc70e1443d 100644
 --- a/drivers/gpu/drm/i915/i915_pci.c
 +++ b/drivers/gpu/drm/i915/i915_pci.c
 @@ -320,7 +320,6 @@ static const struct intel_device_info snb_m_gt2_info = {
@@ -161,7 +161,7 @@ index 2f03f9594..92bd8db6d 100644
  #define HSW_PLATFORM \
  	G75_FEATURES, \
 diff --git a/drivers/gpu/drm/i915/i915_vma.c b/drivers/gpu/drm/i915/i915_vma.c
-index afc192d99..b0dacad29 100644
+index afc192d9931b887c7fb1964151062436b10320bd..b0dacad29b4398c963f85c136aa91624552957be 100644
 --- a/drivers/gpu/drm/i915/i915_vma.c
 +++ b/drivers/gpu/drm/i915/i915_vma.c
 @@ -155,7 +155,8 @@ vma_create(struct drm_i915_gem_object *obj,
@@ -209,6 +209,3 @@ index afc192d99..b0dacad29 100644
  
  		ret = i915_gem_gtt_reserve(vma->vm, ww, &vma->node,
  					   size + 2 * guard,
--- 
-2.55.0
-

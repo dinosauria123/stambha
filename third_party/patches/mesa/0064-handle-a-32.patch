@@ -8,7 +8,7 @@ Subject: [PATCH] elk: handle a 32-bit integer cast in the vec4 backend
  1 file changed, 7 insertions(+)
 
 diff --git a/src/intel/compiler/elk/elk_vec4_nir.cpp b/src/intel/compiler/elk/elk_vec4_nir.cpp
-index 211d4ec1009e0f0f86760a22a72c8c8688b5f9c9..24f37c1cf47ea45eda42a3785220e6c3adf0b818 100644
+index 9baf0025fcb3bb7d743b343a104047bc42654745..2db3ba629736e13bac24cb0a8eca16376efcdfa0 100644
 --- a/src/intel/compiler/elk/elk_vec4_nir.cpp
 +++ b/src/intel/compiler/elk/elk_vec4_nir.cpp
 @@ -1112,6 +1112,13 @@ vec4_visitor::nir_emit_alu(nir_alu_instr *instr)
