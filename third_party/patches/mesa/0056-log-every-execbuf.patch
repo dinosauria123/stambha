@@ -10,10 +10,10 @@ Subject: [PATCH] hasvk: log every execbuf object and the kernel's aperture, to
  2 files changed, 20 insertions(+), 9 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
-index 7dfb0984ba821f7b7357da74c30673e04e72e070..4d774a2163fcccda259cd2b0f012b035eab313ee 100644
+index 4ce824a3de42efe3c4aab446b91a2c5f3b32dbb1..886a83b329645fb086dfdab78b13834d6e0fb338 100644
 --- a/src/intel/vulkan_hasvk/anv_device.c
 +++ b/src/intel/vulkan_hasvk/anv_device.c
-@@ -1761,8 +1761,18 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+@@ -1765,8 +1765,18 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
     /* Stela: Haswell softpins 32-bit addresses, so 48-bit addresses and
      * softpin need not agree. */
     device->use_softpin = !device->use_relocations;
