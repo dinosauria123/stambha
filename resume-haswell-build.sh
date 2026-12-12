@@ -64,7 +64,7 @@ ls -l target/boot/x86_64-unknown-uefi/release/stela-dist.efi target/release/stam
 echo
 echo "Build complete.  To write the stick, mount its Stambha volume first:"
 echo "  udisksctl mount -b /dev/sda2        # or the partition holding STELA"
-echo "  ./resume-haswell-build.sh --write-usb /run/media/$USER/STELA"
+echo "  ./resume-haswell-build.sh --write-usb /run/media/<user>/STELA"
 
 if [[ "${1:-}" == "--write-usb" ]]; then
     # The CLI selects only mounted volumes, and an explicit path is taken
@@ -75,7 +75,7 @@ if [[ "${1:-}" == "--write-usb" ]]; then
         target="$caller_pwd/$target"
     fi
     if [[ -z "$target" ]]; then
-        echo "usage: $0 --write-usb /run/media/$USER/STELA" >&2
+        echo "usage: $0 --write-usb /run/media/<user>/STELA" >&2
         echo "mount the stick's Stambha volume first (udisksctl mount -b /dev/sda2)" >&2
         exit 1
     fi

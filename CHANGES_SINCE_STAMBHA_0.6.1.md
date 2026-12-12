@@ -181,6 +181,7 @@ Linux C を再コンパイル（約 60 分）が必要。
 - Clang はシステムの `/usr/bin/clang-22` を使用（`LIBCLANG_PATH=/usr/lib/x86_64-linux-gnu/libclang-22.so.22`）
 - `.tools/gpu/generators` の venv が壊れていたため再作成:
   ```sh
+  python3 -m pip --version >/dev/null   # 必須: ホストの pip（venv はこれを使う）
   python3 -m venv --system-site-packages --without-pip .tools/gpu/generators
   .tools/gpu/generators/bin/python3 -m pip install meson==1.11.2 ninja==1.13.2 \
       pkgconf==2.5.1.post2 Mako==1.4.3 packaging==26.3 PyYAML==6.0.3
@@ -235,7 +236,10 @@ test -s "$EFI/BOOTX64.EFI.new"
 # The backup lives on the STELA data volume; mount it first (sdb2 here).
 STELA=/run/media/$USER/STELA
 udisksctl mount -b /dev/sdb2 || true   # already mounted is fine
-cp "$EFI/BOOTX64.EFI" "$STELA/stela/BOOTX64.EFI.prevN"
+# 差し替えごとに別名の退避にする（既存を上書きしない）。
+backup="$STELA/stela/BOOTX64.EFI.prev$(date +%Y%m%d-%H%M%S)"
+test ! -e "$backup"
+cp "$EFI/BOOTX64.EFI" "$backup"
 mv "$EFI/BOOTX64.EFI.new" "$EFI/BOOTX64.EFI"
 # setup.json の stela_version を sha256 の先頭 16 hex に更新（JSON 妥当性を確認）
 ```
@@ -251,6 +255,7 @@ mv "$EFI/BOOTX64.EFI.new" "$EFI/BOOTX64.EFI"
 マーカー、0.6.1 以前は `STELA BOOT n`）:
 
 ```sh
+# 先に ./resume-haswell-build.sh（または cargo xtask dist）で CLI を作る。
 ./target/release/stambha log /run/media/dino/EFI/EFI/stela/boot.log -o /tmp/boot.txt -y -n
 grep -n '^=== STAMBHA BOOT ' /tmp/boot.txt | tail -3   # 最新ブートの区間
 ```
