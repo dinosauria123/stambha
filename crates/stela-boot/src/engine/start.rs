@@ -108,18 +108,21 @@ fn from_disk(
         .boot_args
         .push_str(&stela_boot_core::guest_timeouts::iokit_debug_argument());
     // The automatic Metal plugin repair NVRAM asked for is the manual
-    // remedy's boot: single-user, filesystem protection off.
-    let maintenance_write = options.maintenance_write || options.bundle_repair;
+    // remedy's boot: single-user, filesystem protection off. The bit
+    // comes from `maintenance_write` alone (`--maintenance-write`, or
+    // `--bundle-repair` at parse time): `--single-user` also sets
+    // `bundle_repair`, for the repair driver, but keeps protection on.
+    let maintenance_write = options.maintenance_write;
     let single_user = options.single_user || options.bundle_repair;
     if maintenance_write {
         // CSR_ALLOW_UNRESTRICTED_FS; the kext grant and other policy bits stay separate.
         defaults.security.sip_bits |= 2;
         output::arguments(format_args!(
             "MAINTENANCE filesystem protection disabled for this boot ({})\n",
-            if options.maintenance_write {
-                "--maintenance-write"
-            } else {
+            if options.bundle_repair {
                 "the automatic Metal plugin repair"
+            } else {
+                "--maintenance-write"
             }
         ));
     }

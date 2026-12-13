@@ -440,6 +440,10 @@ fn round_trip(text: &str) -> System {
 fn single_user_needs_a_preboot_selection() {
     let selected = round_trip(&format!("--system --preboot {DISK} {SINGLE_USER}"));
     assert!(selected.single_user);
+    // The repair driver runs, but filesystem protection stays on: only
+    // `--bundle-repair` (or `--maintenance-write`) turns it off.
+    assert!(selected.bundle_repair);
+    assert!(!selected.maintenance_write);
     assert!(System::parse(&format!("--system {SINGLE_USER}")).is_err());
 }
 
@@ -448,6 +452,7 @@ fn a_bundle_repair_is_a_preboot_macos_boot() {
     use stela_loader::boot_selection::BUNDLE_REPAIR_OPTION;
     let repair = round_trip(&format!("--system --preboot {DISK} {BUNDLE_REPAIR_OPTION}"));
     assert!(repair.bundle_repair);
+    assert!(repair.maintenance_write);
     assert!(!round_trip(&format!("--system --preboot {DISK}")).bundle_repair);
     assert_eq!(
         System::parse(&format!("--system {BUNDLE_REPAIR_OPTION}")),
