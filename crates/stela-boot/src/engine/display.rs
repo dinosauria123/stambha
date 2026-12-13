@@ -107,6 +107,9 @@ pub struct GopScanout {
     refresh_millihertz: u32,
     size_mm: Option<(u32, u32)>,
     monitor: Option<MonitorId>,
+    /// The guest's display power as last requested ([`Scanout::set_power`]):
+    /// a retime's relight queues only while it is on.
+    lit: bool,
     /// The GPU's composition of the guest's layers into its own buffer, its
     /// rows copied to the firmware framebuffer once complete.
     #[cfg(feature = "nvk")]
@@ -577,6 +580,7 @@ impl GopScanout {
             refresh_millihertz: screen.refresh_millihertz(),
             size_mm: screen.size_mm(),
             monitor: screen.monitor(),
+            lit: true,
             #[cfg(feature = "nvk")]
             gpu: None,
             #[cfg(feature = "nvk")]
@@ -663,14 +667,17 @@ impl Scanout for GopScanout {
     /// off, so re-apply the Linux PWM level.
     fn set_refresh(&mut self, millihertz: u32) -> Result<()> {
         self.refresh_millihertz = millihertz;
-        #[cfg(feature = "nvk")]
-        crate::engine::gpu::display::request_relight();
+        if self.lit {
+            #[cfg(feature = "nvk")]
+            crate::engine::gpu::display::request_relight();
+        }
         Ok(())
     }
 
     /// The guest's display power: the firmware panel stays powered, but its
     /// PWM may have been left off, so light it again.
     fn set_power(&mut self, on: bool) -> Result<()> {
+        self.lit = on;
         if on {
             #[cfg(feature = "nvk")]
             crate::engine::gpu::display::request_relight();
@@ -892,6 +899,13 @@ impl Scanout for GopScanout {
                          bpr={bpr} height={rows} sampled={sampled} nonblack={nonblack} \
                          first={first:?} probe=true\n"
                     ));
+                    return Ok(());
+                }
+                // A later composition may have stopped offering this
+                // read's surface while it was pending: its rows are no
+                // longer the frame, so release it unstaged.
+                if !gpu.offers(surface) {
+                    gpu.release(read);
                     return Ok(());
                 }
                 let mut sampled = 0u64;

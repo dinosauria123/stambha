@@ -128,7 +128,12 @@ fn allocate(size: usize) -> Result<u64, c_int> {
             unmapped(Unmapped::Code);
             if gpu.window.remove(address, count) {
                 gpu.window.release(address, count);
+                return Err(ENOMEM);
             }
+            // A processor may hold the old translations still: the backing
+            // pages stay pinned (leaked) with their reservation rather
+            // than returning to the heap under a live translation.
+            core::mem::forget(held);
             return Err(ENOMEM);
         }
         with(|table| {
@@ -164,14 +169,19 @@ fn release(address: u64, size: usize) -> Result<(), c_int> {
     unmapped(Unmapped::Code);
     // A processor that kept the translation keeps the pages until the
     // shootdown completes; `allocation` keeps its pins until then too.
+    // If the shootdown times out, the reservation stays and the backing
+    // stays pinned with it (leaked deliberately): dropping it would
+    // return pages another processor can still translate to the heap.
     if gpu.window.remove(address, count) {
         gpu.window.release(address, count);
+        drop(allocation);
+    } else {
+        core::mem::forget(allocation);
     }
     output::arguments(format_args!(
         "GPU JIT code release {address:#x} +{:#x} bytes\n",
         size
     ));
-    drop(allocation);
     Ok(())
 }
 

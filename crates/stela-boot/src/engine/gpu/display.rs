@@ -127,6 +127,12 @@ impl GpuScanout {
         self.pending.is_none() && !self.surfaces.is_empty()
     }
 
+    /// Whether `surface` is among those the last composition offered: a
+    /// read of a surface no longer offered must not be staged.
+    pub(in crate::engine) fn offers(&self, surface: u32) -> bool {
+        self.surfaces.contains(&surface)
+    }
+
     /// Starts a read of the known surface's working image; `present` decodes
     /// it into the screen, else it is only logged.
     pub(in crate::engine) fn start_probe(
@@ -1002,6 +1008,14 @@ static SELECTED_BRIGHTNESS: AtomicU32 = AtomicU32::new(0);
 /// must not: the request is applied on the next GPU pump.
 pub(crate) fn request_relight() {
     RELIGHT.store(true, Ordering::Release);
+    // Publish through the GPU events path, so the request counts as ready
+    // work (`ready_since`) and wakes a core (`call_idle_core` in `notify`)
+    // instead of waiting for unrelated GPU work to pump. The request
+    // itself stays asynchronous for this caller.
+    if let Some(gpu) = super::installed() {
+        use stela_drivers::platform::work::service::Idle;
+        let _ = gpu.events.notify();
+    }
 }
 
 /// Cancel a queued relight: the display is off, and the request must not
