@@ -176,37 +176,37 @@ index 20701b372faa9e29c15d6e9e480b7a51f04c2166..206f2ebd72406064292c8cd63fe5a55a
                   (unsigned) alloc_flags);
     }
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index 020b01afff664df6ea1b9bd5381eb70ddc2bd0b8..cdd3f0c870042d0f2b5877674fbbf673ad06b569 100644
+index bac04ebabd88e823cd230ca5ecac78ef5341dc26..79982c82b085b2332affe8de7e3782fe3bf89476 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
-@@ -344,7 +344,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+@@ -343,7 +343,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+          if ((v >> 29) == 3 && ((v >> 24) & 0x7) == 0 &&
               ((v >> 16) & 0xff) == 32 && (v & 0xff) == 6) {
-             if (emitbatch_logged < 3) {
-                emitbatch_logged++;
+             if (p_atomic_fetch_add(&emitbatch_logged, 1) < 3) {
 -               mesa_logw("STELA EMITBATCH (v12): src@%u: %08x %08x %08x "
 +               STELA_TRACE_LOG("STELA EMITBATCH (v12): src@%u: %08x %08x %08x "
-                          "%08x %08x %08x %08x | dst: %08x %08x %08x %08x "
+                          "%08x %08x %08x | dst: %08x %08x %08x %08x "
                           "%08x %08x %08x", i * 4,
                           src[i], src[i+1], src[i+2], src[i+3], src[i+4],
-@@ -361,7 +361,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
-                if (!states_logged) {
+@@ -359,7 +359,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+                static int states_logged;
+                if (p_atomic_fetch_add(&states_logged, 1) == 0) {
                    uint32_t nd = nsrc < 512 ? nsrc : 512;
-                   states_logged = true;
 -                  mesa_logw("STELA BINDSTATE (v17): copy %u dwords", nd);
 +                  STELA_TRACE_LOG("STELA BINDSTATE (v17): copy %u dwords", nd);
                    for (uint32_t j = 0; j + 8 <= nd; j += 8) {
                       mesa_logw("BS %05x: %08x %08x %08x %08x "
                                 "%08x %08x %08x %08x", j * 4,
-@@ -1611,7 +1611,7 @@ relocate_cmd_buffer(struct anv_cmd_buffer *cmd_buffer,
-                if ((v >> 29) == 3 && ((v >> 24) & 0x7) == 0 &&
+@@ -1610,7 +1610,7 @@ relocate_cmd_buffer(struct anv_cmd_buffer *cmd_buffer,
                     ((v >> 16) & 0xff) == 32 && (v & 0xff) == 6 &&
                     dws[i + 1] != 0) {
--                  mesa_logw("STELA RELOCPS (v13): booff=0x%" PRIx64
-+                  STELA_TRACE_LOG("STELA RELOCPS (v13): booff=0x%" PRIx64
-                             " at=%u: %08x %08x %08x %08x %08x %08x %08x",
-                             (*bbo)->bo->offset, i * 4,
-                             dws[i], dws[i+1], dws[i+2], dws[i+3],
-@@ -2246,7 +2246,7 @@ anv_queue_exec_locked(struct anv_queue *queue,
+                   if (p_atomic_fetch_add(&reloc_logged, 1) == 0)
+-                     mesa_logw("STELA RELOCPS (v13): booff=0x%" PRIx64
++                     STELA_TRACE_LOG("STELA RELOCPS (v13): booff=0x%" PRIx64
+                                " at=%u: %08x %08x %08x %08x %08x %08x %08x",
+                                (*bbo)->bo->offset, i * 4,
+                                dws[i], dws[i+1], dws[i+2], dws[i+3],
+@@ -2244,7 +2244,7 @@ anv_queue_exec_locked(struct anv_queue *queue,
        if (batch_dumped < 1 && cmd_buffer_count &&
            execbuf.execbuf.batch_len > 0x2000) {
           batch_dumped++;
@@ -215,7 +215,7 @@ index 020b01afff664df6ea1b9bd5381eb70ddc2bd0b8..cdd3f0c870042d0f2b5877674fbbf673
                   batch_dumped, execbuf.execbuf.batch_len);
           for (uint32_t i = 0; i < cmd_buffer_count; i++) {
              struct anv_batch_bo **bo =
-@@ -2255,7 +2255,7 @@ anv_queue_exec_locked(struct anv_queue *queue,
+@@ -2253,7 +2253,7 @@ anv_queue_exec_locked(struct anv_queue *queue,
              uint32_t nbytes = (*bo)->bo->size;
              if (nbytes > 0x1000)
                 nbytes = 0x1000;
@@ -224,7 +224,7 @@ index 020b01afff664df6ea1b9bd5381eb70ddc2bd0b8..cdd3f0c870042d0f2b5877674fbbf673
                      " size=0x%x cap=0x%" PRIx64 "\n", batch_dumped,
                      (*bo)->bo->offset, nbytes, (*bo)->bo->size);
              for (uint32_t off = 0; off + 32 <= nbytes; off += 32) {
-@@ -2267,7 +2267,7 @@ anv_queue_exec_locked(struct anv_queue *queue,
+@@ -2265,7 +2265,7 @@ anv_queue_exec_locked(struct anv_queue *queue,
                         dws[off / 4 + 7]);
              }
           }
@@ -233,7 +233,7 @@ index 020b01afff664df6ea1b9bd5381eb70ddc2bd0b8..cdd3f0c870042d0f2b5877674fbbf673
        }
     }
  
-@@ -2550,9 +2550,9 @@ anv_queue_submit_simple_batch(struct anv_queue *queue,
+@@ -2548,9 +2548,9 @@ anv_queue_submit_simple_batch(struct anv_queue *queue,
     /* Stela: a hasvk device init batch is waited for with a bound, so a GPU
      * that never signals it fails the device with a line instead of freezing
      * the boot. Five seconds is far past any init batch. */
@@ -246,7 +246,7 @@ index 020b01afff664df6ea1b9bd5381eb70ddc2bd0b8..cdd3f0c870042d0f2b5877674fbbf673
        result = vk_device_set_lost(&device->vk,
                                    "anv_device_wait failed: %m");
 diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
-index cf4b32ecce1cbe2c6a4cf01b7769ca627dbc043d..77edebd11a4c78bfb9f73060ac7e7bc6fdbd9915 100644
+index 07db1c6249445ff1a265b253069fed693010ba46..3116c093f7e999742ff009ef395e0d007399c29d 100644
 --- a/src/intel/vulkan_hasvk/anv_device.c
 +++ b/src/intel/vulkan_hasvk/anv_device.c
 @@ -1779,7 +1779,7 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
@@ -303,7 +303,7 @@ index cf4b32ecce1cbe2c6a4cf01b7769ca627dbc043d..77edebd11a4c78bfb9f73060ac7e7bc6
           if (result != VK_SUCCESS)
              goto fail_queues;
  
-@@ -2615,9 +2615,9 @@ VkResult anv_CreateDevice(
+@@ -2610,9 +2610,9 @@ VkResult anv_CreateDevice(
        goto fail_vmas;
     }
  
@@ -315,7 +315,7 @@ index cf4b32ecce1cbe2c6a4cf01b7769ca627dbc043d..77edebd11a4c78bfb9f73060ac7e7bc6
     if (result != VK_SUCCESS)
        goto fail_mutex;
  
-@@ -2627,7 +2627,7 @@ VkResult anv_CreateDevice(
+@@ -2622,7 +2622,7 @@ VkResult anv_CreateDevice(
      * the base address 0 and start the pool memory at an offset.  This way we
      * get the correct offsets in the anv_states that get allocated from it.
      */
@@ -324,7 +324,7 @@ index cf4b32ecce1cbe2c6a4cf01b7769ca627dbc043d..77edebd11a4c78bfb9f73060ac7e7bc6
     result = anv_state_pool_init(&device->general_state_pool, device,
                                  "general pool",
                                  0, GENERAL_STATE_POOL_MIN_ADDRESS, 16384,
-@@ -2635,7 +2635,7 @@ VkResult anv_CreateDevice(
+@@ -2630,7 +2630,7 @@ VkResult anv_CreateDevice(
     if (result != VK_SUCCESS)
        goto fail_batch_bo_pool;
  
@@ -333,7 +333,7 @@ index cf4b32ecce1cbe2c6a4cf01b7769ca627dbc043d..77edebd11a4c78bfb9f73060ac7e7bc6
     result = anv_state_pool_init(&device->dynamic_state_pool, device,
                                  "dynamic pool",
                                  DYNAMIC_STATE_POOL_MIN_ADDRESS, 0, 16384,
-@@ -2656,7 +2656,7 @@ VkResult anv_CreateDevice(
+@@ -2651,7 +2651,7 @@ VkResult anv_CreateDevice(
                                     sizeof(struct gfx8_border_color), 64);
     }
  
@@ -342,7 +342,7 @@ index cf4b32ecce1cbe2c6a4cf01b7769ca627dbc043d..77edebd11a4c78bfb9f73060ac7e7bc6
     result = anv_state_pool_init(&device->instruction_state_pool, device,
                                  "instruction pool",
                                  INSTRUCTION_STATE_POOL_MIN_ADDRESS, 0, 16384,
-@@ -2664,7 +2664,7 @@ VkResult anv_CreateDevice(
+@@ -2659,7 +2659,7 @@ VkResult anv_CreateDevice(
     if (result != VK_SUCCESS)
        goto fail_dynamic_state_pool;
  
@@ -351,7 +351,7 @@ index cf4b32ecce1cbe2c6a4cf01b7769ca627dbc043d..77edebd11a4c78bfb9f73060ac7e7bc6
     result = anv_state_pool_init(&device->surface_state_pool, device,
                                  "surface state pool",
                                  SURFACE_STATE_POOL_MIN_ADDRESS, 0, 4096,
-@@ -2686,7 +2686,7 @@ VkResult anv_CreateDevice(
+@@ -2681,7 +2681,7 @@ VkResult anv_CreateDevice(
     if (result != VK_SUCCESS)
        goto fail_surface_state_pool;
  
@@ -360,7 +360,7 @@ index cf4b32ecce1cbe2c6a4cf01b7769ca627dbc043d..77edebd11a4c78bfb9f73060ac7e7bc6
     result = anv_device_alloc_bo(device, "workaround", 4096,
                                  ANV_BO_ALLOC_CAPTURE |
                                  ANV_BO_ALLOC_MAPPED,
-@@ -2709,7 +2709,7 @@ VkResult anv_CreateDevice(
+@@ -2704,7 +2704,7 @@ VkResult anv_CreateDevice(
                                         device->workaround_bo->size,
                                         INTEL_DEBUG_BLOCK_TYPE_FRAME);
  
@@ -369,14 +369,13 @@ index cf4b32ecce1cbe2c6a4cf01b7769ca627dbc043d..77edebd11a4c78bfb9f73060ac7e7bc6
     result = anv_device_init_trivial_batch(device);
     if (result != VK_SUCCESS)
        goto fail_workaround_bo;
-@@ -2754,14 +2754,14 @@ VkResult anv_CreateDevice(
+@@ -2737,13 +2737,13 @@ VkResult anv_CreateDevice(
        ISL_SWIZZLE_IDENTITY, ISL_SURF_USAGE_STORAGE_BIT,
-       (struct anv_address) { .bo = NULL, .offset = 0x40000000 },
+       (struct anv_address) { .bo = NULL, .offset = 0 },
        0x40000000, 1);
--   fprintf(stderr, "HASVK DEV global surface offset=%u hi=%u\n",
-+   STELA_TRACE("HASVK DEV global surface offset=%u hi=%u\n",
-            device->global_surface_state.offset,
-            device->global_surface_state_hi.offset);
+-   fprintf(stderr, "HASVK DEV global surface offset=%u\n",
++   STELA_TRACE("HASVK DEV global surface offset=%u\n",
+            device->global_surface_state.offset);
  
 -   fprintf(stderr, "HASVK DEV scratch_pool\n");
 +   STELA_TRACE("HASVK DEV scratch_pool\n");
@@ -387,7 +386,7 @@ index cf4b32ecce1cbe2c6a4cf01b7769ca627dbc043d..77edebd11a4c78bfb9f73060ac7e7bc6
     result = anv_genX(device->info, init_device_state)(device);
     if (result != VK_SUCCESS)
        goto fail_trivial_batch_bo_and_scratch_pool;
-@@ -2801,7 +2801,7 @@ VkResult anv_CreateDevice(
+@@ -2783,7 +2783,7 @@ VkResult anv_CreateDevice(
  
     *pDevice = anv_device_to_handle(device);
  
@@ -452,10 +451,10 @@ index c904de19f63e2732ee3bc93d1a926b6413b3a7bd..8782dc7fbc139e8c7ac1167703c5e077
                   (unsigned long long)objects[o].flags,
                   objects[o].relocation_count);
 diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
-index 7fb1259c0a14c3cb43a1755e430d62c02b867380..528fbfa52c5b8f326113eac06534beb843c17dcb 100644
+index fb7788cb226f26f7e170b868e54fce197ce1381d..4ead0f4bdb0e844af6c5001fdc60d5a465577178 100644
 --- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
 +++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
-@@ -1425,7 +1425,7 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+@@ -1414,7 +1414,7 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
        {
           static int traced;
           if (traced++ < 48)
@@ -464,7 +463,7 @@ index 7fb1259c0a14c3cb43a1755e430d62c02b867380..528fbfa52c5b8f326113eac06534beb8
                              "bindings=%u sets=%u surplus=%u surface=%u sampler=%u "
                              "bindless=%d\n",
                      set, b, map->surface_count, array_size, binding->data,
-@@ -1440,7 +1440,7 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+@@ -1429,7 +1429,7 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
  
        if (binding->data & ANV_DESCRIPTOR_SURFACE_STATE) {
           if (map->surface_count + array_size > MAX_BINDING_TABLE_SIZE) {
@@ -474,7 +473,7 @@ index 7fb1259c0a14c3cb43a1755e430d62c02b867380..528fbfa52c5b8f326113eac06534beb8
                      set, b, map->surface_count, array_size,
                      MAX_BINDING_TABLE_SIZE,
 diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
-index 220aef5671520a3e5a77d6f8dcbbbb2ba02c313c..16b2602d7d0e29002909c0907ce025b2732f1083 100644
+index 966223e509106913031ddbee18a3620ad3b877f8..45e8de0f8c4860af00d317b440c3bed251064a3c 100644
 --- a/src/intel/vulkan_hasvk/anv_private.h
 +++ b/src/intel/vulkan_hasvk/anv_private.h
 @@ -118,6 +118,19 @@ struct intel_perf_query_result;
@@ -498,22 +497,22 @@ index 220aef5671520a3e5a77d6f8dcbbbb2ba02c313c..16b2602d7d0e29002909c0907ce025b2
  
  #define NSEC_PER_SEC 1000000000ull
 diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
-index d5f096df4638d341ad6ed3385e8d733c42e784f8..9d977014dcb17fe483ffa2e8741689dec16ac4e3 100644
+index 3d0a9f3bf2b6048c05a82bda6572c095688190e1..be22febb54e17c18b99e430d1a8db719ed0f40cf 100644
 --- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 +++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
-@@ -190,7 +190,7 @@ genX(cmd_buffer_emit_state_base_address)(struct anv_cmd_buffer *cmd_buffer)
+@@ -189,7 +189,7 @@ genX(cmd_buffer_emit_state_base_address)(struct anv_cmd_buffer *cmd_buffer)
+       if (p_atomic_fetch_add(&sba_logged, 1) == 0) {
           const uint32_t *dws = (const uint32_t *)(
              (const char *)cmd_buffer->batch.start + sba_off);
-          sba_logged = true;
 -         mesa_logw("STELA SBA (v14): %08x %08x %08x %08x %08x "
 +         STELA_TRACE_LOG("STELA SBA (v14): %08x %08x %08x %08x %08x "
                     "%08x %08x %08x %08x %08x",
                     dws[0], dws[1], dws[2], dws[3], dws[4],
                     dws[5], dws[6], dws[7], dws[8], dws[9]);
-@@ -2481,7 +2481,7 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
-       static unsigned bt_logged;
-       if (bt_logged < 3) {
-          bt_logged++;
+@@ -2475,7 +2475,7 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+    if (shader->stage == MESA_SHADER_FRAGMENT && map->surface_count > 3) {
+       static int bt_logged;
+       if (p_atomic_fetch_add(&bt_logged, 1) < 3) {
 -         mesa_logw("STELA BTHEAD (v7): count=%u bt0=0x%x bt1=0x%x "
 +         STELA_TRACE_LOG("STELA BTHEAD (v7): count=%u bt0=0x%x bt1=0x%x "
                     "set0=%u idx0=%u set1=%u idx1=%u",
@@ -551,13 +550,13 @@ index 8842715ad0edcda140b4113fd89923b79ec7e78d..6bf79e677700f7218d476ae258dbbbd0
     }
  }
 diff --git a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c b/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
-index ebd78fc4963cc769389ef87b146184195a2b8b6e..f471f7dd5697dd4654c87ecb54ca5f242241b824 100644
+index 736854f63d3324812ada86815e07fc5178820237..b50d69e1b82b06a448bd4cfdae274b09814e2401 100644
 --- a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
 +++ b/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
-@@ -256,7 +256,7 @@ genX(cmd_buffer_flush_dynamic_state)(struct anv_cmd_buffer *cmd_buffer)
-          static bool wm_logged;
-          if (!wm_logged) {
-             wm_logged = true;
+@@ -255,7 +255,7 @@ genX(cmd_buffer_flush_dynamic_state)(struct anv_cmd_buffer *cmd_buffer)
+       {
+          static int wm_logged;
+          if (p_atomic_fetch_add(&wm_logged, 1) == 0) {
 -            mesa_logw("STELA WMDRAW (v18): dw0=%08x dw1=%08x "
 +            STELA_TRACE_LOG("STELA WMDRAW (v18): dw0=%08x dw1=%08x "
                        "threaddispatch=%u force=%d",

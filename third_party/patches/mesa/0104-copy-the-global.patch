@@ -6,8 +6,8 @@ Subject: [PATCH] hasvk/stela: copy the global surface into the binding table
 
 ---
  src/intel/compiler/elk/elk_fs.cpp        | 14 +-------------
- src/intel/vulkan_hasvk/genX_cmd_buffer.c | 23 +++++++++++++++++++----
- 2 files changed, 20 insertions(+), 17 deletions(-)
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c | 19 +++++++++++++++----
+ 2 files changed, 16 insertions(+), 17 deletions(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
 index 14d422f6fe040586528e84a2da56fd3fd1657757..41d4cb3093d1e19845b18dfb2a6f4a077a0987f0 100644
@@ -35,10 +35,10 @@ index 14d422f6fe040586528e84a2da56fd3fd1657757..41d4cb3093d1e19845b18dfb2a6f4a07
                                     params->base.debug_flag : DEBUG_WM);
     const int64_t started = os_time_get_nano();
 diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
-index 4bcda93c88f0c237235a50347bf622d6688dbcef..a0af300ead13978a4904999f15310f0fc847461d 100644
+index 4bcda93c88f0c237235a50347bf622d6688dbcef..49e41a84f42eade013123a24c6efc376b3f72ff2 100644
 --- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 +++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
-@@ -2161,11 +2161,26 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+@@ -2161,11 +2161,22 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
           bt_map[s] = 0;
           break;
  
@@ -47,21 +47,17 @@ index 4bcda93c88f0c237235a50347bf622d6688dbcef..a0af300ead13978a4904999f15310f0f
 -         bt_map[s] = cmd_buffer->device->global_surface_state.offset +
 -                     state_offset;
 +      case ANV_DESCRIPTOR_SET_GLOBAL: {
-+         /* Stela: one of the device's two global surfaces (index 0 at base 0,
-+          * index 1 at base 1 GiB; the NIR rewrite selects by address bit 30).
++         /* Stela: the device's base-0 surface covering the low heap.
 +          * Copy it into this binding table block like every other surface
 +          * state instead of pointing the entry at the device pool by
 +          * offset arithmetic (boots 241-251: argument-table reads through
 +          * it returned nothing and every texture argument resolved to
-+          * slot 0). Its base is fixed, so no relocation patches it. */
++          * slot 0). Its base stays 0, so no relocation patches it. */
 +         struct anv_state global_copy =
 +            anv_cmd_buffer_alloc_surface_state(cmd_buffer);
 +         if (global_copy.map == NULL)
 +            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-+         const struct anv_state *global_source =
-+            binding->index ? &cmd_buffer->device->global_surface_state_hi :
-+                             &cmd_buffer->device->global_surface_state;
-+         memcpy(global_copy.map, global_source->map,
++         memcpy(global_copy.map, cmd_buffer->device->global_surface_state.map,
 +                cmd_buffer->device->isl_dev.ss.size);
 +         bt_map[s] = global_copy.offset + state_offset;
           break;

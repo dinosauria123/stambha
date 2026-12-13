@@ -49,10 +49,10 @@ index 0621f8fa4310208d6cc351afbcd5f791d5e7ccb9..9bf30ef2d95213a31b3f44950d6b4a08
        }
     }
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index 5bc2e99feca5a583a7476947684d4a00629c1eab..023c3a726f3e7c08bca39cf17f19fcbabeb2d54e 100644
+index 7032035d4e6133dd7d164b2eec4e4254c7d12a7b..b444547a0e2f9af134756dfbd2c7632de68466ff 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
-@@ -353,9 +353,9 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+@@ -352,9 +352,9 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
                           copy_dst[i+3], copy_dst[i+4], copy_dst[i+5],
                           copy_dst[i+6]);
              }
@@ -62,15 +62,15 @@ index 5bc2e99feca5a583a7476947684d4a00629c1eab..023c3a726f3e7c08bca39cf17f19fcba
 +            /* v16: for the big fullscreen pipeline (ksp0=0x80000),
 +             * also dump the WM/CLIP/SF/SBE/BTP blocks from the copy. */
 +            if (src[i + 1] == 0x00080000) {
-                static bool states_logged;
-                if (!states_logged) {
-                   states_logged = true;
-@@ -378,7 +378,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+                static int states_logged;
+                if (p_atomic_fetch_add(&states_logged, 1) == 0) {
+                   for (uint32_t j = 0; j < nsrc; j++) {
+@@ -376,7 +376,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
                          if (show > 14)
                             show = 14;
                          memcpy(buf, &copy_dst[j], show * 4);
 -                        mesa_logw("STELA BINDSTATE (v15): sub=%u at=%u: "
 +                        mesa_logw("STELA BINDSTATE (v16): sub=%u at=%u: "
                                    "%08x %08x %08x %08x %08x %08x %08x %08x "
-                                   "%08x %08x %08x %08x %08x %08x",
+                                   "%08x %08x %08x %08x %08x",
                                    sub, j * 4,
