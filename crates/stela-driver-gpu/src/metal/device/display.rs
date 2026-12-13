@@ -175,7 +175,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     Some((allocation.memory, allocation.buffer, allocation.allocated)),
                 )
             }
-            Err(Error::OutOfMemory) => (imported_address, None),
+            Err(Error::OutOfMemory) => {
+                // The fallback consumes this attempt's refusal: it must not
+                // ride along to a later operation's refusal line.
+                self.clear_allocation_refusal();
+                (imported_address, None)
+            }
             Err(error) => {
                 self.release_imported(Imported { memory, buffer });
                 return Err(error);

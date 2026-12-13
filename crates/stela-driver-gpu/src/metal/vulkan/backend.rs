@@ -373,8 +373,10 @@ pub trait Backend {
     ) -> Result<Requirements>;
     fn destroy(&mut self, object: Object);
 
-    /// `vkUpdateDescriptorSets` into heap slot `index`.
-    fn write_descriptor(&mut self, index: u32, descriptor: Descriptor);
+    /// `vkUpdateDescriptorSets` into heap slot `index`. Fails without
+    /// writing when the set may not be rewritten yet: a backend without
+    /// update-after-bind must first prove no pending submission reads it.
+    fn write_descriptor(&mut self, index: u32, descriptor: Descriptor) -> Result<()>;
 
     /// Whether [`Self::host_word`] gives the host's view of mapped memory,
     /// so the device keeps a completion marker.

@@ -892,9 +892,12 @@ fn shader_views(
 /// Stela: a texture made without `SHADER_WRITE` gains it for Core Animation's
 /// compute passes, which write level 0. Its storage views stop at the first
 /// level: one per mip level of every render target exhausted hasvk's
-/// 240-entry binding table (a 10-level texture asked for ten).
+/// 240-entry binding table (a 10-level texture asked for ten). A texture made
+/// with default (empty) usage gains shader writes like an explicit
+/// `SHADER_WRITE` one ([`effective_usage`]), so it keeps every level.
 fn one_storage_level(descriptor: &TextureDescriptor, mut views: ShaderViews) -> ShaderViews {
-    if !descriptor.usage.contains(TextureUsage::SHADER_WRITE)
+    if !descriptor.usage.is_empty()
+        && !descriptor.usage.contains(TextureUsage::SHADER_WRITE)
         && let Some(storage) = views.storage.as_mut()
     {
         storage.range.level_count = 1;

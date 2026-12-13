@@ -956,7 +956,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         };
         for (index, view) in (sampled..).zip(sampled_views) {
             self.backend
-                .write_descriptor(index, Descriptor::SampledImage(*view));
+                .write_descriptor(index, Descriptor::SampledImage(*view))?;
         }
         if storage.is_empty() {
             return Ok(ResourceId::new(sampled, NULL_DESCRIPTOR));
@@ -996,7 +996,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         };
         for (level, view) in (first..).zip(storage) {
             self.backend
-                .write_descriptor(level, Descriptor::StorageImage(*view));
+                .write_descriptor(level, Descriptor::StorageImage(*view))?;
         }
         Ok(ResourceId::texture(sampled, first, levels))
     }
@@ -1347,7 +1347,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             let first = self.descriptors.allocate_run(HeapArray::SampledImages, 2)?;
             for (index, view) in (first..).zip(&views) {
                 self.backend
-                    .write_descriptor(index, Descriptor::SampledImage(*view));
+                    .write_descriptor(index, Descriptor::SampledImage(*view))?;
             }
             let format = descriptor.pixel_format;
             let flag = |set: bool, flag: u32| if set { flag } else { 0 };
@@ -1567,7 +1567,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         for (index, view_handle) in (first..).zip(created) {
             self.backend
-                .write_descriptor(index, Descriptor::StorageImage(view_handle));
+                .write_descriptor(index, Descriptor::StorageImage(view_handle))?;
         }
         Ok(ResourceId::texture(NULL_DESCRIPTOR, first, 1))
     }

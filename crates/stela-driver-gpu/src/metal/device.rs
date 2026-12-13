@@ -164,6 +164,12 @@ pub struct Device<B: Backend, C: Compiler> {
     /// allocation bytes charged until their backend memory is destroyed.
     /// Entries follow release order.
     deferred: VecDeque<(pins::Release, Object, u64)>,
+    /// Freed descriptor runs whose nulling waits for the retirement that
+    /// frees them ([`Self::flush_pending_nulls`]), in release order.
+    pending_nulls: VecDeque<(pins::Release, HeapArray, u32, u32)>,
+    /// Each IOSurface's last committed encode writer: the device copy
+    /// address its display selection takes ([`Self::apply_plane_changes`]).
+    encoded_writers: Vec<(u32, u64)>,
     /// Ticks the next retirement may spend destroying what it frees, zero
     /// for no bound ([`Self::bound_destruction`]), and whether one left
     /// freeable objects for the next.
@@ -408,6 +414,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             lost: false,
             quiesce: None,
             deferred: VecDeque::new(),
+            pending_nulls: VecDeque::new(),
+            encoded_writers: Vec::new(),
             destruction_budget: 0,
             destruction_left: false,
             scope: pins::Scope::DEVICE,
@@ -507,7 +515,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// Writes `descriptor` into a fresh heap index.
     fn descriptor(&mut self, descriptor: Descriptor) -> Result<u32> {
         let index = self.descriptors.allocate(descriptor.array())?;
-        self.backend.write_descriptor(index, descriptor);
+        if let Err(error) = self.backend.write_descriptor(index, descriptor) {
+            // Never written: the slot goes back to retiring, as a freed one.
+            self.descriptors
+                .release_run(descriptor.array(), index, 1, self.submitted);
+            return Err(error);
+        }
         Ok(index)
     }
 
@@ -593,15 +606,16 @@ impl<B: Backend, C: Compiler> Device<B, C> {
 
     /// Frees the descriptors of `id` once no command buffer that may read
     /// them is in flight: the run of `low_length` from its low half and its
-    /// high half's run.
+    /// high half's run. Their nulling waits for the same retirement
+    /// ([`Self::flush_pending_nulls`]), so work recorded against them —
+    /// held behind an event, not yet submitted — still reads their
+    /// contents when it runs.
     fn release_id(&mut self, id: ResourceId, arrays: [HeapArray; 2], low_length: u32) {
         let runs = [(id.low(), low_length), (id.high_index(), id.high_count())];
         for ((first, length), array) in runs.into_iter().zip(arrays) {
             if first != super::binding::NULL_DESCRIPTOR {
-                for index in first..first.saturating_add(length) {
-                    self.null_descriptor(array, index);
-                }
                 let release = self.release_now();
+                self.defer_nulls(release.clone(), array, first, length);
                 self.descriptors
                     .release_run_for(array, first, length, release);
             }
@@ -609,11 +623,49 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     }
 
     /// Frees one descriptor once no command buffer that may read it is in
-    /// flight.
+    /// flight, its nulling deferred with it (see [`Self::release_id`]).
     fn release_descriptor(&mut self, array: HeapArray, index: u32) {
-        self.null_descriptor(array, index);
         let release = self.release_now();
+        self.defer_nulls(release.clone(), array, index, 1);
         self.descriptors.release_run_for(array, index, 1, release);
+    }
+
+    /// Queues the nulling of a freed run for its retirement point: the
+    /// contents stay valid for recorded work until nothing that may read
+    /// them is pending, and no later recording can reach the slot before
+    /// the null lands (runs return to the free list only at that point).
+    /// Samplers keep their descriptors ([`Self::null_descriptor`]).
+    fn defer_nulls(&mut self, release: pins::Release, array: HeapArray, first: u32, length: u32) {
+        if array != HeapArray::Samplers {
+            self.pending_nulls.push_back((release, array, first, length));
+        }
+    }
+
+    /// Nulls every freed run whose readers have finished, in release
+    /// order, keeping the rest queued. A failed write keeps its run
+    /// queued and fails the retirement.
+    fn flush_pending_nulls(&mut self) -> Result<()> {
+        let mut kept = VecDeque::new();
+        let mut outcome = Ok(());
+        for (release, array, first, length) in core::mem::take(&mut self.pending_nulls) {
+            if outcome.is_err() || self.queue.reads(&release) {
+                kept.push_back((release, array, first, length));
+                continue;
+            }
+            let mut failed = false;
+            for index in first..first.saturating_add(length) {
+                if let Err(error) = self.null_descriptor(array, index) {
+                    outcome = Err(error);
+                    failed = true;
+                    break;
+                }
+            }
+            if failed {
+                kept.push_back((release, array, first, length));
+            }
+        }
+        self.pending_nulls = kept;
+        outcome
     }
 
     /// Writes the null descriptor for a freed heap slot, so a pipeline
@@ -621,9 +673,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// view the slot held (boots 237-239: hasvk recording dereferenced a
     /// freed view's image for a reused slot and faulted in the system
     /// engine). Samplers keep theirs: the backend's null sampler handle is
-    /// its own. Already-recorded work copied its surface states when it
-    /// recorded, so this cannot reach it.
-    fn null_descriptor(&mut self, array: HeapArray, index: u32) {
+    /// its own. Called only at retirement ([`Self::flush_pending_nulls`]),
+    /// when no recorded work can still read the slot.
+    fn null_descriptor(&mut self, array: HeapArray, index: u32) -> Result<()> {
         let descriptor = match array {
             HeapArray::SampledImages => Descriptor::SampledImage(ImageView(0)),
             HeapArray::StorageImages => Descriptor::StorageImage(ImageView(0)),
@@ -633,9 +685,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             HeapArray::StorageTexelBuffers => {
                 Descriptor::StorageTexelBuffer(BufferView(0))
             }
-            HeapArray::Samplers => return,
+            HeapArray::Samplers => return Ok(()),
         };
-        self.backend.write_descriptor(index, descriptor);
+        self.backend.write_descriptor(index, descriptor)
     }
 
     fn release_memory(&mut self, memory: Memory, bytes: u64) {

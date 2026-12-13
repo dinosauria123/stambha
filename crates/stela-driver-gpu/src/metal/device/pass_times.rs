@@ -63,30 +63,21 @@ static LAST_ROWS: AtomicU64 = AtomicU64::new(0);
 static LAST_FLAGS: AtomicU64 = AtomicU64::new(0);
 static LAST_ENCODING: AtomicU64 = AtomicU64::new(0);
 static ENC_SURFACE: AtomicU64 = AtomicU64::new(0);
-static ENC_COPY: AtomicU64 = AtomicU64::new(0);
 static ENC_STORES: AtomicU64 = AtomicU64::new(0);
 static ENC_CONVERSIONS: AtomicU64 = AtomicU64::new(0);
 static ENC_ZERO: AtomicU64 = AtomicU64::new(0);
 
-/// Notes the end of a pass over the named extended-range IOSurface: whether
-/// its store action made it store, how many conversions it ran (zero when
-/// the encode was skipped), and the address of the device copy it encoded,
-/// so the display can take the copy that holds the frame.
-pub fn note_encode(surface: u32, copy: u64, stores: bool, conversions: u32) {
+/// Notes the end of a pass over the named extended-range IOSurface for the
+/// profile's report: whether its store action made it store, and how many
+/// conversions it ran (zero when the encode was skipped). Which copy the
+/// display takes is device state published at commit, not this recorder's.
+pub fn note_encode(surface: u32, _copy: u64, stores: bool, conversions: u32) {
     ENC_SURFACE.store(u64::from(surface), Ordering::Relaxed);
-    ENC_COPY.store(copy, Ordering::Relaxed);
     ENC_STORES.store(u64::from(stores), Ordering::Relaxed);
     ENC_CONVERSIONS.store(u64::from(conversions), Ordering::Relaxed);
     if conversions == 0 {
         ENC_ZERO.fetch_add(1, Ordering::Relaxed);
     }
-}
-
-/// The device copy address the last encode of IOSurface `surface` wrote,
-/// when that was its last encode: the copy that holds its current frame.
-pub fn encoded_copy(surface: u32) -> Option<u64> {
-    let copy = ENC_COPY.load(Ordering::Relaxed);
-    (copy != 0 && ENC_SURFACE.load(Ordering::Relaxed) == u64::from(surface)).then_some(copy)
 }
 
 static BUF_IMPORTED: AtomicU64 = AtomicU64::new(0);

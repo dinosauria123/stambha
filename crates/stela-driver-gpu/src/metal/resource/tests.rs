@@ -574,6 +574,42 @@ fn view_minimum_lods_bound_sampling_in_the_images_levels() {
 }
 
 #[test]
+fn storage_views_keep_every_level_of_default_usage_textures() {
+    let capabilities = capabilities();
+    let mut descriptor = descriptor(TextureType::D2, PixelFormat::Rgba8Unorm);
+    descriptor.mipmap_level_count = 4;
+    // Default (empty) usage gains shader writes like an explicit
+    // `SHADER_WRITE` one: every level's storage view stays, so a write to
+    // relative mip 2 selects that mip's descriptor, not the null one.
+    for usage in [
+        TextureUsage::EMPTY,
+        TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE,
+    ] {
+        descriptor.usage = usage;
+        let plan = texture(&capabilities, &descriptor).unwrap();
+        assert_eq!(plan.views.storage.unwrap().range.level_count, 4, "{usage:?}");
+        // A view of it keeps its levels above the base (relative mips).
+        let view = TextureViewDescriptor {
+            pixel_format: PixelFormat::Rgba8Unorm,
+            texture_type: TextureType::D2,
+            levels: 1..4,
+            slices: 0..1,
+            swizzle: SwizzleChannels::IDENTITY,
+            min_lod: 0.0,
+        };
+        let views = texture_view(&capabilities, &descriptor, &view).unwrap();
+        let storage = views.storage.unwrap();
+        assert_eq!(storage.range.base_mip_level, 1, "{usage:?}");
+        assert_eq!(storage.range.level_count, 3, "{usage:?}");
+    }
+    // Made without shader writes, a texture still views only its base
+    // level for storage (the binding-table workaround).
+    descriptor.usage = TextureUsage::SHADER_READ;
+    let plan = texture(&capabilities, &descriptor).unwrap();
+    assert_eq!(plan.views.storage.unwrap().range.level_count, 1);
+}
+
+#[test]
 fn stencil_views_read_the_stencil_aspect() {
     let capabilities = capabilities();
     let parent = descriptor(TextureType::D2, PixelFormat::Depth32FloatStencil8);

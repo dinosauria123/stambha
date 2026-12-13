@@ -116,6 +116,10 @@ pub struct PlaneChanges {
     /// whose device copies of the surface's planes the store leaves current
     /// ([`PlaneCopy`]); another texture's are refreshed before its next pass.
     writers: Vec<(u32, u32)>,
+    /// Each surface a pass encoded into its device copy, and that copy's
+    /// address: the writer the display takes, published only when this
+    /// change is applied at commit, never while recording.
+    encoded: Vec<(u32, u64)>,
     /// What its passes convert, which the commit adds to the profile's
     /// report.
     pub(crate) counts: crate::metal::device::pass_times::PlaneCounts,
@@ -134,6 +138,13 @@ impl PlaneChanges {
             Some(slot) => slot.1 = state,
             None => self.states.push((id, state)),
         }
+    }
+
+    /// Notes that a pass encoded into `copy` for `surface`: published as
+    /// the surface's writer only when this change commits, so a recording
+    /// discarded on the way never displaces the committed writer.
+    pub(crate) fn note_encoded(&mut self, surface: u32, copy: u64) {
+        self.encoded.push((surface, copy));
     }
 
     /// `surface`'s generation after the passes so far, from `device`'s.
@@ -344,7 +355,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             let first = self.descriptors.allocate_run(HeapArray::SampledImages, 2)?;
             for (index, view) in (first..).zip(&views) {
                 self.backend
-                    .write_descriptor(index, Descriptor::SampledImage(*view));
+                    .write_descriptor(index, Descriptor::SampledImage(*view))?;
             }
             let srgb = if descriptor.pixel_format.describe().srgb {
                 ResourceId::XR10_SRGB
@@ -513,6 +524,17 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             })
     }
 
+    /// The device copy address `surface`'s last committed encode wrote:
+    /// its writer as [`Self::apply_plane_changes`] published it, so a
+    /// recording discarded before commit never displaces it.
+    fn encoded_copy(&self, surface: u32) -> Option<u64> {
+        self.encoded_writers
+            .iter()
+            .find(|(known, _)| *known == surface)
+            .map(|&(_, copy)| copy)
+            .filter(|copy| *copy != 0)
+    }
+
     /// The device copy of IOSurface `surface`'s planes as a buffer the copy
     /// engine reads, that copy's two plane layouts and the surface's height,
     /// when the copy holds the current frame. Raw-address shader stores do
@@ -532,7 +554,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 let copy = state.copy?;
                 // Several textures may lie over one IOSurface: take the copy
                 // the surface's last encode wrote, not merely a current one.
-                if let Some(encoded) = crate::metal::device::pass_times::encoded_copy(surface)
+                if let Some(encoded) = self.encoded_copy(surface)
                     && copy.color != encoded
                 {
                     return None;
@@ -669,7 +691,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .find_map(|(&id, state)| {
                 let texture = self.resources.textures.get(id).ok()?;
                 let copy = state.copy?;
-                if let Some(encoded) = crate::metal::device::pass_times::encoded_copy(surface)
+                if let Some(encoded) = self.encoded_copy(surface)
                     && copy.color != encoded
                 {
                     return None;
@@ -884,9 +906,22 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             surfaces,
             unreported,
             writers: _,
+            encoded,
             counts,
         } = changes;
         self.note_plane_counts(counts);
+        // The committed writers publish here, with the change that
+        // committed them: a discarded recording never reaches this.
+        for (surface, copy) in encoded {
+            match self
+                .encoded_writers
+                .iter_mut()
+                .find(|(known, _)| *known == surface)
+            {
+                Some(slot) => slot.1 = copy,
+                None => self.encoded_writers.push((surface, copy)),
+            }
+        }
         if states.is_empty() && surfaces.is_empty() && unreported == 0 {
             return;
         }

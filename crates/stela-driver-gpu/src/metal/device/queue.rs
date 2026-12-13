@@ -823,7 +823,17 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     // keep their own views regardless.
                     plan.inputs.textures[index] = match self.attachment_storage(texture, view) {
                         Ok(id) => id,
-                        Err(_) => ResourceId::NULL,
+                        // Haswell takes the null binding (above): its heap
+                        // cannot serve every viewed attachment and its
+                        // direct framebuffer outputs still draw. Elsewhere
+                        // the storage binding is the only write path a
+                        // framebuffer-reading pipeline has, so a failure
+                        // there fails the pass instead of discarding draws.
+                        Err(error) if self.capabilities.architecture == "HASWELL" => {
+                            let _ = error;
+                            ResourceId::NULL
+                        }
+                        Err(error) => return Err(error),
                     };
                 } else if crate::metal::resource::raw_texel_bytes_format(format).is_some() {
                     let copy = self.color_copy(texture, view)?;
@@ -2546,6 +2556,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // A held command buffer that finished frees what waited for it even
         // when `completed` passed it while it was held.
         self.completed = self.completed.max(completed);
+        // Freed descriptors are nulled before anything below destroys
+        // their views or frees their slots for reuse: recorded work that
+        // may still read them has finished retiring above.
+        self.flush_pending_nulls()?;
         // Each release waits only for the command buffers that may read it
         // (`pins`), and whole memory for any that went to the GPU before it
         // too: another connection's held work does not keep it.

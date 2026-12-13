@@ -682,8 +682,9 @@ impl Backend for MockBackend {
         }
         self.destroyed.push(object);
     }
-    fn write_descriptor(&mut self, index: u32, descriptor: Descriptor) {
+    fn write_descriptor(&mut self, index: u32, descriptor: Descriptor) -> Result<()> {
         self.descriptors.push((index, descriptor));
+        Ok(())
     }
     fn maps_words(&self) -> bool {
         self.marker.is_some()

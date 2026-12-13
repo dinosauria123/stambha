@@ -347,23 +347,54 @@ impl Recorder<'_> {
         let device = self.device();
         let buffer = self.buffer;
         let faces = [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK];
+        // Below Vulkan 1.3 these states' commands exist only as their
+        // EXT_extended_dynamic_state names (see `command`).
+        let ext = (self.backend.snapshot.identity.api_version < vk::API_VERSION_1_3)
+            .then(|| self.backend.fns.dynamic_state.as_ref())
+            .flatten();
         // SAFETY: each state is dynamic in every graphics pipeline.
         unsafe {
-            device.cmd_set_depth_test_enable(buffer, state.depth_test);
-            device.cmd_set_depth_write_enable(buffer, state.depth_write);
-            device.cmd_set_depth_compare_op(buffer, compare_op(state.depth_compare));
-            device.cmd_set_stencil_test_enable(buffer, state.stencil_test);
+            match ext {
+                Some(ext) => {
+                    ext.cmd_set_depth_test_enable(buffer, state.depth_test);
+                    ext.cmd_set_depth_write_enable(buffer, state.depth_write);
+                    ext.cmd_set_depth_compare_op(buffer, compare_op(state.depth_compare));
+                    ext.cmd_set_stencil_test_enable(buffer, state.stencil_test);
+                }
+                None if self.backend.snapshot.identity.api_version >= vk::API_VERSION_1_3 => {
+                    device.cmd_set_depth_test_enable(buffer, state.depth_test);
+                    device.cmd_set_depth_write_enable(buffer, state.depth_write);
+                    device.cmd_set_depth_compare_op(buffer, compare_op(state.depth_compare));
+                    device.cmd_set_stencil_test_enable(buffer, state.stencil_test);
+                }
+                None => {}
+            }
             for (face, (fail, pass, depth_fail, compare, compare_mask, write_mask)) in
                 faces.into_iter().zip(state.faces)
             {
-                device.cmd_set_stencil_op(
-                    buffer,
-                    face,
-                    stencil_op(fail),
-                    stencil_op(pass),
-                    stencil_op(depth_fail),
-                    compare_op(compare),
-                );
+                match ext {
+                    Some(ext) => {
+                        ext.cmd_set_stencil_op(
+                            buffer,
+                            face,
+                            stencil_op(fail),
+                            stencil_op(pass),
+                            stencil_op(depth_fail),
+                            compare_op(compare),
+                        );
+                    }
+                    None if self.backend.snapshot.identity.api_version >= vk::API_VERSION_1_3 => {
+                        device.cmd_set_stencil_op(
+                            buffer,
+                            face,
+                            stencil_op(fail),
+                            stencil_op(pass),
+                            stencil_op(depth_fail),
+                            compare_op(compare),
+                        );
+                    }
+                    None => {}
+                }
                 device.cmd_set_stencil_compare_mask(buffer, face, compare_mask);
                 device.cmd_set_stencil_write_mask(buffer, face, write_mask);
             }
@@ -434,6 +465,11 @@ impl Recorder<'_> {
         let device = self.device();
         let buffer = self.buffer;
         let fns = &self.backend.fns;
+        // Below Vulkan 1.3 the dynamic-state commands exist only under
+        // their EXT names: a device admitted through those features (a
+        // 1.2 hasvk) has no core entry points to call.
+        let core_dynamic =
+            self.backend.snapshot.identity.api_version >= vk::API_VERSION_1_3;
         // SAFETY: for every call below, the Metal layer records commands valid
         // for the device's features over live objects, and each dynamic
         // state it sets is dynamic in the bound pipeline.
@@ -474,7 +510,11 @@ impl Recorder<'_> {
                     clamp,
                     slope,
                 } => {
-                    device.cmd_set_depth_bias_enable(buffer, enable);
+                    if core_dynamic {
+                        device.cmd_set_depth_bias_enable(buffer, enable);
+                    } else if let Some(state2) = fns.dynamic_state2.as_ref() {
+                        state2.cmd_set_depth_bias_enable(buffer, enable);
+                    }
                     if let Some(bias) = fns.depth_bias.as_ref() {
                         let info = vk::DepthBiasInfoEXT::default()
                             .depth_bias_constant_factor(constant)
@@ -497,20 +537,51 @@ impl Recorder<'_> {
                 }
                 Command::SetDepthStencil(state) => self.depth_stencil(state),
                 Command::SetCullMode(mode) => {
-                    device.cmd_set_cull_mode(buffer, vk::CullModeFlags::from_raw(mode.bits()));
+                    if core_dynamic {
+                        device.cmd_set_cull_mode(buffer, vk::CullModeFlags::from_raw(mode.bits()));
+                    } else if let Some(state) = fns.dynamic_state.as_ref() {
+                        state.cmd_set_cull_mode(
+                            buffer,
+                            vk::CullModeFlags::from_raw(mode.bits()),
+                        );
+                    }
                 }
                 Command::SetFrontFace(face) => {
-                    device.cmd_set_front_face(buffer, vk::FrontFace::from_raw(face.raw() as i32));
+                    if core_dynamic {
+                        device.cmd_set_front_face(buffer, vk::FrontFace::from_raw(face.raw() as i32));
+                    } else if let Some(state) = fns.dynamic_state.as_ref() {
+                        state.cmd_set_front_face(
+                            buffer,
+                            vk::FrontFace::from_raw(face.raw() as i32),
+                        );
+                    }
                 }
-                Command::SetPrimitiveTopology(topology) => device.cmd_set_primitive_topology(
-                    buffer,
-                    vk::PrimitiveTopology::from_raw(topology.raw() as i32),
-                ),
+                Command::SetPrimitiveTopology(topology) => {
+                    if core_dynamic {
+                        device.cmd_set_primitive_topology(
+                            buffer,
+                            vk::PrimitiveTopology::from_raw(topology.raw() as i32),
+                        );
+                    } else if let Some(state) = fns.dynamic_state.as_ref() {
+                        state.cmd_set_primitive_topology(
+                            buffer,
+                            vk::PrimitiveTopology::from_raw(topology.raw() as i32),
+                        );
+                    }
+                }
                 &Command::SetPrimitiveRestart(enable) => {
-                    device.cmd_set_primitive_restart_enable(buffer, enable);
+                    if core_dynamic {
+                        device.cmd_set_primitive_restart_enable(buffer, enable);
+                    } else if let Some(state2) = fns.dynamic_state2.as_ref() {
+                        state2.cmd_set_primitive_restart_enable(buffer, enable);
+                    }
                 }
                 &Command::SetRasterizerDiscard(enable) => {
-                    device.cmd_set_rasterizer_discard_enable(buffer, enable);
+                    if core_dynamic {
+                        device.cmd_set_rasterizer_discard_enable(buffer, enable);
+                    } else if let Some(state2) = fns.dynamic_state2.as_ref() {
+                        state2.cmd_set_rasterizer_discard_enable(buffer, enable);
+                    }
                 }
                 Command::SetPolygonMode(mode) => {
                     // Gen7.5 has no VK_EXT_extended_dynamic_state3. The

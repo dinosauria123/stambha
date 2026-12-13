@@ -752,9 +752,16 @@ impl CommandBuffer {
                 });
             }
             if !begins && planes.surface != 0 {
+                let copy = planes.copy.map_or(0, |copy| copy.color);
+                // The writer publishes only when this recording commits
+                // (with its plane changes); a discard leaves the committed
+                // writer untouched.
+                if copy != 0 {
+                    self.planes.note_encoded(planes.surface, copy);
+                }
                 crate::metal::device::pass_times::note_encode(
                     planes.surface,
-                    planes.copy.map_or(0, |copy| copy.color),
+                    copy,
                     stores,
                     conversions,
                 );

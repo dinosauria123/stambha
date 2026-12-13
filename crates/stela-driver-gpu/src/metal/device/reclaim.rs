@@ -187,6 +187,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         mut make: impl FnMut(&mut B) -> Result<T>,
         what: impl FnOnce() -> String,
     ) -> Result<T> {
+        // The refusal detail is scoped to this allocation: a later attempt
+        // starts clean, so a recovered or first-try success (and a caller
+        // that falls back on this failure) never leaves the previous
+        // operation's refusal for the service to misattribute.
+        self.shortage.refused_allocation = None;
         let over = self.over_cap();
         let share = self.share_refuses(bytes);
         let first = if over || share {
@@ -259,6 +264,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// succeeded.
     pub fn take_allocation_refusal(&mut self) -> Option<String> {
         self.shortage.refused_allocation.take()
+    }
+
+    /// Drops the recorded allocation refusal: its operation recovered
+    /// (a fallback took the failure's place), so no later refusal line
+    /// may claim it.
+    pub(super) fn clear_allocation_refusal(&mut self) {
+        self.shortage.refused_allocation = None;
     }
 
     /// Names the step a texture's creation failed at, when no allocation

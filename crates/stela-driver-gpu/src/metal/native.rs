@@ -590,6 +590,11 @@ struct Heap {
 /// Device-level functions of the optional extensions.
 struct ExtensionFns {
     host_image_copy: Option<ext::host_image_copy::Device>,
+    /// The pre-1.3 dynamic-state commands, for a device admitted through
+    /// the EXT features below Vulkan 1.3 (hasvk): the core names do not
+    /// exist there.
+    dynamic_state: Option<ext::extended_dynamic_state::Device>,
+    dynamic_state2: Option<ext::extended_dynamic_state2::Device>,
     dynamic_state3: Option<ext::extended_dynamic_state3::Device>,
     sample_locations: Option<ext::sample_locations::Device>,
     /// Depth bias by pointer: a target without floating-point registers, such
@@ -974,6 +979,10 @@ impl NativeBackend {
         let fns = ExtensionFns {
             host_image_copy: has(ext::host_image_copy::NAME)
                 .then(|| ext::host_image_copy::Device::new(&instance, &device)),
+            dynamic_state: has(ext::extended_dynamic_state::NAME)
+                .then(|| ext::extended_dynamic_state::Device::new(&instance, &device)),
+            dynamic_state2: has(ext::extended_dynamic_state2::NAME)
+                .then(|| ext::extended_dynamic_state2::Device::new(&instance, &device)),
             dynamic_state3: has(ext::extended_dynamic_state3::NAME)
                 .then(|| ext::extended_dynamic_state3::Device::new(&instance, &device)),
             sample_locations: has(ext::sample_locations::NAME)
@@ -1410,11 +1419,11 @@ impl NativeBackend {
             // binding must be valid, so no slot may keep the zero handle a
             // fresh set starts with: fill each array with its null.
             if partially_bound {
-                self.write_descriptor(NULL_DESCRIPTOR, descriptor);
+                self.write_descriptor(NULL_DESCRIPTOR, descriptor)?;
             } else {
                 let count = counts[descriptor.array().raw() as usize];
                 for element in 0..count {
-                    self.write_descriptor(element, descriptor);
+                    self.write_descriptor(element, descriptor)?;
                 }
             }
         }
@@ -3581,16 +3590,16 @@ impl Backend for NativeBackend {
         }
     }
 
-    fn write_descriptor(&mut self, index: u32, descriptor: Descriptor) {
+    fn write_descriptor(&mut self, index: u32, descriptor: Descriptor) -> Result<()> {
         if !self.heap_updates_after_bind()
             && matches!(self.reach_submitted(0), Ok(false))
         {
             // Without update-after-bind the heap set must not be rewritten
             // while a submission that reads it is pending: wait for the
             // submissions in flight (already-complete ones cost one poll).
-            // One that outlasts the bound is a lost device either way, and
-            // this write takes no error to report it with.
-            let _ = self.wait_submitted(IDLE_WAIT_NS);
+            // Completion unproven within the bound fails the write instead
+            // of updating the pending set.
+            self.wait_submitted(IDLE_WAIT_NS)?;
         }
         objects::descriptor_write(self.heap.set, index, descriptor, |write| {
             // SAFETY: either the heap is update-after-bind and
@@ -3598,6 +3607,7 @@ impl Backend for NativeBackend {
             // uses may be rewritten, or no submission is pending any more.
             unsafe { self.device.update_descriptor_sets(&[*write], &[]) }
         });
+        Ok(())
     }
 
     fn maps_words(&self) -> bool {
