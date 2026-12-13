@@ -9,10 +9,10 @@ Subject: [PATCH] hasvk/stela: log PS/WM state and binding table head
  2 files changed, 42 insertions(+)
 
 diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
-index 8364d0f5fb862d4fb8e2badfd5f33d6b33ad5953..8fb85aea01f3998e4302b7967c883035fa06c11f 100644
+index a0af300ead13978a4904999f15310f0fc847461d..617386a71a26848febb1cee2c4af3024b19e6d51 100644
 --- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 +++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
-@@ -2452,6 +2452,22 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+@@ -2456,6 +2456,22 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
        }
     }
  

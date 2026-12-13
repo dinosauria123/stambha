@@ -9,10 +9,10 @@ Subject: [PATCH] hasvk: drop a param this UAPI does not name; the aperture
  1 file changed, 2 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
-index 9899c51418afc135f82671fd96d379165932445b..1e24f7bf87b54a51ad24b031dc97b83f6d05c84b 100644
+index 886a83b329645fb086dfdab78b13834d6e0fb338..fd42fb9918978b37bf5829772f9bd756f192e210 100644
 --- a/src/intel/vulkan_hasvk/anv_device.c
 +++ b/src/intel/vulkan_hasvk/anv_device.c
-@@ -1764,8 +1764,6 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+@@ -1768,8 +1768,6 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
     {
        struct drm_i915_gem_get_aperture aperture = { 0 };
        int ap = intel_ioctl(fd, DRM_IOCTL_I915_GEM_GET_APERTURE, &aperture);

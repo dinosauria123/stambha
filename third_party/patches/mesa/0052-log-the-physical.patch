@@ -37,10 +37,10 @@ index f7436edeee655b0299240b8a8f6970780c8a86a4..75cfea86931eb5f6904f4dc159e529c8
  }
  
 diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
-index 6b11e6bf8208c7b9cc3b71b6f7a090a5aef04ddb..c0da470c6d69615db45bf933421f54a771bf9de7 100644
+index 61d3daffdf2e7cbd9720c01c186384fdc4e0c413..408b5cb5c8a37b32cc71597e453d352e8b8efd57 100644
 --- a/src/intel/vulkan_hasvk/anv_device.c
 +++ b/src/intel/vulkan_hasvk/anv_device.c
-@@ -1761,6 +1761,8 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+@@ -1765,6 +1765,8 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
     /* Stela: Haswell softpins 32-bit addresses, so 48-bit addresses and
      * softpin need not agree. */
     device->use_softpin = !device->use_relocations;

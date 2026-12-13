@@ -9,10 +9,10 @@ Subject: [PATCH] hasvk: keep every Gen7.5 softpinned address inside the 32-bit
  1 file changed, 8 insertions(+)
 
 diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
-index c0da470c6d69615db45bf933421f54a771bf9de7..79f290570eb61c206ccc930d7db7ff2e08b35767 100644
+index 408b5cb5c8a37b32cc71597e453d352e8b8efd57..a58bb27a5b98eabbeb80119c4a815bd5236f081c 100644
 --- a/src/intel/vulkan_hasvk/anv_device.c
 +++ b/src/intel/vulkan_hasvk/anv_device.c
-@@ -2908,6 +2908,14 @@ anv_vma_alloc(struct anv_device *device,
+@@ -2912,6 +2912,14 @@ anv_vma_alloc(struct anv_device *device,
  
     uint64_t addr = 0;
  

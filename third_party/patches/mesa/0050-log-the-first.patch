@@ -10,10 +10,10 @@ Subject: [PATCH] hasvk: log the first execbufs and the created context, to
  2 files changed, 18 insertions(+)
 
 diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
-index 950c45f53d93b6061d3165bec840d536658510f0..2bb0b7f54f9a3570771f694a92ad8360674dfed0 100644
+index ae32474f8424148ce348ba9be11572a266fe5a00..b8eb0b95bfe3e73057425122885b47854e7bf2aa 100644
 --- a/src/intel/vulkan_hasvk/anv_device.c
 +++ b/src/intel/vulkan_hasvk/anv_device.c
-@@ -2379,6 +2379,8 @@ anv_device_setup_context(struct anv_device *device,
+@@ -2383,6 +2383,8 @@ anv_device_setup_context(struct anv_device *device,
        assert(num_queues == 1);
        if (!intel_gem_create_context(device->fd, &device->context_id))
           result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);

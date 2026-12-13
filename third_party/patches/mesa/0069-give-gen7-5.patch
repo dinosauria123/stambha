@@ -5,14 +5,14 @@ Subject: [PATCH] hasvk/stela: give Gen7.5 the whole 31-bit PPGTT for its low
  heap
 
 ---
- src/intel/vulkan_hasvk/anv_private.h | 9 ++++++---
- 1 file changed, 6 insertions(+), 3 deletions(-)
+ src/intel/vulkan_hasvk/anv_private.h | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
-index 0dad50456d3ad6f99afc3b46a54a8923e004c04d..92f2b5c3926a68d70ae7a5267f579225479be6d9 100644
+index 0dad50456d3ad6f99afc3b46a54a8923e004c04d..83ed9f9df0a15aa4038bab9d6cf86025952562b5 100644
 --- a/src/intel/vulkan_hasvk/anv_private.h
 +++ b/src/intel/vulkan_hasvk/anv_private.h
-@@ -146,12 +146,15 @@ struct intel_perf_query_result;
+@@ -146,12 +146,17 @@ struct intel_perf_query_result;
   * 48-bit addresses.
   */
  /* Stela: a Gen7.5 GPU softpins inside its 32-bit PPGTT, whose kernel VM is
@@ -22,7 +22,9 @@ index 0dad50456d3ad6f99afc3b46a54a8923e004c04d..92f2b5c3926a68d70ae7a5267f579225
 + * can pin it, instead of spanning 1 to 7 GiB. The low heap takes the rest of
 + * that 31-bit range: Mesh and Metal workloads import tens-of-MiB buffers and
 + * ask for a 100 MiB mipmapped texture, and a 384 MiB low heap runs out of
-+ * contiguous virtual address long before its physical memory. */
++ * contiguous virtual address long before its physical memory. The global
++ * surface pair that raw accesses use covers the same range in two 1 GiB
++ * halves, each at Gen7's raw-buffer limit. */
  #define GENERAL_STATE_POOL_MIN_ADDRESS     0x000000200000ULL /* 2 MiB */
  #define GENERAL_STATE_POOL_MAX_ADDRESS     0x000003ffffffULL /* 64 MiB */
  #define LOW_HEAP_MIN_ADDRESS               0x000018000000ULL /* 384 MiB */

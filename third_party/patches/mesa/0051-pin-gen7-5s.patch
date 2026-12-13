@@ -38,10 +38,10 @@ index a50abd2bae784982e26a90a9f303f84fb7d4f3d6..f7436edeee655b0299240b8a8f697078
  
     return bo_flags;
 diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
-index 2bb0b7f54f9a3570771f694a92ad8360674dfed0..6b11e6bf8208c7b9cc3b71b6f7a090a5aef04ddb 100644
+index b8eb0b95bfe3e73057425122885b47854e7bf2aa..61d3daffdf2e7cbd9720c01c186384fdc4e0c413 100644
 --- a/src/intel/vulkan_hasvk/anv_device.c
 +++ b/src/intel/vulkan_hasvk/anv_device.c
-@@ -2931,6 +2931,11 @@ done:
+@@ -2935,6 +2935,11 @@ done:
     pthread_mutex_unlock(&device->vma_mutex);
  
     assert(addr == intel_48b_address(addr));

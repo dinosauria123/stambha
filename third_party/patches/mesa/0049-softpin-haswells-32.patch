@@ -5,27 +5,31 @@ Subject: [PATCH] hasvk: softpin Haswell's 32-bit addresses, so its block pools
  need no memfd plus I915_GEM_USERPTR import
 
 ---
- src/intel/vulkan_hasvk/anv_device.c  |  8 +++++---
+ src/intel/vulkan_hasvk/anv_device.c  | 12 +++++++++---
  src/intel/vulkan_hasvk/anv_private.h | 15 +++++----------
- 2 files changed, 10 insertions(+), 13 deletions(-)
+ 2 files changed, 14 insertions(+), 13 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
-index 3d29667299b9e3775ff0f3d3fa793dc3a4e1b5b2..950c45f53d93b6061d3165bec840d536658510f0 100644
+index 3d29667299b9e3775ff0f3d3fa793dc3a4e1b5b2..ae32474f8424148ce348ba9be11572a266fe5a00 100644
 --- a/src/intel/vulkan_hasvk/anv_device.c
 +++ b/src/intel/vulkan_hasvk/anv_device.c
-@@ -1691,8 +1691,9 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+@@ -1691,8 +1691,13 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
        goto fail_base;
     }
  
 -   device->use_relocations = device->info.ver < 8 ||
 -                             device->info.platform == INTEL_PLATFORM_CHV;
 +   /* Stela: Haswell softpins 32-bit addresses too, as its block pools must
-+    * not take the relocation path (memfd + I915_GEM_USERPTR). */
-+   device->use_relocations = false;
++    * not take the relocation path (memfd + I915_GEM_USERPTR). Every other
++    * platform keeps the upstream rule: Cherryview reports ver 8 but has a
++    * 32-bit PPGTT in this kernel, so it must stay on relocations. */
++   device->use_relocations = device->info.platform == INTEL_PLATFORM_HSW ?
++      false : (device->info.ver < 8 ||
++               device->info.platform == INTEL_PLATFORM_CHV);
  
     if (!device->use_relocations &&
         (!intel_gem_get_param(fd, I915_PARAM_HAS_EXEC_SOFTPIN, &val) || !val)) {
-@@ -1757,7 +1758,8 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+@@ -1757,7 +1762,8 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
     if (result != VK_SUCCESS)
        goto fail_base;
  
