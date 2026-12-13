@@ -799,9 +799,18 @@ pub fn storage_attachments(
             .realization
             .map_err(|_| Error::Unsupported("framebuffer reads of the pixel format"))?;
         let raw = |value: u64| value as u8;
+        // An XR10 IOSurface's storage view is its extended working image:
+        // full-float texels (`extended_working`), not the half-float
+        // realization the format describes, so the metadata must name the
+        // working layout the shader actually loads and stores.
+        let (layout, bytes) = if format.extended_planes().is_some() {
+            (Format::R32G32B32A32Uint.raw(), 16)
+        } else {
+            (realization.format.raw(), description.stored_block_bytes())
+        };
         attachments[index] = Some(StorageAttachment {
-            format: realization.format.raw(),
-            bytes: description.stored_block_bytes(),
+            format: layout,
+            bytes,
             blend: attachment.blending_enabled,
             write_mask: attachment.stored_write_mask().bits() as u8,
             operations: [
@@ -1372,9 +1381,16 @@ pub fn tile_target(
             raw_texel_format(format).is_some() && format.planes().is_none(),
             "tile functions of the pixel format",
         )?;
+        // As in `storage_attachments`: an XR10 IOSurface's storage view is
+        // its full-float working image, not the half-float realization.
+        let (layout, bytes) = if format.extended_planes().is_some() {
+            (Format::R32G32B32A32Uint.raw(), 16)
+        } else {
+            (realization.format.raw(), description.stored_block_bytes())
+        };
         *attachment = Some(StorageAttachment {
-            format: realization.format.raw(),
-            bytes: description.stored_block_bytes(),
+            format: layout,
+            bytes,
             ..StorageAttachment::default()
         });
     }
