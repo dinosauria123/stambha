@@ -1477,3 +1477,47 @@ encode/kernel port is still the main line:
     standalone (cargo check -p xtask and its crates pass).
     Sizes: 100 / 95 / 49 files, disjoint and covering the whole
     haswell-wip diff exactly.
+- Review round on split PR #130 (CodeRabbit, 16 findings):
+  - nvk gating completed in the boot display: the GopScanout GPU
+    field, probe counters and every GPU display call sit behind
+    `feature = "nvk"`, as do the stray references in gpu.rs,
+    interrupts.rs and start.rs; the default-feature (empty)
+    UEFI check passes with no warnings and the CPU scanout is
+    the path taken there.
+  - Relight restores the brightness `follow_brightness` selected
+    (shared level, maximum before any key), and every
+    display-off/lid-off path cancels a queued relight, so an off
+    request can no longer be undone by the next GPU pump.
+  - `job_parked` tests whether a parked key still waits, not
+    merely whether its record remains; `driver_message` no
+    longer flushes the log inside `without_yields`.
+  - `attach_input` (stela-soc) keeps the input port connected
+    when the keyboard carries System Control, so lid sleep
+    still reaches the guest with `--no-guest-hid`.
+  - host.c computes JIT protection bits independently:
+    read-only data under MF_READ now stays read-only, RW/RX/RWX
+    unchanged.
+  - `park_on_lock` re-reads the lock word after MONITOR and
+    only then MWAITs, closing the missed-release window.
+  - The native scanout composition buffer is charged to the
+    device allocation total and released for the same bytes.
+  - Conversion tests follow whole-plane stores for storing
+    passes (decode only when the planes changed); the
+    read-back test uses the 16-byte working texel, and unified
+    rendered surfaces keep their device copy as intended.
+  - The descriptor heap layout/pool take update-after-bind and
+    partially-bound flags only when the device enables the
+    matching features; `memory_address`/`address` no longer
+    query buffer device addresses without the feature.
+  - Display turns drain retired read-backs, and `open_from`
+    failure collection shares the effective `bound_draws`
+    predicate (including the software fallback).
+  - The LLVM MCJIT object dump walks sections from `e_shoff`
+    with `e_shentsize` stride, bounded by `e_shnum` and the
+    object size behind a 64-byte minimum guard.
+  - Skipped deliberately: the bottom-layer alpha override
+    (e3cb78106) stays — removing it re-blacks the desktop on
+    the Haswell display path until that path itself is fixed.
+  Validation: stela-driver-gpu `metal` check, extended_planes
+  tests (11 passed), stela-soc machine tests, the
+  default-feature boot check, and `cargo xtask dist`.

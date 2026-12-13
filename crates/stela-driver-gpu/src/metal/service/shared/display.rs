@@ -211,6 +211,9 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         let (mut body, mut result) = (Some(body), None);
         (self.host.run)(self.host.stack, &mut || {
             if let Some(body) = body.take() {
+                // A display turn frees what last turn's read-backs retired,
+                // which no guest call may come to drain once it stops.
+                self.free_read_backs(&mut turn);
                 result = Some(body(&mut turn));
             }
         });

@@ -11,6 +11,7 @@
 //! an RGB or channel-mask mode re-encodes each pixel.
 use crate::Result;
 use crate::console::{self, Framebuffer};
+#[cfg(feature = "nvk")]
 use crate::engine::host;
 use crate::output;
 use alloc::vec::Vec;
@@ -108,10 +109,13 @@ pub struct GopScanout {
     monitor: Option<MonitorId>,
     /// The GPU's composition of the guest's layers into its own buffer, its
     /// rows copied to the firmware framebuffer once complete.
+    #[cfg(feature = "nvk")]
     gpu: Option<crate::engine::gpu::display::GpuScanout>,
     /// How many TSC ticks apart the working-image probes run, and when the
     /// next is due.
+    #[cfg(feature = "nvk")]
     probe_every: u64,
+    #[cfg(feature = "nvk")]
     next_probe: u64,
 }
 
@@ -361,6 +365,7 @@ fn take_screen() -> bool {
 
 /// The float of a little-endian IEEE binary16 in `lo`, `hi`, without libm:
 /// a half's sign, exponent and mantissa become an f32's bits.
+#[cfg(feature = "nvk")]
 fn half_to_f32(lo: u8, hi: u8) -> f32 {    let half = u16::from_le_bytes([lo, hi]) as u32;
     let sign = (half & 0x8000) << 16;
     let exponent = half & 0x7c00;
@@ -390,6 +395,7 @@ fn half_to_f32(lo: u8, hi: u8) -> f32 {    let half = u16::from_le_bytes([lo, hi
 /// One channel of a working image's texel as a display level: the texel is
 /// RGBA half floats when `texel` is eight bytes and RGBA full floats when
 /// sixteen.
+#[cfg(feature = "nvk")]
 fn texel_channel(texel: usize, source: &[u8], at: usize, channel: usize) -> u8 {
     let base = at + channel * (texel / 4);
     let value = if texel == 16 {
@@ -557,7 +563,10 @@ impl GopScanout {
     /// rows are blue-low `width` pixels top to bottom.
     pub fn new(screen: Framebuffer, mirror: bool, tsc_hz: u64) -> Self {
         let (width, height) = screen.resolution();
+        #[cfg(feature = "nvk")]
         let probe_every = tsc_hz;
+        #[cfg(not(feature = "nvk"))]
+        let _ = tsc_hz;
         let scanout = Self {
             mode: ScanoutMode {
                 width: width as u32,
@@ -568,8 +577,11 @@ impl GopScanout {
             refresh_millihertz: screen.refresh_millihertz(),
             size_mm: screen.size_mm(),
             monitor: screen.monitor(),
+            #[cfg(feature = "nvk")]
             gpu: None,
+            #[cfg(feature = "nvk")]
             probe_every,
+            #[cfg(feature = "nvk")]
             next_probe: host::rdtsc().saturating_add(probe_every),
         };
         let frame = StagedFrame::new(width * 4, height);
@@ -651,6 +663,7 @@ impl Scanout for GopScanout {
     /// off, so re-apply the Linux PWM level.
     fn set_refresh(&mut self, millihertz: u32) -> Result<()> {
         self.refresh_millihertz = millihertz;
+        #[cfg(feature = "nvk")]
         crate::engine::gpu::display::request_relight();
         Ok(())
     }
@@ -659,7 +672,11 @@ impl Scanout for GopScanout {
     /// PWM may have been left off, so light it again.
     fn set_power(&mut self, on: bool) -> Result<()> {
         if on {
+            #[cfg(feature = "nvk")]
             crate::engine::gpu::display::request_relight();
+        } else {
+            #[cfg(feature = "nvk")]
+            crate::engine::gpu::display::cancel_relight();
         }
         Ok(())
     }
@@ -667,6 +684,7 @@ impl Scanout for GopScanout {
     fn present(&mut self, rows: &[u8]) -> Result<()> {
         // Stela: the GPU read-back's working image is the frame; the CPU's
         // frames composed from the guest's planes are stale on this device.
+        #[cfg(feature = "nvk")]
         if self.gpu.is_some() {
             return Ok(());
         }
@@ -725,19 +743,24 @@ impl Scanout for GopScanout {
         // shows). The surface is noted here; the flush reads its working
         // image and presents what the guest's fragment functions wrote, which
         // is the frame the display's planes cannot give on this device.
-        let start = self.gpu.is_none();
-        if let Err(reason) = crate::engine::gpu::display::compose_framebuffer(
-            &mut self.gpu,
-            layers,
-            physical,
-            true,
-            start,
-        ) {
-            static REFUSED: AtomicBool = AtomicBool::new(false);
-            if !REFUSED.swap(true, Ordering::Relaxed) {
-                crate::output::arguments(format_args!(
-                    "GPU WORKING probe declined: {reason}\n"
-                ));
+        #[cfg(not(feature = "nvk"))]
+        let _ = (layers, physical);
+        #[cfg(feature = "nvk")]
+        {
+            let start = self.gpu.is_none();
+            if let Err(reason) = crate::engine::gpu::display::compose_framebuffer(
+                &mut self.gpu,
+                layers,
+                physical,
+                true,
+                start,
+            ) {
+                static REFUSED: AtomicBool = AtomicBool::new(false);
+                if !REFUSED.swap(true, Ordering::Relaxed) {
+                    crate::output::arguments(format_args!(
+                        "GPU WORKING probe declined: {reason}\n"
+                    ));
+                }
             }
         }
         Ok(stela_soc::scanout::GpuPresent::Declined(
@@ -748,15 +771,23 @@ impl Scanout for GopScanout {
     /// Whether a GPU read waits for the CPU's copy, or the next working-image
     /// probe is due.
     fn queued(&self) -> bool {
-        self.gpu.as_ref().is_some_and(|gpu| {
+        #[cfg(feature = "nvk")]
+        let queued = self.gpu.as_ref().is_some_and(|gpu| {
             gpu.pending().is_some() || host::rdtsc() >= self.next_probe
-        })
+        });
+        #[cfg(not(feature = "nvk"))]
+        let queued = false;
+        queued
     }
 
     /// Decodes the rows of a completed read-back to the frame the screen
     /// takes. A read still running, or one whose device went, leaves the
     /// next presents to the CPU until it completes.
     fn flush(&mut self) -> Result<()> {
+        #[cfg(not(feature = "nvk"))]
+        return Ok(());
+        #[cfg(feature = "nvk")]
+        {
         let width = self.mode.width as usize;
         let height = self.mode.height as usize;
         let row_bytes = width * 4;
@@ -949,6 +980,7 @@ impl Scanout for GopScanout {
                 Ok(())
             }
         }
+        }
     }
 
     fn try_present_rows(
@@ -959,6 +991,7 @@ impl Scanout for GopScanout {
         // Stela: the working image the GPU read-back presents is the frame;
         // the CPU's composition from the guest's planes is stale on this
         // device, so it does not replace it.
+        #[cfg(feature = "nvk")]
         if self.gpu.is_some() {
             return Ok(true);
         }

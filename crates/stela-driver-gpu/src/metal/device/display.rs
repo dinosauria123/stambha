@@ -50,8 +50,9 @@ pub struct ScanoutBuffer {
     /// A buffer in the device's own memory that the compose kernel writes,
     /// which the copy engine then moves into the imported buffer. A shader's
     /// raw stores reach the device's memory but not every imported dma-buf,
-    /// while the copy engine reaches both.
-    native: Option<(Memory, Buffer)>,
+    /// while the copy engine reaches both. The bytes are the allocation's,
+    /// charged to the device and released with it.
+    native: Option<(Memory, Buffer, u64)>,
 }
 
 impl ScanoutBuffer {
@@ -167,10 +168,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             mapped: false,
         };
         let (address, native) = match self.make_buffer(&info, request) {
-            Ok(allocation) => (
-                allocation.address,
-                Some((allocation.memory, allocation.buffer)),
-            ),
+            Ok(allocation) => {
+                self.allocated += allocation.allocated;
+                (
+                    allocation.address,
+                    Some((allocation.memory, allocation.buffer, allocation.allocated)),
+                )
+            }
             Err(Error::OutOfMemory) => (imported_address, None),
             Err(error) => {
                 self.release_imported(Imported { memory, buffer });
@@ -194,10 +198,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             native,
             ..
         } = scanout;
-        if let Some((native_memory, native_buffer)) = native {
+        if let Some((native_memory, native_buffer, native_bytes)) = native {
             self.release_for(Scope::DEVICE, |device| {
                 device.defer(Object::Buffer(native_buffer));
-                device.release_memory(native_memory, 0);
+                device.release_memory(native_memory, native_bytes);
             });
         }
         self.release_imported(Imported { memory, buffer });
@@ -486,7 +490,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             count,
             layers,
         };
-        let native = scanout.native.as_ref().map(|(_, buffer)| *buffer);
+        let native = scanout.native.as_ref().map(|(_, buffer, _)| *buffer);
         let bytes = scanout.bytes;
         let rows = frame.rows.clone();
         let pitch = u64::from(frame.pitch);

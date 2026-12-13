@@ -488,6 +488,8 @@ impl Scanout for KmsScanout {
             self.refresh_millihertz = millihertz;
             if lit {
                 request_relight();
+            } else {
+                cancel_relight();
             }
             return Ok(());
         };
@@ -506,6 +508,8 @@ impl Scanout for KmsScanout {
                 ));
             }
             request_relight();
+        } else {
+            cancel_relight();
         }
         self.refresh_millihertz = millihertz;
         // The blank read before runs on the old period.
@@ -560,6 +564,9 @@ impl Scanout for KmsScanout {
         self.follow_lid();
         let lit = self.panel.guest(on);
         let Some((_, display)) = &mut self.display else {
+            if !lit {
+                cancel_relight();
+            }
             return Ok(());
         };
         display.set_power(lit).map_err(|error| {
@@ -571,6 +578,8 @@ impl Scanout for KmsScanout {
         })?;
         if lit {
             request_relight();
+        } else {
+            cancel_relight();
         }
         Ok(())
     }
@@ -602,12 +611,18 @@ impl KmsScanout {
             LidPower::Off => (false, "built-in panel off"),
             LidPower::On => (true, "built-in panel on"),
             LidPower::StaysOff => {
+                if !self.panel.lit() {
+                    cancel_relight();
+                }
                 output::arguments(format_args!(
                     "GPU {name}: lid: built-in panel stays off while the guest's display sleeps\n"
                 ));
                 return;
             }
             LidPower::KeptLit => {
+                if !self.panel.lit() {
+                    cancel_relight();
+                }
                 output::arguments(format_args!(
                     "GPU {name}: lid: the display shows on an external monitor too, so it stays \
                      as the guest's display sleep has it\n"
@@ -619,6 +634,8 @@ impl KmsScanout {
             Ok(()) => {
                 if lit {
                     request_relight();
+                } else {
+                    cancel_relight();
                 }
                 output::arguments(format_args!("GPU {name}: lid: {what}\n"));
             }
@@ -660,6 +677,7 @@ impl KmsScanout {
         match client::backlight_set(to) {
             Ok(()) => {
                 self.last_backlight = Some(to);
+                SELECTED_BRIGHTNESS.store(to, Ordering::Release);
                 output::arguments(format_args!(
                     "GPU panel backlight: brightness {what} {from} -> {to} of {max}\n"
                 ));
@@ -797,6 +815,8 @@ impl KmsScanout {
                         ));
                     } else if lit {
                         request_relight();
+                    } else {
+                        cancel_relight();
                     }
                     let (name, _) = self.waiting.swap_remove(index);
                     for (_, fd) in self.waiting.drain(..) {
@@ -928,13 +948,22 @@ pub(crate) fn relight_panel() {
     // the GPU pump hits stela_linux_current()'s ud2.
     match client::backlight_info() {
         Ok((_, max)) => {
+            // A relight restores the level the brightness keys chose, not the
+            // boot's maximum, or the panel would jump bright on every mode set
+            // after a dimming.
+            let selected = SELECTED_BRIGHTNESS.load(Ordering::Acquire);
+            let level = if selected == 0 {
+                max
+            } else {
+                selected.min(max)
+            };
             let _ = client::backlight_power(true);
-            match client::backlight_set(max) {
+            match client::backlight_set(level) {
                 Ok(()) => output::arguments(format_args!(
-                    "GPU panel backlight: re-applied {max} of {max}\n"
+                    "GPU panel backlight: re-applied {level} of {max}\n"
                 )),
                 Err(error) => output::arguments(format_args!(
-                    "GPU panel backlight: re-apply of {max} refused ({error})\n"
+                    "GPU panel backlight: re-apply of {level} refused ({error})\n"
                 )),
             }
         }
@@ -946,11 +975,21 @@ pub(crate) fn relight_panel() {
 
 static RELIGHT: AtomicBool = AtomicBool::new(false);
 
+/// The level [`follow_brightness`](KmsScanout::follow_brightness) last set,
+/// or 0 before any key changes it: a relight restores it, else the maximum.
+static SELECTED_BRIGHTNESS: AtomicU32 = AtomicU32::new(0);
+
 /// Request a backlight re-apply from a DCP call. The `BACKLIGHT_RAW`
 /// operation waits for the GPU service's turn, which a guest's display call
 /// must not: the request is applied on the next GPU pump.
 pub(crate) fn request_relight() {
     RELIGHT.store(true, Ordering::Release);
+}
+
+/// Cancel a queued relight: the display is off, and the request must not
+/// power the panel back on.
+pub(crate) fn cancel_relight() {
+    RELIGHT.store(false, Ordering::Release);
 }
 
 /// Apply a requested backlight re-apply on the GPU pump.

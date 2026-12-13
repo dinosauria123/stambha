@@ -986,6 +986,7 @@ fn describe_host(
             .map(|byte| alloc::format!("{byte:02x}"))
             .collect::<alloc::string::String>(),
     );
+    #[cfg(feature = "nvk")]
     for index in 0..gates {
         if let Some(bytes) = gpu::client::vram_bytes(index as u32) {
             number(alloc::format!("GPU{index}VRAMBytes"), bytes);

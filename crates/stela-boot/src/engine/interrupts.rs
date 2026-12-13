@@ -946,9 +946,12 @@ pub fn fatal(frame: &Frame) -> ! {
     // What the faulting address belongs to, published without locks so the
     // report stays safe when the fault came from inside one of them.
     let place = if frame.vector == 14 { cr2() } else { frame.rip };
+    #[cfg(feature = "nvk")]
     let code = super::gpu::code::fault_allocation(place)
         .map(|(base, end)| alloc::format!("; fault in JIT code [{base:#x},{end:#x})"))
         .unwrap_or_else(|| alloc::string::String::from("; fault not in JIT code"));
+    #[cfg(not(feature = "nvk"))]
+    let code = alloc::string::String::new();
     let heap = super::large_blocks::block_at(place)
         .map(|(base, bytes, site)| {
             alloc::format!("; fault in large heap [{base:#x},+{bytes:#x}) site=image+{site:#x}")
@@ -956,6 +959,7 @@ pub fn fatal(frame: &Frame) -> ! {
         .unwrap_or_else(|| {
             alloc::string::String::from("; fault not in a tracked large heap block")
         });
+    #[cfg(feature = "nvk")]
     let libc = super::gpu::client::fault_allocation(place)
         .map(|(base, bytes, kind)| {
             alloc::format!("; fault in libc alloc {base:#x} +{bytes:#x} ({kind})")
@@ -963,6 +967,8 @@ pub fn fatal(frame: &Frame) -> ! {
         .unwrap_or_else(|| {
             alloc::string::String::from("; fault not in a recorded libc allocation")
         });
+    #[cfg(not(feature = "nvk"))]
+    let libc = alloc::string::String::new();
     // A Linux task check that failed stops on `ud2` after naming itself:
     // the reason leads the line, which the next start's screen shows the
     // start of, and the PC's firmware keeps when this is inside the host

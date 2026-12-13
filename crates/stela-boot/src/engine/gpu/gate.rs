@@ -126,12 +126,22 @@ fn park_on_lock(word: *const core::sync::atomic::AtomicBool) {
     unsafe {
         core::arch::asm!(
             "monitor",
-            "mwait",
             in("rax") word,
             in("ecx") 0u32,
             in("edx") 0u32,
             options(nostack, preserves_flags)
         );
+        // The holder may have released the lock between the failed CAS and
+        // the monitor: MONITOR only wakes on a store after it, so read the
+        // word again and skip the sleep if it is already clear.
+        if (*word).load(Ordering::Acquire) {
+            core::arch::asm!(
+                "mwait",
+                in("eax") 0u32,
+                in("ecx") 0u32,
+                options(nostack, preserves_flags)
+            );
+        }
     }
 }
 
@@ -611,7 +621,6 @@ fn driver_message(text: &str) {
     if let Some(unheld) = SEEN.first_time(text) {
         slice::without_yields(|| {
             output::arguments(format_args!("GPU DRIVER {text}{unheld}\n"));
-            output::flush_log();
             report_peaks();
         });
     }
@@ -1514,7 +1523,7 @@ pub(in crate::engine) fn open_from(first: usize) -> Vec<(usize, String)> {
             .filter_map(|&index| match open_gpu(gpu, index, &bound[index]) {
                 Ok(service) => Some((index, service)),
                 Err(why) => {
-                    if bound[index].stack.draws() {
+                    if bound_draws(&bound[index]) {
                         failed.push((index, why));
                     }
                     None
@@ -1598,8 +1607,7 @@ pub(super) fn metal_choice(
         .map(|(index, bound)| {
             // A Haswell GPU whose own Vulkan driver cannot serve Metal still
             // draws on lavapipe while its kernel driver shows the display.
-            let draws = bound.stack.draws()
-                || stela_drivers::gpu::stack::software_for(u32::from(bound.drm.device)).is_some();
+            let draws = bound_draws(bound);
             stela_drivers::gpu::stack::Candidate {
                 draws,
                 integrated: integrated(index, bound),
@@ -1608,6 +1616,15 @@ pub(super) fn metal_choice(
         })
         .collect();
     stela_drivers::gpu::stack::metal_devices(&candidates)
+}
+
+/// Whether the bound GPU draws for Metal: its own Vulkan driver, or the
+/// software stack it falls back to while its kernel driver shows the
+/// display. The selection's `draws` and the failures a start reports both
+/// take this answer.
+fn bound_draws(bound: &Bound) -> bool {
+    bound.stack.draws()
+        || stela_drivers::gpu::stack::software_for(u32::from(bound.drm.device)).is_some()
 }
 
 /// Whether the bound GPU at `index` is integrated: its kernel driver's

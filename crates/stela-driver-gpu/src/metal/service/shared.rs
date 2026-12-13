@@ -1617,9 +1617,11 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             .with(|jobs| !jobs.queued.is_empty() || jobs.active.is_some() || !jobs.aside.is_empty())
     }
 
-    /// Whether a guest's call waits for a job.
+    /// Whether a guest's call waits for a job now: a parked record whose job
+    /// has completed stays until the guest retries, and names no wait.
     pub fn job_parked(&self) -> bool {
-        self.jobs.with(|jobs| !jobs.parked.is_empty())
+        self.jobs
+            .with(|jobs| jobs.parked.iter().any(|parked| jobs.waits(parked.key)))
     }
 
     /// The longest-waiting call's job, for a report while it runs.

@@ -288,8 +288,11 @@ int stela_libc_file_resize(int fd, uint64_t size)
 	return (int)linux_call(LINUX_FTRUNCATE, fd - STELA_LIBC_FILE_BASE, (long)size, 0, 0, 0, 0);
 }
 
-#define PROT_READ_WRITE 3
-#define PROT_READ_WRITE_EXEC 7
+#define PROT_READ 1
+#define PROT_WRITE 2
+#define PROT_EXEC 4
+#define PROT_READ_WRITE (PROT_READ | PROT_WRITE)
+#define PROT_READ_WRITE_EXEC (PROT_READ | PROT_WRITE | PROT_EXEC)
 #define MAP_SHARED_ 0x01
 #define MAP_PRIVATE_ 0x02
 #define MAP_FIXED_ 0x10
@@ -322,7 +325,7 @@ int stela_libc_code_release(void *address, size_t size)
 
 int stela_libc_code_protect(void *address, size_t size, int executable, int writable)
 {
-	long protection = executable ? (writable ? PROT_READ_WRITE_EXEC : 5) : PROT_READ_WRITE;
+	long protection = PROT_READ | (writable ? PROT_WRITE : 0) | (executable ? PROT_EXEC : 0);
 	return (int)linux_call(LINUX_MPROTECT, (long)address, (long)size, protection, 0, 0, 0);
 }
 

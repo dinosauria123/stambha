@@ -125,7 +125,7 @@ index 5f3067b2a97eac9e7b1a1a30698f3b5bbc3c380a..bc518a0c9806e53e44f3d2bcc27b069c
 +    while (k) digits[n++] = '0' + d[--k];
 +    digits[n++] = '\n';
 +    stela_libc_log(digits, n);
-+    if (ObjBufferSV.size() >= 4) {
++    if (ObjBufferSV.size() >= 64) {
 +      const unsigned char *p =
 +          reinterpret_cast<const unsigned char *>(ObjBufferSV.data());
 +      char h[16]; int m = 0;
@@ -155,8 +155,8 @@ index 5f3067b2a97eac9e7b1a1a30698f3b5bbc3c380a..bc518a0c9806e53e44f3d2bcc27b069c
 +      }
 +      stela_libc_log(hh, j);
 +      /* Dump each section header's offset/size (ELF64: sh_offset +24, sh_size +32). */
-+      const unsigned char *sh = p + 392;
-+      for (unsigned s = 0; s < 8; ++s) {
++      const unsigned char *sh = p + shoff;
++      for (unsigned s = 0; s < shnum && s < 8 && shentsize >= 64 && shoff <= ObjBufferSV.size() && (uint64_t)s * shentsize + 64 <= ObjBufferSV.size() - shoff; ++s) {
 +        uint64_t off = 0, sz = 0;
 +        unsigned info = 0, styp = 0;
 +        for (int b = 0; b < 8; ++b) {
@@ -203,7 +203,7 @@ index 5f3067b2a97eac9e7b1a1a30698f3b5bbc3c380a..bc518a0c9806e53e44f3d2bcc27b069c
 +          shb[sk++] = q == 0 ? '/' : '\n';
 +        }
 +        stela_libc_log(shb, sk);
-+        sh += 64;
++        sh += shentsize;
 +      }
 +    }
 +  }

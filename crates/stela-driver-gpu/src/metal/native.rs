@@ -1317,15 +1317,33 @@ impl NativeBackend {
     fn create_layout(&mut self, family: u32) -> Result<()> {
         let counts = HeapLayout::of(&self.snapshot).counts;
         let bindings = objects::heap_bindings(&counts);
-        let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND
-            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING; 5];
+        // The flags need the matching device features: a driver that reports
+        // none (hasvk on Haswell) takes a plain layout and pool, while the
+        // set updates only where nothing submitted still reads it.
+        let features = &self.snapshot.features;
+        let update_after_bind = features.descriptor_binding_sampled_image_update_after_bind
+            && features.descriptor_binding_storage_image_update_after_bind
+            && features.descriptor_binding_uniform_texel_buffer_update_after_bind
+            && features.descriptor_binding_storage_texel_buffer_update_after_bind
+            && features.descriptor_binding_update_unused_while_pending;
+        let mut binding = vk::DescriptorBindingFlags::empty();
+        if features.descriptor_binding_partially_bound {
+            binding |= vk::DescriptorBindingFlags::PARTIALLY_BOUND;
+        }
+        if update_after_bind {
+            binding |= vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+                | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
+        }
+        let flags = [binding; 5];
         let mut binding_flags =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
-        let info = vk::DescriptorSetLayoutCreateInfo::default()
-            .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
-            .bindings(&bindings)
-            .push_next(&mut binding_flags);
+        let mut info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        if !binding.is_empty() {
+            info = info.push_next(&mut binding_flags);
+        }
+        if update_after_bind {
+            info = info.flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL);
+        }
         // SAFETY: the device is valid; the create info outlives the call.
         self.heap.layout =
             unsafe { self.device.create_descriptor_set_layout(&info, None) }.map_err(failure)?;
@@ -1336,10 +1354,12 @@ impl NativeBackend {
                 descriptor_count: binding.descriptor_count,
             })
             .collect();
-        let info = vk::DescriptorPoolCreateInfo::default()
-            .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+        let mut info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(1)
             .pool_sizes(&sizes);
+        if update_after_bind {
+            info = info.flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND);
+        }
         // SAFETY: as above.
         self.heap.pool =
             unsafe { self.device.create_descriptor_pool(&info, None) }.map_err(failure)?;
@@ -3963,6 +3983,11 @@ impl Backend for NativeBackend {
     /// The address of a byte-long buffer bound at the allocation's start,
     /// made and destroyed at once: no driver call reaches the kernel.
     fn memory_address(&mut self, memory: Memory) -> Option<u64> {
+        // The query is invalid usage unless the device enabled the feature;
+        // the address only names a fault, so a device without it keeps none.
+        if !self.snapshot.features.buffer_device_address {
+            return None;
+        }
         let resolved = self.memories.resolve(memory)?;
         if resolved.size.is_some() || self.image_dedicated.contains(&raw(resolved.memory)) {
             return None;
@@ -4162,6 +4187,7 @@ impl NativeBackend {
         if !info
             .usage
             .contains(super::vulkan::BufferUsage::SHADER_DEVICE_ADDRESS)
+            || !self.snapshot.features.buffer_device_address
         {
             return 0;
         }
