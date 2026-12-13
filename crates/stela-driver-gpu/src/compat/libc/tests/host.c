@@ -104,6 +104,12 @@ int stela_libc_intel_ccs(void)
 	return 0;
 }
 
+/* The boot's default: bring-up diagnostics off. */
+int stela_libc_stela_trace(void)
+{
+	return 0;
+}
+
 /* One host processor: a thread runs through at its start. */
 int stela_libc_thread_start(void (*body)(void *), void *argument, unsigned int core)
 {

@@ -568,6 +568,18 @@ fn intel_ccs_round_trips_and_is_off_unless_written() {
 }
 
 #[test]
+fn stela_trace_round_trips_and_is_off_unless_written() {
+    let plain = round_trip("--system");
+    assert!(!plain.stela_trace);
+    assert!(!plain.to_string().contains(STELA_TRACE));
+    let kept = round_trip(&format!("--system {STELA_TRACE}"));
+    assert!(kept.stela_trace);
+    assert!(kept.to_string().contains(STELA_TRACE));
+    assert!(stela_trace_line(false).contains(STELA_TRACE));
+    assert!(stela_trace_line(true).contains(STELA_TRACE));
+}
+
+#[test]
 fn maintenance_writes_require_an_explicit_preboot_selection() {
     let ordinary = round_trip(&format!("--system --preboot {DISK}"));
     assert!(!ordinary.maintenance_write);

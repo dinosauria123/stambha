@@ -3920,6 +3920,11 @@ fn start_devices(
                     "{}\n",
                     stela_boot_core::options::intel_ccs_line(options.intel_ccs)
                 ));
+                gpu::client::keep_stela_trace(options.stela_trace);
+                output::arguments(format_args!(
+                    "{}\n",
+                    stela_boot_core::options::stela_trace_line(options.stela_trace)
+                ));
             }
             if options.boots_macos()
                 && let Ok(work) = work

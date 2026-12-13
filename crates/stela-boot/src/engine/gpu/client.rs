@@ -2316,6 +2316,25 @@ extern "C" fn stela_libc_intel_ccs() -> c_int {
     c_int::from(INTEL_CCS.load(Ordering::Relaxed))
 }
 
+/// Whether the hasvk/ELK bring-up diagnostics are logged (`--stela-trace`);
+/// off by default, as `compat/libc/libc.c`'s STELA_TRACE says. The boot
+/// target has no environment, so Mesa's `getenv("STELA_TRACE")` is answered
+/// from this flag instead.
+static STELA_TRACE: AtomicBool = AtomicBool::new(false);
+
+/// Turns the hasvk/ELK bring-up diagnostics on for the Vulkan devices
+/// opened after it. Only a build with Intel's driver (feature `intel`)
+/// sets it.
+#[cfg(feature = "intel")]
+pub(in crate::engine) fn keep_stela_trace(on: bool) {
+    STELA_TRACE.store(on, Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn stela_libc_stela_trace() -> c_int {
+    c_int::from(STELA_TRACE.load(Ordering::Relaxed))
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn stela_libc_core() -> c_uint {
     match installed().and_then(current_thread) {

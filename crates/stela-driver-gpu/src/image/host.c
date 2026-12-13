@@ -181,6 +181,12 @@ int stela_libc_intel_ccs(void)
 	return 0;
 }
 
+/* Diagnostics off, as the boot's default. */
+int stela_libc_stela_trace(void)
+{
+	return 0;
+}
+
 struct thread_start {
 	void (*body)(void *);
 	void *argument;

@@ -173,6 +173,10 @@ int atexit(void (*function)(void))
 static int nvk_system_memory;
 
 void stela_nvk_place_in_system_memory(void);
+/* Nonzero when the boot turns the hasvk/ELK bring-up diagnostics on
+ * (`--stela-trace`); declared here rather than in stela/host.h so the
+ * header stays out of this change. */
+int stela_libc_stela_trace(void);
 void stela_nvk_place_in_system_memory(void)
 {
 	__atomic_store_n(&nvk_system_memory, 1, __ATOMIC_RELEASE);
@@ -208,6 +212,13 @@ char *getenv(const char *name)
 		return stela_libc_intel_ccs() ? NULL : (char *)"noccs";
 	if (name && !strcmp(name, "ANV_SYS_MEM_LIMIT"))
 		return (char *)"100";
+	/* The hasvk/ELK bring-up diagnostics are gated on STELA_TRACE, which
+	 * this environment cannot set (setenv above always fails): the boot
+	 * flag `--stela-trace` is the only switch, answered here. Hosted
+	 * builds linking a real libc read the variable from the environment
+	 * as usual. */
+	if (name && !strcmp(name, "STELA_TRACE") && stela_libc_stela_trace())
+		return (char *)"1";
 	return NULL;
 }
 

@@ -406,6 +406,24 @@ pub const fn intel_ccs_line(on: bool) -> &'static str {
     }
 }
 
+/// Turns on the hasvk/ELK bring-up diagnostics (`STELA_TRACE=1` for Mesa;
+/// `--stela-trace`). The boot target has no environment for Mesa's
+/// `getenv` to read, so the compat libc answers `STELA_TRACE` from this
+/// flag instead; without it every diagnostic gate stays off and the boot
+/// log carries none of the hasvk/ELK lines the bring-up relies on. A
+/// hand-written opt-in setup never writes, so the options revision stays.
+pub const STELA_TRACE: &str = "--stela-trace";
+
+/// The boot log's line of what [`STELA_TRACE`] chose.
+pub const fn stela_trace_line(on: bool) -> &'static str {
+    if on {
+        "GPU STELA TRACE on (--stela-trace): hasvk/ELK bring-up diagnostics are logged"
+    } else {
+        "GPU STELA TRACE off: hasvk/ELK bring-up diagnostics are silent; \
+         --stela-trace on the startup choice's line turns them on"
+    }
+}
+
 /// `--gpu-aspm`'s value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum GpuAspm {
@@ -750,6 +768,8 @@ pub struct System {
     pub gpu_strict_families: bool,
     /// Keep Intel's CCS compression on ([`INTEL_CCS`]).
     pub intel_ccs: bool,
+    /// Log the hasvk/ELK bring-up diagnostics ([`STELA_TRACE`]).
+    pub stela_trace: bool,
     /// The NVRAM boot volume the loader chose (`--boot-volume`), naming the
     /// Preboot disk's container and volume group.
     pub boot_volume: Option<BootVolume>,
@@ -1074,6 +1094,7 @@ impl Default for System {
             scanout_mirror: false,
             gpu_strict_families: false,
             intel_ccs: false,
+            stela_trace: false,
             boot_command: None,
             upgrade: false,
             recovery: None,
@@ -1734,6 +1755,7 @@ impl fmt::Display for System {
         line.flag(SCANOUT_MIRROR, self.scanout_mirror)?;
         line.flag(GPU_STRICT_FAMILIES, self.gpu_strict_families)?;
         line.flag(INTEL_CCS, self.intel_ccs)?;
+        line.flag(STELA_TRACE, self.stela_trace)?;
         line.flag(boot_selection::UPGRADE_OPTION, self.upgrade)?;
         line.flag(
             boot_selection::PAIRED_RECOVERY_OPTION,
