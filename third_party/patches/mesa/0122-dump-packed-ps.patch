@@ -33,10 +33,10 @@ index 20365321949f2b24a56eaa96d77b99c098d6fe31..70f71abd321ffc2c727d262605a7b920
                      " size=0x%x cap=0x%" PRIx64 "\n", batch_dumped,
                      (*bo)->bo->offset, nbytes, (*bo)->bo->size);
 diff --git a/src/intel/vulkan_hasvk/genX_pipeline.c b/src/intel/vulkan_hasvk/genX_pipeline.c
-index 5cd1f57cd3d76e2360909fb62afcb229a25c01ae..8842715ad0edcda140b4113fd89923b79ec7e78d 100644
+index eeefc3622a4b416f3c92a2c0e41c30b5ec11ba92..7e6038b8b0f62ed3f15e86b4900f786246fbd382 100644
 --- a/src/intel/vulkan_hasvk/genX_pipeline.c
 +++ b/src/intel/vulkan_hasvk/genX_pipeline.c
-@@ -1696,6 +1696,14 @@ emit_3dstate_ps(struct anv_graphics_pipeline *pipeline,
+@@ -1697,6 +1697,14 @@ emit_3dstate_ps(struct anv_graphics_pipeline *pipeline,
     }
  #endif
  
@@ -51,7 +51,7 @@ index 5cd1f57cd3d76e2360909fb62afcb229a25c01ae..8842715ad0edcda140b4113fd89923b7
     anv_batch_emit(&pipeline->base.batch, GENX(3DSTATE_PS), ps) {
        intel_set_ps_dispatch_state(&ps, devinfo, fs_prog_data,
                                    ms != NULL ? ms->rasterization_samples : 1,
-@@ -1767,6 +1775,13 @@ emit_3dstate_ps(struct anv_graphics_pipeline *pipeline,
+@@ -1769,6 +1777,13 @@ emit_3dstate_ps(struct anv_graphics_pipeline *pipeline,
                     fs_prog_data->prog_offset_16);
        }
     }

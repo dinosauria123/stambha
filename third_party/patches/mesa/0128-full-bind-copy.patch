@@ -4,15 +4,15 @@ Date: Fri, 11 Dec 2026 05:24:59 +0000
 Subject: [PATCH] hasvk/stela: full bind copy dump and WM dispatch log
 
 ---
- src/intel/vulkan_hasvk/anv_batch_chain.c | 41 +++++++-----------------
- src/intel/vulkan_hasvk/gfx7_cmd_buffer.c | 14 ++++++++
- 2 files changed, 25 insertions(+), 30 deletions(-)
+ src/intel/vulkan_hasvk/anv_batch_chain.c | 40 +++++++-----------------
+ src/intel/vulkan_hasvk/gfx7_cmd_buffer.c | 14 +++++++++
+ 2 files changed, 25 insertions(+), 29 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index b444547a0e2f9af134756dfbd2c7632de68466ff..bac04ebabd88e823cd230ca5ecac78ef5341dc26 100644
+index 1d6e75c2f4882f523f25e26aa00d4176cf339f5d..a6a756915874c8f1dd9f4d69c5d5321d9d1ad484 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
-@@ -352,42 +352,23 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+@@ -352,39 +352,21 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
                           copy_dst[i+3], copy_dst[i+4], copy_dst[i+5],
                           copy_dst[i+6]);
              }
@@ -23,7 +23,8 @@ index b444547a0e2f9af134756dfbd2c7632de68466ff..bac04ebabd88e823cd230ca5ecac78ef
 +             * every state block can be inspected. */
              if (src[i + 1] == 0x00080000) {
                 static int states_logged;
-                if (p_atomic_fetch_add(&states_logged, 1) == 0) {
+                if (debug_get_bool_option("STELA_TRACE", false) &&
+                    p_atomic_fetch_add(&states_logged, 1) == 0) {
 -                  for (uint32_t j = 0; j < nsrc; j++) {
 -                     uint32_t hv = copy_dst[j];
 -                     if ((hv >> 29) != 3 || ((hv >> 24) & 0x7) != 0)
@@ -62,10 +63,6 @@ index b444547a0e2f9af134756dfbd2c7632de68466ff..bac04ebabd88e823cd230ca5ecac78ef
                    }
                 }
              }
--            }
-             break;
-          }
-       }
 diff --git a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c b/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
 index ef653ab9f24b01e4841b8a7b0bf7cba7bb63a618..736854f63d3324812ada86815e07fc5178820237 100644
 --- a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c

@@ -8,7 +8,7 @@ Subject: [PATCH] hasvk/stela: decouple BINDSTATE gate from EMITBATCH counter
  1 file changed, 2 insertions(+), 2 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index 5e501426e79595d3e881e4d40da520785fb36ee6..7032035d4e6133dd7d164b2eec4e4254c7d12a7b 100644
+index ca1f4ae7a080d7fa7a00289cf5a84543568ff353..94ff5b2f54c5d5898d81c546d67a9f6d1e6b557d 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
 @@ -338,7 +338,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
@@ -20,7 +20,7 @@ index 5e501426e79595d3e881e4d40da520785fb36ee6..7032035d4e6133dd7d164b2eec4e4254
           uint32_t v = src[i];
           if ((v >> 29) == 3 && ((v >> 24) & 0x7) == 0 &&
               ((v >> 16) & 0xff) == 32 && (v & 0xff) == 6) {
-@@ -376,7 +376,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+@@ -377,7 +377,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
                          if (show > 14)
                             show = 14;
                          memcpy(buf, &copy_dst[j], show * 4);

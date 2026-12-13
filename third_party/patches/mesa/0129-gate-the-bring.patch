@@ -176,7 +176,7 @@ index 20701b372faa9e29c15d6e9e480b7a51f04c2166..206f2ebd72406064292c8cd63fe5a55a
                   (unsigned) alloc_flags);
     }
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index bac04ebabd88e823cd230ca5ecac78ef5341dc26..79982c82b085b2332affe8de7e3782fe3bf89476 100644
+index a6a756915874c8f1dd9f4d69c5d5321d9d1ad484..dce6ce52f1165fd34d35b24f7113e2b302efc605 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
 @@ -343,7 +343,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
@@ -188,16 +188,16 @@ index bac04ebabd88e823cd230ca5ecac78ef5341dc26..79982c82b085b2332affe8de7e3782fe
                           "%08x %08x %08x | dst: %08x %08x %08x %08x "
                           "%08x %08x %08x", i * 4,
                           src[i], src[i+1], src[i+2], src[i+3], src[i+4],
-@@ -359,7 +359,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
-                static int states_logged;
-                if (p_atomic_fetch_add(&states_logged, 1) == 0) {
+@@ -360,7 +360,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+                if (debug_get_bool_option("STELA_TRACE", false) &&
+                    p_atomic_fetch_add(&states_logged, 1) == 0) {
                    uint32_t nd = nsrc < 512 ? nsrc : 512;
 -                  mesa_logw("STELA BINDSTATE (v17): copy %u dwords", nd);
 +                  STELA_TRACE_LOG("STELA BINDSTATE (v17): copy %u dwords", nd);
                    for (uint32_t j = 0; j + 8 <= nd; j += 8) {
                       mesa_logw("BS %05x: %08x %08x %08x %08x "
                                 "%08x %08x %08x %08x", j * 4,
-@@ -1610,7 +1610,7 @@ relocate_cmd_buffer(struct anv_cmd_buffer *cmd_buffer,
+@@ -1612,7 +1612,7 @@ relocate_cmd_buffer(struct anv_cmd_buffer *cmd_buffer,
                     ((v >> 16) & 0xff) == 32 && (v & 0xff) == 6 &&
                     dws[i + 1] != 0) {
                    if (p_atomic_fetch_add(&reloc_logged, 1) == 0)
@@ -206,7 +206,7 @@ index bac04ebabd88e823cd230ca5ecac78ef5341dc26..79982c82b085b2332affe8de7e3782fe
                                 " at=%u: %08x %08x %08x %08x %08x %08x %08x",
                                 (*bbo)->bo->offset, i * 4,
                                 dws[i], dws[i+1], dws[i+2], dws[i+3],
-@@ -2244,7 +2244,7 @@ anv_queue_exec_locked(struct anv_queue *queue,
+@@ -2246,7 +2246,7 @@ anv_queue_exec_locked(struct anv_queue *queue,
        if (batch_dumped < 1 && cmd_buffer_count &&
            execbuf.execbuf.batch_len > 0x2000) {
           batch_dumped++;
@@ -215,7 +215,7 @@ index bac04ebabd88e823cd230ca5ecac78ef5341dc26..79982c82b085b2332affe8de7e3782fe
                   batch_dumped, execbuf.execbuf.batch_len);
           for (uint32_t i = 0; i < cmd_buffer_count; i++) {
              struct anv_batch_bo **bo =
-@@ -2253,7 +2253,7 @@ anv_queue_exec_locked(struct anv_queue *queue,
+@@ -2255,7 +2255,7 @@ anv_queue_exec_locked(struct anv_queue *queue,
              uint32_t nbytes = (*bo)->bo->size;
              if (nbytes > 0x1000)
                 nbytes = 0x1000;
@@ -224,7 +224,7 @@ index bac04ebabd88e823cd230ca5ecac78ef5341dc26..79982c82b085b2332affe8de7e3782fe
                      " size=0x%x cap=0x%" PRIx64 "\n", batch_dumped,
                      (*bo)->bo->offset, nbytes, (*bo)->bo->size);
              for (uint32_t off = 0; off + 32 <= nbytes; off += 32) {
-@@ -2265,7 +2265,7 @@ anv_queue_exec_locked(struct anv_queue *queue,
+@@ -2267,7 +2267,7 @@ anv_queue_exec_locked(struct anv_queue *queue,
                         dws[off / 4 + 7]);
              }
           }
@@ -233,7 +233,7 @@ index bac04ebabd88e823cd230ca5ecac78ef5341dc26..79982c82b085b2332affe8de7e3782fe
        }
     }
  
-@@ -2548,9 +2548,9 @@ anv_queue_submit_simple_batch(struct anv_queue *queue,
+@@ -2550,9 +2550,9 @@ anv_queue_submit_simple_batch(struct anv_queue *queue,
     /* Stela: a hasvk device init batch is waited for with a bound, so a GPU
      * that never signals it fails the device with a line instead of freezing
      * the boot. Five seconds is far past any init batch. */
@@ -497,11 +497,11 @@ index 966223e509106913031ddbee18a3620ad3b877f8..45e8de0f8c4860af00d317b440c3bed2
  
  #define NSEC_PER_SEC 1000000000ull
 diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
-index 3d0a9f3bf2b6048c05a82bda6572c095688190e1..be22febb54e17c18b99e430d1a8db719ed0f40cf 100644
+index 40ef1b7ab0537870b37fd4f83ebd4ca6fbf714e4..4a087b2526c76814c048591b24edd4b3018e9791 100644
 --- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 +++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
-@@ -189,7 +189,7 @@ genX(cmd_buffer_emit_state_base_address)(struct anv_cmd_buffer *cmd_buffer)
-       if (p_atomic_fetch_add(&sba_logged, 1) == 0) {
+@@ -190,7 +190,7 @@ genX(cmd_buffer_emit_state_base_address)(struct anv_cmd_buffer *cmd_buffer)
+           p_atomic_fetch_add(&sba_logged, 1) == 0) {
           const uint32_t *dws = (const uint32_t *)(
              (const char *)cmd_buffer->batch.start + sba_off);
 -         mesa_logw("STELA SBA (v14): %08x %08x %08x %08x %08x "
@@ -509,38 +509,38 @@ index 3d0a9f3bf2b6048c05a82bda6572c095688190e1..be22febb54e17c18b99e430d1a8db719
                     "%08x %08x %08x %08x %08x",
                     dws[0], dws[1], dws[2], dws[3], dws[4],
                     dws[5], dws[6], dws[7], dws[8], dws[9]);
-@@ -2475,7 +2475,7 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
-    if (shader->stage == MESA_SHADER_FRAGMENT && map->surface_count > 3) {
+@@ -2477,7 +2477,7 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
        static int bt_logged;
-       if (p_atomic_fetch_add(&bt_logged, 1) < 3) {
+       if (debug_get_bool_option("STELA_TRACE", false) &&
+           p_atomic_fetch_add(&bt_logged, 1) < 3) {
 -         mesa_logw("STELA BTHEAD (v7): count=%u bt0=0x%x bt1=0x%x "
 +         STELA_TRACE_LOG("STELA BTHEAD (v7): count=%u bt0=0x%x bt1=0x%x "
                     "set0=%u idx0=%u set1=%u idx1=%u",
                     map->surface_count, bt_map[0], bt_map[1],
                     map->surface_to_descriptor[0].set,
 diff --git a/src/intel/vulkan_hasvk/genX_pipeline.c b/src/intel/vulkan_hasvk/genX_pipeline.c
-index 8842715ad0edcda140b4113fd89923b79ec7e78d..6bf79e677700f7218d476ae258dbbbd07ab189f9 100644
+index 7e6038b8b0f62ed3f15e86b4900f786246fbd382..b9ac92370da7d97551cb40f0d41b52722e423f93 100644
 --- a/src/intel/vulkan_hasvk/genX_pipeline.c
 +++ b/src/intel/vulkan_hasvk/genX_pipeline.c
-@@ -1603,7 +1603,7 @@ emit_3dstate_wm(struct anv_graphics_pipeline *pipeline,
-          elk_fs_prog_data_barycentric_modes(fs_prog_data, 0);
+@@ -1604,7 +1604,7 @@ emit_3dstate_wm(struct anv_graphics_pipeline *pipeline,
  
-       if (fs_prog_data->num_varying_inputs > 0) {
+       if (debug_get_bool_option("STELA_TRACE", false) &&
+           fs_prog_data->num_varying_inputs > 0) {
 -         mesa_logw("STELA WMSTATE (v7): barymode=%u early=%u varying=%u",
 +         STELA_TRACE_LOG("STELA WMSTATE (v7): barymode=%u early=%u varying=%u",
                     wm.BarycentricInterpolationMode,
                     wm.EarlyDepthStencilControl,
                     fs_prog_data->num_varying_inputs);
-@@ -1757,7 +1757,7 @@ emit_3dstate_ps(struct anv_graphics_pipeline *pipeline,
-          get_scratch_address(&pipeline->base, MESA_SHADER_FRAGMENT, fs_bin);
+@@ -1759,7 +1759,7 @@ emit_3dstate_ps(struct anv_graphics_pipeline *pipeline,
  
-       if (fs_prog_data->num_varying_inputs > 0) {
+       if (debug_get_bool_option("STELA_TRACE", false) &&
+           fs_prog_data->num_varying_inputs > 0) {
 -         mesa_logw("STELA PSSTATE (v7): ksp0=0x%" PRIx64 " ksp1=0x%" PRIx64
 +         STELA_TRACE_LOG("STELA PSSTATE (v7): ksp0=0x%" PRIx64 " ksp1=0x%" PRIx64
                     " ksp2=0x%" PRIx64 " disp8=%u disp16=%u attr=%u "
                     "btcount=%u samp=%u grf0=%u grf1=%u grf2=%u kspoff16=%u",
                     ps.KernelStartPointer0, ps.KernelStartPointer1,
-@@ -1779,7 +1779,7 @@ emit_3dstate_ps(struct anv_graphics_pipeline *pipeline,
+@@ -1781,7 +1781,7 @@ emit_3dstate_ps(struct anv_graphics_pipeline *pipeline,
     if (ps_pack_off >= 0) {
        const uint32_t *dws = (const uint32_t *)(
           (const char *)pipeline->base.batch.start + ps_pack_off);

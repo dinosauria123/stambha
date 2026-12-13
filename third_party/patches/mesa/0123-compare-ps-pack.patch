@@ -8,7 +8,7 @@ Subject: [PATCH] hasvk/stela: compare PS pack source vs copy at bind
  1 file changed, 31 insertions(+), 1 deletion(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index 70f71abd321ffc2c727d262605a7b920df6d1a72..4895c156fdf462646a5e2fc04ccacb6516742940 100644
+index 70f71abd321ffc2c727d262605a7b920df6d1a72..976881581692d4f6f35082d998e2691574b454fa 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
 @@ -311,6 +311,7 @@ void
@@ -30,7 +30,7 @@ index 70f71abd321ffc2c727d262605a7b920df6d1a72..4895c156fdf462646a5e2fc04ccacb65
 +    * source pipeline batch vs the copy just made (boots 297/299:
 +    * cmd-batch PS immediates read zero although the pack at
 +    * creation is correct). */
-+   {
++   if (debug_get_bool_option("STELA_TRACE", false)) {
 +      static int emitbatch_logged;
 +      const uint32_t *src = (const uint32_t *)other->start;
 +      uint32_t nsrc = size / 4;

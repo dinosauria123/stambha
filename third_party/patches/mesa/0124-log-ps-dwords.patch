@@ -4,14 +4,14 @@ Date: Fri, 11 Dec 2026 03:25:55 +0000
 Subject: [PATCH] hasvk/stela: log PS dwords after reloc patching
 
 ---
- src/intel/vulkan_hasvk/anv_batch_chain.c | 30 ++++++++++++++++++++++++
- 1 file changed, 30 insertions(+)
+ src/intel/vulkan_hasvk/anv_batch_chain.c | 31 ++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
 
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index 4895c156fdf462646a5e2fc04ccacb6516742940..e0d2b4a3260914dd2fb33a1b35772834121f9bc3 100644
+index 976881581692d4f6f35082d998e2691574b454fa..1c92d5479cf4149e11b0234bfa8d59f4116491c7 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
-@@ -1577,6 +1577,36 @@ relocate_cmd_buffer(struct anv_cmd_buffer *cmd_buffer,
+@@ -1577,6 +1577,37 @@ relocate_cmd_buffer(struct anv_cmd_buffer *cmd_buffer,
                             &(*bbo)->relocs, (*bbo)->bo, false);
     }
  
@@ -19,10 +19,11 @@ index 4895c156fdf462646a5e2fc04ccacb6516742940..e0d2b4a3260914dd2fb33a1b35772834
 +    * 3DSTATE_PS/BTP_PS dwords found in this submit's batch BOs, once. */
 +   {
 +      static int reloc_logged;
-+      if (p_atomic_read(&reloc_logged) == 0) {
++      if (debug_get_bool_option("STELA_TRACE", false) &&
++          p_atomic_read(&reloc_logged) == 0) {
 +         u_vector_foreach(bbo, &cmd_buffer->seen_bbos) {
 +            const uint32_t *dws = (const uint32_t *)(*bbo)->bo->map;
-+            uint32_t n = (*bbo)->bo->size / 4;
++            uint32_t n = (*bbo)->length / 4;
 +            static const char *names[] = { "?", "?", "?", "?" };
 +            (void)names;
 +            for (uint32_t i = 0; i + 6 < n; i++) {

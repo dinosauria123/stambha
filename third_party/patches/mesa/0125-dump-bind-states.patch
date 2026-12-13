@@ -5,11 +5,11 @@ Subject: [PATCH] hasvk/stela: dump bind states and state base address
 
 ---
  src/intel/vulkan_hasvk/anv_batch_chain.c | 36 ++++++++++++++++++++++++
- src/intel/vulkan_hasvk/genX_cmd_buffer.c | 18 ++++++++++++
- 2 files changed, 54 insertions(+)
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c | 19 +++++++++++++
+ 2 files changed, 55 insertions(+)
 
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index e0d2b4a3260914dd2fb33a1b35772834121f9bc3..5e501426e79595d3e881e4d40da520785fb36ee6 100644
+index 1c92d5479cf4149e11b0234bfa8d59f4116491c7..ca1f4ae7a080d7fa7a00289cf5a84543568ff353 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
 @@ -352,6 +352,42 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
@@ -20,7 +20,8 @@ index e0d2b4a3260914dd2fb33a1b35772834121f9bc3..5e501426e79595d3e881e4d40da52078
 +             * the WM/CLIP/SF/SBE/BTP blocks from the copy. */
 +            if (((src[i + 2] >> 18) & 0xff) == 3) {
 +               static int states_logged;
-+               if (p_atomic_fetch_add(&states_logged, 1) == 0) {
++               if (debug_get_bool_option("STELA_TRACE", false) &&
++                   p_atomic_fetch_add(&states_logged, 1) == 0) {
 +                  for (uint32_t j = 0; j < nsrc; j++) {
 +                     uint32_t hv = copy_dst[j];
 +                     if ((hv >> 29) != 3 || ((hv >> 24) & 0x7) != 0)
@@ -51,12 +52,11 @@ index e0d2b4a3260914dd2fb33a1b35772834121f9bc3..5e501426e79595d3e881e4d40da52078
 +                  }
 +               }
 +            }
-+            }
              break;
           }
        }
 diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
-index 91490efac3fa7eef33de11eaa9c41a1baccb8f6e..3d0a9f3bf2b6048c05a82bda6572c095688190e1 100644
+index 91b5fc9e9fea0cc8f98c3d2c94e553a927667235..40ef1b7ab0537870b37fd4f83ebd4ca6fbf714e4 100644
 --- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 +++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 @@ -111,6 +111,11 @@ genX(cmd_buffer_emit_state_base_address)(struct anv_cmd_buffer *cmd_buffer)
@@ -71,14 +71,15 @@ index 91490efac3fa7eef33de11eaa9c41a1baccb8f6e..3d0a9f3bf2b6048c05a82bda6572c095
     anv_batch_emit(&cmd_buffer->batch, GENX(STATE_BASE_ADDRESS), sba) {
        sba.GeneralStateBaseAddress = (struct anv_address) { NULL, 0 };
        sba.GeneralStateMOCS = mocs;
-@@ -178,6 +183,19 @@ genX(cmd_buffer_emit_state_base_address)(struct anv_cmd_buffer *cmd_buffer)
+@@ -178,6 +183,20 @@ genX(cmd_buffer_emit_state_base_address)(struct anv_cmd_buffer *cmd_buffer)
  #  endif
     }
  
 +   /* Stela diagnostic (v14): log STATE_BASE_ADDRESS dwords once. */
 +   {
 +      static int sba_logged;
-+      if (p_atomic_fetch_add(&sba_logged, 1) == 0) {
++      if (debug_get_bool_option("STELA_TRACE", false) &&
++          p_atomic_fetch_add(&sba_logged, 1) == 0) {
 +         const uint32_t *dws = (const uint32_t *)(
 +            (const char *)cmd_buffer->batch.start + sba_off);
 +         mesa_logw("STELA SBA (v14): %08x %08x %08x %08x %08x "

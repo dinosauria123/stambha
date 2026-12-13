@@ -49,7 +49,7 @@ index 0621f8fa4310208d6cc351afbcd5f791d5e7ccb9..9bf30ef2d95213a31b3f44950d6b4a08
        }
     }
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index 7032035d4e6133dd7d164b2eec4e4254c7d12a7b..b444547a0e2f9af134756dfbd2c7632de68466ff 100644
+index 94ff5b2f54c5d5898d81c546d67a9f6d1e6b557d..1d6e75c2f4882f523f25e26aa00d4176cf339f5d 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
 @@ -352,9 +352,9 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
@@ -63,9 +63,9 @@ index 7032035d4e6133dd7d164b2eec4e4254c7d12a7b..b444547a0e2f9af134756dfbd2c7632d
 +             * also dump the WM/CLIP/SF/SBE/BTP blocks from the copy. */
 +            if (src[i + 1] == 0x00080000) {
                 static int states_logged;
-                if (p_atomic_fetch_add(&states_logged, 1) == 0) {
-                   for (uint32_t j = 0; j < nsrc; j++) {
-@@ -376,7 +376,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
+                if (debug_get_bool_option("STELA_TRACE", false) &&
+                    p_atomic_fetch_add(&states_logged, 1) == 0) {
+@@ -377,7 +377,7 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
                          if (show > 14)
                             show = 14;
                          memcpy(buf, &copy_dst[j], show * 4);
