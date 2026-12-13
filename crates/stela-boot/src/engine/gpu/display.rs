@@ -57,10 +57,12 @@ pub(in crate::engine) struct GpuScanout {
     /// The two-plane IOSurfaces the last frame's layers named, whose working
     /// images later probes read.
     surfaces: Vec<u32>,
-    /// The surface whose working image the next probe reads, and the texture
-    /// over it; both are tried in turn.
+    /// The surface whose working image the next probe reads, and each
+    /// surface's texture cursor over it: surfaces and (per surface) textures
+    /// are tried in turn, independently, so every working texture of every
+    /// known surface is probed in rotation.
     next_surface: usize,
-    next_texture: usize,
+    next_textures: Vec<(u32, usize)>,
     /// TSC ticks before the first probe; zero starts at once. Set to hold
     /// probes back while a long shader compile runs.
     start_after: u64,
@@ -151,6 +153,8 @@ impl GpuScanout {
         if self.surfaces.is_empty() {
             return Err("no two-plane surface is known");
         }
+        self.next_textures
+            .retain(|(surface, _)| self.surfaces.contains(surface));
         let mut last = None;
         // Try every surface and every texture over it in turn: WindowServer
         // may render into one while the last encode names another.
@@ -170,9 +174,19 @@ impl GpuScanout {
             let chosen = if candidates.is_empty() {
                 None
             } else {
-                let at = self.next_texture % candidates.len();
-                self.next_texture = self.next_texture.wrapping_add(1);
-                Some(candidates[at])
+                // This surface's own cursor: a global one would advance in
+                // lockstep with the surface rotation and only ever pair a
+                // surface with the same texture index.
+                let entry = self
+                    .next_textures
+                    .iter_mut()
+                    .find(|(known, _)| *known == surface);
+                let cursor = entry.as_ref().map_or(0, |(_, cursor)| *cursor);
+                match entry {
+                    Some(entry) => entry.1 = cursor.wrapping_add(1),
+                    None => self.next_textures.push((surface, cursor.wrapping_add(1))),
+                }
+                Some(candidates[cursor % candidates.len()])
             };
             let started = match chosen {
                 Some(texture) => self.service.begin_display_read_back_of(0, surface, texture),
@@ -298,7 +312,7 @@ pub(in crate::engine) fn compose_framebuffer(
             pending: None,
             surfaces: surfaces.clone(),
             next_surface: 0,
-            next_texture: 0,
+            next_textures: Vec::new(),
             start_after: 0,
             pending_age: 0,
         });

@@ -1641,7 +1641,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                 .or_else(|| jobs.aside.iter().find(|active| active.key == parked.key));
             Some(JobStall {
                 operation: parked.operation,
-                waited: now.wrapping_sub(parked.at),
+                waited: now.saturating_sub(parked.at),
                 ticks: selected.map_or(0, |active| active.ticks),
                 slices: selected.map_or(0, |active| active.slices),
                 running: jobs.running == Some(parked.key),
