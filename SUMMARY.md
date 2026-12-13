@@ -181,7 +181,8 @@ Three separate problems remain, in the order they block each other.
   `stela_version` in `EFI/stela/setup.json` to the first 16 hex digits of its
   SHA-256. `stela.cfg` and `setup.json` live on the USB stick and are not in
   the repository, so they cannot be checked from the tree.
-- Diagnostics: `./target/release/stambha log <boot.log> -o <out> -y --dry-run`.
+- Diagnostics: `./target/release/stambha log <boot.log> -o <out> -y`
+  (`-o` overwrites its target; `log` has no dry run).
   The log is a 16 MiB ring; find `BOOT LOG FILE ... boot=N`.
   `--stop-on-crash` shortens cycles. Stable loaders are kept as
   `target/BOOTX64.EFI.<sha16>.bak`.
