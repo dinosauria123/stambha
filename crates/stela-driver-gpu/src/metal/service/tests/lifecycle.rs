@@ -143,6 +143,7 @@ fn shared_quiesce_uses_the_serialized_service_stack() {
             },
             report: |_| {},
             trace: |_| {},
+            trace_enabled: false,
             note: |_| {},
             ticks: || 0,
             served: |_| {},
@@ -351,6 +352,7 @@ fn connections_report_why_the_lost_device_did_not_reopen() {
                 }
             },
             trace: |_| {},
+            trace_enabled: false,
             note: |_| {},
             ticks: || 0,
             served: |_| {},

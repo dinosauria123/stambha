@@ -54,6 +54,7 @@ const fn host(served: fn(Served)) -> ServiceHost {
         run: |_, call| call(),
         report: |_| {},
         trace: |_| {},
+        trace_enabled: false,
         note: |_| {},
         ticks,
         served,

@@ -486,14 +486,16 @@ unsafe fn with_interrupts<R>(body: impl FnOnce() -> R) -> R {
 /// lost device's fault dump is logged as it comes, as `GPU FAULT` lines:
 /// the service bounds it, and each of its lines says something new; its
 /// opening is followed by the kernel's lines of the fault.
+/// The service traces every call and pipeline step. At WindowServer's
+/// rate that is thousands of lines a second; the boot log thins them and
+/// the formatting slows the very work the guest waits on. The timing
+/// (`GPU SLOW`/`GPU PHASES`) and refusal (`GPU REFUSED`) lines stay.
+/// Set to true when a boot needs the per-call trace again; the service
+/// reads the same switch to skip preparing trace records while it is off.
+const TRACE_ENABLED: bool = false;
+
 fn trace(line: &str) {
-    // The service traces every call and pipeline step. At WindowServer's
-    // rate that is thousands of lines a second; the boot log thins them and
-    // the formatting slows the very work the guest waits on. The timing
-    // (`GPU SLOW`/`GPU PHASES`) and refusal (`GPU REFUSED`) lines stay.
-    // Set to true when a boot needs the per-call trace again.
-    const ENABLED: bool = false;
-    if ENABLED {
+    if TRACE_ENABLED {
         output::arguments(format_args!("GPU TRACE {line}\n"));
     }
 }
@@ -1484,6 +1486,7 @@ fn service(
             run,
             report,
             trace,
+            trace_enabled: TRACE_ENABLED,
             note,
             ticks: host::rdtsc,
             served,

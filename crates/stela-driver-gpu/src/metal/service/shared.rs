@@ -630,6 +630,9 @@ pub struct ServiceHost {
     /// Told of each call's start and end, so a boot that stops mid-call
     /// names the operation it was in.
     pub trace: fn(&str),
+    /// Whether `trace` records anything: while false, `serve` does not
+    /// read the call or format its trace lines for it.
+    pub trace_enabled: bool,
     /// Told what a guest's call made, such as a render pipeline's stages and
     /// vertex fetch.
     pub note: fn(&str),
@@ -2436,14 +2439,25 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
         caller: &mut dyn CallerMemory,
     ) -> Result<(), CallerFault> {
         let rang = (self.host.ticks)();
-        let operation = read_call(record, caller).map_or(0, |call| call.operation);
+        let traced = self.host.trace_enabled;
+        let operation = if traced {
+            read_call(record, caller).map_or(0, |call| call.operation)
+        } else {
+            0
+        };
         let connection_id = connection.get();
-        (self.host.trace)(&format!(
-            "CALL IN op={operation:#x} c={connection_id}"
-        ));
+        if traced {
+            (self.host.trace)(&format!(
+                "CALL IN op={operation:#x} c={connection_id}"
+            ));
+        }
         let mut trace = CallTrace {
             trace: self.host.trace,
-            line: format!("CALL OUT op={operation:#x} c={connection_id} status=early"),
+            line: if traced {
+                format!("CALL OUT op={operation:#x} c={connection_id} status=early")
+            } else {
+                String::new()
+            },
         };
         let served_at_once = |operation: u32, status: Status| {
             let left = (self.host.ticks)();
@@ -2721,9 +2735,11 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             longest_wait: waited,
             gave_up: false,
         });
-        trace.line = format!(
-            "CALL OUT op={operation:#x} c={connection_id} status={status:?}"
-        );
+        if traced {
+            trace.line = format!(
+                "CALL OUT op={operation:#x} c={connection_id} status={status:?}"
+            );
+        }
         drop(trace);
         for reason in &refused {
             (self.host.report)(reason);
@@ -2974,6 +2990,7 @@ mod tests {
         run: |_, call| call(),
         report: |_| {},
         trace: |_| {},
+        trace_enabled: false,
         note: |_| {},
         ticks: || 7,
         served: |_| {},

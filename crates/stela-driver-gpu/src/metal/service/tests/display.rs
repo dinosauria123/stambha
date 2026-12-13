@@ -17,6 +17,7 @@ const HOST: ServiceHost = ServiceHost {
     run: |_, call| call(),
     report: |_| {},
     trace: |_| {},
+    trace_enabled: false,
     note: |_| {},
     ticks: || 0,
     served: |_| {},

@@ -206,6 +206,7 @@ const HOST: ServiceHost = ServiceHost {
     run: |_, call| call(),
     report: |_| {},
     trace: |_| {},
+    trace_enabled: false,
     note: |_| {},
     ticks: || 0,
     served: |_| {},
@@ -387,7 +388,9 @@ fn every_call_runs_where_the_platform_says() {
     let connection = shared.connect().unwrap();
     assert_eq!(RUNS.load(Ordering::Relaxed), 1);
     shared.disconnect(connection);
-    assert_eq!(RUNS.load(Ordering::Relaxed), 2);
+    // The close summary and the disconnect itself: two more calls, each
+    // on the service stack.
+    assert_eq!(RUNS.load(Ordering::Relaxed), 3);
 }
 
 #[test]
