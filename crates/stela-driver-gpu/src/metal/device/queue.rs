@@ -593,7 +593,10 @@ pub struct RenderPassRequest {
 impl<B: Backend, C: Compiler> Device<B, C> {
     /// `commandBuffer` of any queue.
     pub fn new_command_buffer(&self) -> CommandBuffer {
-        CommandBuffer::new(DynamicFeatures::new(&self.capabilities))
+        let mut commands = CommandBuffer::new(DynamicFeatures::new(&self.capabilities));
+        commands.unused_attachments =
+            self.backend.physical_device().features.dynamic_rendering_unused_attachments;
+        commands
     }
 
     /// The services encoding calls need.

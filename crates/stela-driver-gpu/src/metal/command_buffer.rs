@@ -217,8 +217,6 @@ pub struct DynamicFeatures {
     pub depth_clamp: bool,
     pub polygon_mode: bool,
     pub sample_locations: bool,
-    /// A pipeline may leave a color slot unused while the pass binds it.
-    pub unused_attachments: bool,
 }
 
 impl DynamicFeatures {
@@ -227,7 +225,6 @@ impl DynamicFeatures {
             depth_clamp: capabilities.depth_clamp,
             polygon_mode: capabilities.wireframe,
             sample_locations: capabilities.programmable_sample_positions,
-            unused_attachments: capabilities.unused_attachments,
         }
     }
 }
@@ -833,6 +830,10 @@ pub struct CommandBuffer {
     /// The IOSurface objects kept in device memory it does not use whose
     /// surface's seed changed since the guest last reported them.
     pub(crate) seeds: Vec<super::device::SurfaceNote>,
+    /// A pipeline may leave a color slot unused while the pass binds it:
+    /// set from the device's features by [`Device::new_command_buffer`],
+    /// permissive for command buffers built without a device.
+    pub(crate) unused_attachments: bool,
 }
 
 impl CommandBuffer {
@@ -849,6 +850,7 @@ impl CommandBuffer {
             written: Vec::new(),
             surfaces: Vec::new(),
             seeds: Vec::new(),
+            unused_attachments: true,
         }
     }
 

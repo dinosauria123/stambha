@@ -1577,7 +1577,7 @@ impl CommandBuffer {
         // feature the pipeline would emit an undefined format against a
         // real view.
         ensure(
-            self.features.unused_attachments
+            self.unused_attachments
                 || (0..MAX_COLOR_ATTACHMENTS).all(|index| {
                     plan.color_formats[index].is_some() || pass.color_formats[index].is_none()
                 }),

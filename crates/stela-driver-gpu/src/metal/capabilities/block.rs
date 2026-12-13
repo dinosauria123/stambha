@@ -90,9 +90,6 @@ option_set! {
         /// Framebuffer reads reach single-sample attachments alone
         /// (`Capabilities::single_sample_storage`).
         const SINGLE_SAMPLE_STORAGE = 1 << 40;
-        /// A pipeline may leave a color slot unused while the pass binds it
-        /// (`Capabilities::unused_attachments`).
-        const UNUSED_ATTACHMENTS = 1 << 41;
     }
 }
 
@@ -381,7 +378,6 @@ impl Block {
             statistic_counters: has(Flags::STATISTIC_COUNTERS),
             memoryless_render_targets: has(Flags::MEMORYLESS_RENDER_TARGETS),
             framebuffer_reads: has(Flags::FRAMEBUFFER_READS),
-            unused_attachments: has(Flags::UNUSED_ATTACHMENTS),
             single_sample_storage: has(Flags::SINGLE_SAMPLE_STORAGE),
             fragment_tests: has(Flags::FRAGMENT_TESTS),
             stencil_export: has(Flags::STENCIL_EXPORT),
@@ -640,7 +636,6 @@ impl Capabilities {
                 self.memoryless_render_targets,
             )
             .with(Flags::FRAMEBUFFER_READS, self.framebuffer_reads)
-            .with(Flags::UNUSED_ATTACHMENTS, self.unused_attachments)
             .with(Flags::SINGLE_SAMPLE_STORAGE, self.single_sample_storage)
             .with(Flags::FRAGMENT_TESTS, self.fragment_tests)
             .with(Flags::STENCIL_EXPORT, self.stencil_export)

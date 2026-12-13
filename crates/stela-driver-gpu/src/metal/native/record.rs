@@ -20,7 +20,7 @@ use crate::metal::{
     },
 };
 use alloc::vec::Vec;
-use ash::vk;
+use ash::{ext, vk};
 
 /// A clear of an image's stale subresources to zero.
 #[derive(Clone)]
@@ -46,7 +46,22 @@ pub(super) fn segment(
     zero: &Zero,
     segment: &Segment,
 ) -> Result<()> {
-    let recorder = Recorder { backend, buffer };
+    // Below Vulkan 1.3 the dynamic-state and vertex-buffer commands exist
+    // only under their EXT names: load those tables for this segment (the
+    // snapshot's features say the extensions were offered).
+    let ext = if backend.snapshot.identity.api_version < vk::API_VERSION_1_3 {
+        (
+            backend.snapshot.features.extended_dynamic_state.then(|| {
+                ext::extended_dynamic_state::Device::new(&backend.instance, &backend.device)
+            }),
+            backend.snapshot.features.extended_dynamic_state2.then(|| {
+                ext::extended_dynamic_state2::Device::new(&backend.instance, &backend.device)
+            }),
+        )
+    } else {
+        (None, None)
+    };
+    let recorder = Recorder { backend, buffer, ext };
     let device = &backend.device;
     let begin =
         vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
@@ -66,6 +81,11 @@ pub(super) fn segment(
 struct Recorder<'a> {
     backend: &'a NativeBackend,
     buffer: vk::CommandBuffer,
+    /// The pre-1.3 EXT dynamic-state tables, loaded for this segment.
+    ext: (
+        Option<ext::extended_dynamic_state::Device>,
+        Option<ext::extended_dynamic_state2::Device>,
+    ),
 }
 
 fn clear(value: ClearValue) -> vk::ClearValue {
@@ -350,7 +370,7 @@ impl Recorder<'_> {
         // Below Vulkan 1.3 these states' commands exist only as their
         // EXT_extended_dynamic_state names (see `command`).
         let ext = (self.backend.snapshot.identity.api_version < vk::API_VERSION_1_3)
-            .then(|| self.backend.fns.dynamic_state.as_ref())
+            .then(|| self.ext.0.as_ref())
             .flatten();
         // SAFETY: each state is dynamic in every graphics pipeline.
         unsafe {
@@ -408,7 +428,7 @@ impl Recorder<'_> {
         // VK_EXT_extended_dynamic_state below it: pick by version, and
         // refuse rather than call a missing core entry point.
         let core = self.backend.snapshot.identity.api_version >= vk::API_VERSION_1_3;
-        let ext = self.backend.fns.dynamic_state.as_ref();
+        let ext = self.ext.0.as_ref();
         if !core && ext.is_none() {
             return Err(Error::Unsupported(
                 "vertex buffers without Vulkan 1.3 or VK_EXT_extended_dynamic_state",
@@ -532,7 +552,7 @@ impl Recorder<'_> {
                 Command::SetViewport(set) => {
                     if core_dynamic {
                         device.cmd_set_viewport_with_count(buffer, &[viewport(set)]);
-                    } else if let Some(state) = fns.dynamic_state.as_ref() {
+                    } else if let Some(state) = self.ext.0.as_ref() {
                         state.cmd_set_viewport_with_count(buffer, &[viewport(set)]);
                     } else {
                         return Err(Error::Unsupported(
@@ -544,7 +564,7 @@ impl Recorder<'_> {
                     let viewports: Vec<_> = viewports.iter().map(viewport).collect();
                     if core_dynamic {
                         device.cmd_set_viewport_with_count(buffer, &viewports);
-                    } else if let Some(state) = fns.dynamic_state.as_ref() {
+                    } else if let Some(state) = self.ext.0.as_ref() {
                         state.cmd_set_viewport_with_count(buffer, &viewports);
                     } else {
                         return Err(Error::Unsupported(
@@ -555,7 +575,7 @@ impl Recorder<'_> {
                 Command::SetScissor(rect) => {
                     if core_dynamic {
                         device.cmd_set_scissor_with_count(buffer, &[scissor(rect)]);
-                    } else if let Some(state) = fns.dynamic_state.as_ref() {
+                    } else if let Some(state) = self.ext.0.as_ref() {
                         state.cmd_set_scissor_with_count(buffer, &[scissor(rect)]);
                     } else {
                         return Err(Error::Unsupported(
@@ -567,7 +587,7 @@ impl Recorder<'_> {
                     let rects: Vec<_> = rects.iter().map(scissor).collect();
                     if core_dynamic {
                         device.cmd_set_scissor_with_count(buffer, &rects);
-                    } else if let Some(state) = fns.dynamic_state.as_ref() {
+                    } else if let Some(state) = self.ext.0.as_ref() {
                         state.cmd_set_scissor_with_count(buffer, &rects);
                     } else {
                         return Err(Error::Unsupported(
@@ -583,7 +603,7 @@ impl Recorder<'_> {
                 } => {
                     if core_dynamic {
                         device.cmd_set_depth_bias_enable(buffer, enable);
-                    } else if let Some(state2) = fns.dynamic_state2.as_ref() {
+                    } else if let Some(state2) = self.ext.1.as_ref() {
                         state2.cmd_set_depth_bias_enable(buffer, enable);
                     }
                     if let Some(bias) = fns.depth_bias.as_ref() {
@@ -613,7 +633,7 @@ impl Recorder<'_> {
                 Command::SetCullMode(mode) => {
                     if core_dynamic {
                         device.cmd_set_cull_mode(buffer, vk::CullModeFlags::from_raw(mode.bits()));
-                    } else if let Some(state) = fns.dynamic_state.as_ref() {
+                    } else if let Some(state) = self.ext.0.as_ref() {
                         state.cmd_set_cull_mode(
                             buffer,
                             vk::CullModeFlags::from_raw(mode.bits()),
@@ -623,7 +643,7 @@ impl Recorder<'_> {
                 Command::SetFrontFace(face) => {
                     if core_dynamic {
                         device.cmd_set_front_face(buffer, vk::FrontFace::from_raw(face.raw() as i32));
-                    } else if let Some(state) = fns.dynamic_state.as_ref() {
+                    } else if let Some(state) = self.ext.0.as_ref() {
                         state.cmd_set_front_face(
                             buffer,
                             vk::FrontFace::from_raw(face.raw() as i32),
@@ -636,7 +656,7 @@ impl Recorder<'_> {
                             buffer,
                             vk::PrimitiveTopology::from_raw(topology.raw() as i32),
                         );
-                    } else if let Some(state) = fns.dynamic_state.as_ref() {
+                    } else if let Some(state) = self.ext.0.as_ref() {
                         state.cmd_set_primitive_topology(
                             buffer,
                             vk::PrimitiveTopology::from_raw(topology.raw() as i32),
@@ -646,14 +666,14 @@ impl Recorder<'_> {
                 &Command::SetPrimitiveRestart(enable) => {
                     if core_dynamic {
                         device.cmd_set_primitive_restart_enable(buffer, enable);
-                    } else if let Some(state2) = fns.dynamic_state2.as_ref() {
+                    } else if let Some(state2) = self.ext.1.as_ref() {
                         state2.cmd_set_primitive_restart_enable(buffer, enable);
                     }
                 }
                 &Command::SetRasterizerDiscard(enable) => {
                     if core_dynamic {
                         device.cmd_set_rasterizer_discard_enable(buffer, enable);
-                    } else if let Some(state2) = fns.dynamic_state2.as_ref() {
+                    } else if let Some(state2) = self.ext.1.as_ref() {
                         state2.cmd_set_rasterizer_discard_enable(buffer, enable);
                     }
                 }

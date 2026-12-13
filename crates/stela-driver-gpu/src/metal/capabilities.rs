@@ -344,10 +344,6 @@ pub struct Capabilities {
     /// read and write the attachment as storage in a fragment shader
     /// interlock section.
     pub framebuffer_reads: bool,
-    /// A pipeline may leave a color slot unused while the pass binds it
-    /// (`dynamicRenderingUnusedAttachments`): without it, that pairing is
-    /// refused instead of emitting an undefined attachment format.
-    pub unused_attachments: bool,
     /// Storage images are single-sample alone: the driver has no
     /// multisampled ones (`shaderStorageImageMultisample`, which ANV reports
     /// on no Intel GPU). Multisampled textures then have no storage views,
@@ -1358,7 +1354,6 @@ impl Derivation<'_> {
             statistic_counters: statistics,
             memoryless_render_targets: true,
             framebuffer_reads,
-            unused_attachments: features.dynamic_rendering_unused_attachments,
             single_sample_storage,
             fragment_tests,
             stencil_export: limits.stencil_export,

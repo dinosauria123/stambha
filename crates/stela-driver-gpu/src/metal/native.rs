@@ -590,11 +590,6 @@ struct Heap {
 /// Device-level functions of the optional extensions.
 struct ExtensionFns {
     host_image_copy: Option<ext::host_image_copy::Device>,
-    /// The pre-1.3 dynamic-state commands, for a device admitted through
-    /// the EXT features below Vulkan 1.3 (hasvk): the core names do not
-    /// exist there.
-    dynamic_state: Option<ext::extended_dynamic_state::Device>,
-    dynamic_state2: Option<ext::extended_dynamic_state2::Device>,
     dynamic_state3: Option<ext::extended_dynamic_state3::Device>,
     sample_locations: Option<ext::sample_locations::Device>,
     /// Depth bias by pointer: a target without floating-point registers, such
@@ -1010,10 +1005,6 @@ impl NativeBackend {
         let fns = ExtensionFns {
             host_image_copy: has(ext::host_image_copy::NAME)
                 .then(|| ext::host_image_copy::Device::new(&instance, &device)),
-            dynamic_state: has(ext::extended_dynamic_state::NAME)
-                .then(|| ext::extended_dynamic_state::Device::new(&instance, &device)),
-            dynamic_state2: has(ext::extended_dynamic_state2::NAME)
-                .then(|| ext::extended_dynamic_state2::Device::new(&instance, &device)),
             dynamic_state3: has(ext::extended_dynamic_state3::NAME)
                 .then(|| ext::extended_dynamic_state3::Device::new(&instance, &device)),
             sample_locations: has(ext::sample_locations::NAME)
