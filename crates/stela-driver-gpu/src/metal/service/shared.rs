@@ -1624,19 +1624,27 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             .with(|jobs| jobs.parked.iter().any(|parked| jobs.waits(parked.key)))
     }
 
-    /// The longest-waiting call's job, for a report while it runs.
+    /// The longest-waiting call's job, for a report while it runs: the
+    /// oldest parked record whose job still waits, and that job's own
+    /// execution state (zero while it is only queued).
     pub fn job_stall(&self, now: u64) -> Option<JobStall> {
         self.jobs.with(|jobs| {
             let parked = jobs
                 .parked
                 .iter()
+                .filter(|parked| jobs.waits(parked.key))
                 .min_by_key(|parked| parked.at)?;
+            let selected = jobs
+                .active
+                .as_ref()
+                .filter(|active| active.key == parked.key)
+                .or_else(|| jobs.aside.iter().find(|active| active.key == parked.key));
             Some(JobStall {
                 operation: parked.operation,
                 waited: now.wrapping_sub(parked.at),
-                ticks: jobs.active.as_ref().map_or(0, |active| active.ticks),
-                slices: jobs.active.as_ref().map_or(0, |active| active.slices),
-                running: jobs.running.is_some(),
+                ticks: selected.map_or(0, |active| active.ticks),
+                slices: selected.map_or(0, |active| active.slices),
+                running: jobs.running == Some(parked.key),
                 queued: jobs.queued.len(),
                 locked: self.job_lock.lock.held(),
             })

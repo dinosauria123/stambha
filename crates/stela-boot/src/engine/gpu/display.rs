@@ -937,10 +937,10 @@ pub(in crate::engine) fn request_brightness(event: u32) {
     BRIGHTNESS_EVENT.store(event, Ordering::Release);
 }
 
-/// Re-apply the Linux `BACKLIGHT_RAW` device's full level after a display
+/// Re-apply the Linux `BACKLIGHT_RAW` device's selected level after a display
 /// mode or power change. A KMS mode set can leave the panel's PWM off even
-/// though the connector still shows the picture; the boot set it to its
-/// maximum, and the guest's `setBrightnessCorrection(1.0)` asks for that too.
+/// though the connector still shows the picture; before any brightness key
+/// the boot's maximum stands, as before.
 pub(crate) fn relight_panel() {
     // Route the power request through the guest/client operation, as the
     // brightness already is: its handler runs in a Linux task, where
@@ -957,7 +957,11 @@ pub(crate) fn relight_panel() {
             } else {
                 selected.min(max)
             };
-            let _ = client::backlight_power(true);
+            if let Err(error) = client::backlight_power(true) {
+                output::arguments(format_args!(
+                    "GPU panel backlight: power on refused ({error})\n"
+                ));
+            }
             match client::backlight_set(level) {
                 Ok(()) => output::arguments(format_args!(
                     "GPU panel backlight: re-applied {level} of {max}\n"

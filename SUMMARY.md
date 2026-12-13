@@ -1521,3 +1521,16 @@ encode/kernel port is still the main line:
   Validation: stela-driver-gpu `metal` check, extended_planes
   tests (11 passed), stela-soc machine tests, the
   default-feature boot check, and `cargo xtask dist`.
+- Re-review on #130 (5 findings):
+  - A refused backlight power-on in the relight path is logged
+    in its own line instead of being discarded before the
+    level re-apply reads as full success.
+  - Without `PARTIALLY_BOUND` the heap arrays are filled with
+    their null descriptors at layout creation (Haswell's small
+    arrays included), so no statically used slot is invalid.
+  - Without the update-after-bind features, `write_descriptor`
+    waits for submissions in flight to finish before rewriting
+    the one heap set, instead of updating it under them.
+  - `job_stall` selects the oldest parked record whose job
+    still waits, and takes ticks, slices and the running flag
+    from that job (active or set aside), zero while queued.

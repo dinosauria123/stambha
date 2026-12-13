@@ -1312,6 +1312,18 @@ impl NativeBackend {
         selected
     }
 
+    /// Whether the device enables every update-after-bind feature the heap
+    /// set's flags need: the heap may then be rewritten while submissions
+    /// that read it are pending.
+    fn heap_updates_after_bind(&self) -> bool {
+        let features = &self.snapshot.features;
+        features.descriptor_binding_sampled_image_update_after_bind
+            && features.descriptor_binding_storage_image_update_after_bind
+            && features.descriptor_binding_uniform_texel_buffer_update_after_bind
+            && features.descriptor_binding_storage_texel_buffer_update_after_bind
+            && features.descriptor_binding_update_unused_while_pending
+    }
+
     /// The heap's set layout, pool and set with its null descriptors, the
     /// pipeline layout and the command pool.
     fn create_layout(&mut self, family: u32) -> Result<()> {
@@ -1321,13 +1333,10 @@ impl NativeBackend {
         // none (hasvk on Haswell) takes a plain layout and pool, while the
         // set updates only where nothing submitted still reads it.
         let features = &self.snapshot.features;
-        let update_after_bind = features.descriptor_binding_sampled_image_update_after_bind
-            && features.descriptor_binding_storage_image_update_after_bind
-            && features.descriptor_binding_uniform_texel_buffer_update_after_bind
-            && features.descriptor_binding_storage_texel_buffer_update_after_bind
-            && features.descriptor_binding_update_unused_while_pending;
+        let update_after_bind = self.heap_updates_after_bind();
+        let partially_bound = features.descriptor_binding_partially_bound;
         let mut binding = vk::DescriptorBindingFlags::empty();
-        if features.descriptor_binding_partially_bound {
+        if partially_bound {
             binding |= vk::DescriptorBindingFlags::PARTIALLY_BOUND;
         }
         if update_after_bind {
@@ -1397,7 +1406,17 @@ impl NativeBackend {
             Descriptor::StorageTexelBuffer(BufferView(0)),
         ];
         for descriptor in nulls {
-            self.write_descriptor(NULL_DESCRIPTOR, descriptor);
+            // Without PARTIALLY_BOUND every descriptor of a statically used
+            // binding must be valid, so no slot may keep the zero handle a
+            // fresh set starts with: fill each array with its null.
+            if partially_bound {
+                self.write_descriptor(NULL_DESCRIPTOR, descriptor);
+            } else {
+                let count = counts[descriptor.array().raw() as usize];
+                for element in 0..count {
+                    self.write_descriptor(element, descriptor);
+                }
+            }
         }
         debug_assert_eq!(HEAP_SET, 0);
         Ok(())
@@ -3563,9 +3582,20 @@ impl Backend for NativeBackend {
     }
 
     fn write_descriptor(&mut self, index: u32, descriptor: Descriptor) {
+        if !self.heap_updates_after_bind()
+            && matches!(self.reach_submitted(0), Ok(false))
+        {
+            // Without update-after-bind the heap set must not be rewritten
+            // while a submission that reads it is pending: wait for the
+            // submissions in flight (already-complete ones cost one poll).
+            // One that outlasts the bound is a lost device either way, and
+            // this write takes no error to report it with.
+            let _ = self.wait_submitted(IDLE_WAIT_NS);
+        }
         objects::descriptor_write(self.heap.set, index, descriptor, |write| {
-            // SAFETY: the heap is update-after-bind and update-unused-while-
-            // pending, so a slot no pending command uses may be rewritten.
+            // SAFETY: either the heap is update-after-bind and
+            // update-unused-while-pending, so a slot no pending command
+            // uses may be rewritten, or no submission is pending any more.
             unsafe { self.device.update_descriptor_sets(&[*write], &[]) }
         });
     }
