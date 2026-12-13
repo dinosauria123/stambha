@@ -9,7 +9,7 @@ Subject: [PATCH] hasvk/stela: dump bind states and state base address
  2 files changed, 55 insertions(+)
 
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index 1c92d5479cf4149e11b0234bfa8d59f4116491c7..ca1f4ae7a080d7fa7a00289cf5a84543568ff353 100644
+index 1c92d5479cf4149e11b0234bfa8d59f4116491c7..35b01ebd8605064621767dcdf987e9ca9527018a 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
 @@ -352,6 +352,42 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
@@ -43,7 +43,7 @@ index 1c92d5479cf4149e11b0234bfa8d59f4116491c7..ca1f4ae7a080d7fa7a00289cf5a84543
 +                        memcpy(buf, &copy_dst[j], show * 4);
 +                        mesa_logw("STELA BINDSTATE (v14): sub=%u at=%u: "
 +                                  "%08x %08x %08x %08x %08x %08x %08x %08x "
-+                                  "%08x %08x %08x %08x %08x",
++                                  "%08x %08x %08x %08x %08x %08x",
 +                                  sub, j * 4,
 +                                  buf[0], buf[1], buf[2], buf[3], buf[4],
 +                                  buf[5], buf[6], buf[7], buf[8], buf[9],

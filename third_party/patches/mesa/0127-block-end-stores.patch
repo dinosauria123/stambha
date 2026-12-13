@@ -49,7 +49,7 @@ index 0621f8fa4310208d6cc351afbcd5f791d5e7ccb9..9bf30ef2d95213a31b3f44950d6b4a08
        }
     }
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index 94ff5b2f54c5d5898d81c546d67a9f6d1e6b557d..1d6e75c2f4882f523f25e26aa00d4176cf339f5d 100644
+index 785c5013402fcd662619721992bee394bb372414..7174a75f611c82fd3ff18ae69259ccd51a55391d 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
 @@ -352,9 +352,9 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
@@ -72,5 +72,5 @@ index 94ff5b2f54c5d5898d81c546d67a9f6d1e6b557d..1d6e75c2f4882f523f25e26aa00d4176
 -                        mesa_logw("STELA BINDSTATE (v15): sub=%u at=%u: "
 +                        mesa_logw("STELA BINDSTATE (v16): sub=%u at=%u: "
                                    "%08x %08x %08x %08x %08x %08x %08x %08x "
-                                   "%08x %08x %08x %08x %08x",
+                                   "%08x %08x %08x %08x %08x %08x",
                                    sub, j * 4,

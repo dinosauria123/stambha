@@ -9,7 +9,7 @@ Subject: [PATCH] hasvk/stela: full bind copy dump and WM dispatch log
  2 files changed, 25 insertions(+), 29 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
-index 1d6e75c2f4882f523f25e26aa00d4176cf339f5d..a6a756915874c8f1dd9f4d69c5d5321d9d1ad484 100644
+index 7174a75f611c82fd3ff18ae69259ccd51a55391d..a6a756915874c8f1dd9f4d69c5d5321d9d1ad484 100644
 --- a/src/intel/vulkan_hasvk/anv_batch_chain.c
 +++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
 @@ -352,39 +352,21 @@ anv_batch_emit_batch(struct anv_batch *batch, struct anv_batch *other)
@@ -46,7 +46,7 @@ index 1d6e75c2f4882f523f25e26aa00d4176cf339f5d..a6a756915874c8f1dd9f4d69c5d5321d
 -                        memcpy(buf, &copy_dst[j], show * 4);
 -                        mesa_logw("STELA BINDSTATE (v16): sub=%u at=%u: "
 -                                  "%08x %08x %08x %08x %08x %08x %08x %08x "
--                                  "%08x %08x %08x %08x %08x",
+-                                  "%08x %08x %08x %08x %08x %08x",
 -                                  sub, j * 4,
 -                                  buf[0], buf[1], buf[2], buf[3], buf[4],
 -                                  buf[5], buf[6], buf[7], buf[8], buf[9],
