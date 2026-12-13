@@ -2406,7 +2406,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .in_flight
             .iter()
             .any(|flight| flight.track == Track::Done);
-        if !done && completed <= self.completed && !self.destruction_left {
+        if !done
+            && completed <= self.completed
+            && !self.destruction_left
+            && self.deferred.is_empty()
+        {
             return Ok(());
         }
         let seen = self.timing.now();
