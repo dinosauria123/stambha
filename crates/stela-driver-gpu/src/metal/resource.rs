@@ -894,10 +894,12 @@ fn shader_views(
 /// level: one per mip level of every render target exhausted hasvk's
 /// 240-entry binding table (a 10-level texture asked for ten). A texture made
 /// with default (empty) usage gains shader writes like an explicit
-/// `SHADER_WRITE` one ([`effective_usage`]), so it keeps every level.
+/// `SHADER_WRITE` one ([`effective_usage`]), so it keeps every level, as
+/// does an explicit `SHADER_ATOMIC` one (its mip count is shader-visible).
 fn one_storage_level(descriptor: &TextureDescriptor, mut views: ShaderViews) -> ShaderViews {
     if !descriptor.usage.is_empty()
         && !descriptor.usage.contains(TextureUsage::SHADER_WRITE)
+        && !descriptor.usage.contains(TextureUsage::SHADER_ATOMIC)
         && let Some(storage) = views.storage.as_mut()
     {
         storage.range.level_count = 1;

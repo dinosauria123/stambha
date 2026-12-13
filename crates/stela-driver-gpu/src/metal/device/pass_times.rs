@@ -749,6 +749,8 @@ pub fn take_render_line() -> String {
         f32::from_bits(bits)
     };
     let flags = PROBE_FLAGS.load(Ordering::Relaxed);
+    // The next interval selects its own largest pass from zero.
+    PROBE_AREA.store(0, Ordering::Relaxed);
     alloc::format!(
         "extent={}x{} clear={} store={} clear=[{:.3},{:.3},{:.3},{:.3}]",
         extent >> 32,

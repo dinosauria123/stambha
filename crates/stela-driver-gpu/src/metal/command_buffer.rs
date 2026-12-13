@@ -217,6 +217,8 @@ pub struct DynamicFeatures {
     pub depth_clamp: bool,
     pub polygon_mode: bool,
     pub sample_locations: bool,
+    /// A pipeline may leave a color slot unused while the pass binds it.
+    pub unused_attachments: bool,
 }
 
 impl DynamicFeatures {
@@ -225,6 +227,7 @@ impl DynamicFeatures {
             depth_clamp: capabilities.depth_clamp,
             polygon_mode: capabilities.wireframe,
             sample_locations: capabilities.programmable_sample_positions,
+            unused_attachments: capabilities.unused_attachments,
         }
     }
 }

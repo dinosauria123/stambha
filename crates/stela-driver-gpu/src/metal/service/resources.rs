@@ -173,8 +173,8 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             descriptor.height,
             descriptor.depth,
             descriptor.mipmap_level_count,
-            descriptor.sample_count,
             descriptor.array_length,
+            descriptor.sample_count,
             descriptor.usage.bits(),
             descriptor.options,
         );

@@ -954,9 +954,19 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 }
             }
         };
-        for (index, view) in (sampled..).zip(sampled_views) {
-            self.backend
-                .write_descriptor(index, Descriptor::SampledImage(*view))?;
+        for (written, (index, view)) in (sampled..).zip(sampled_views).enumerate() {
+            if let Err(error) =
+                self.backend
+                    .write_descriptor(index, Descriptor::SampledImage(*view))
+            {
+                self.fail_run(
+                    HeapArray::SampledImages,
+                    sampled,
+                    written as u32,
+                    sampled_run,
+                );
+                return Err(error);
+            }
         }
         if storage.is_empty() {
             return Ok(ResourceId::new(sampled, NULL_DESCRIPTOR));
@@ -994,9 +1004,22 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 return Err(error);
             }
         };
-        for (level, view) in (first..).zip(storage) {
-            self.backend
-                .write_descriptor(level, Descriptor::StorageImage(*view))?;
+        for (written, (level, view)) in (first..).zip(storage).enumerate() {
+            if let Err(error) =
+                self.backend
+                    .write_descriptor(level, Descriptor::StorageImage(*view))
+            {
+                self.fail_run(HeapArray::StorageImages, first, written as u32, levels);
+                for index in sampled..sampled.saturating_add(sampled_run) {
+                    let _ = self.null_descriptor(HeapArray::SampledImages, index);
+                }
+                self.release_id(
+                    ResourceId::new(sampled, NULL_DESCRIPTOR),
+                    TEXTURE_ARRAYS,
+                    sampled_run,
+                );
+                return Err(error);
+            }
         }
         Ok(ResourceId::texture(sampled, first, levels))
     }
@@ -1345,9 +1368,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 views.push(self.backend.create_image_view(image, &info)?);
             }
             let first = self.descriptors.allocate_run(HeapArray::SampledImages, 2)?;
-            for (index, view) in (first..).zip(&views) {
-                self.backend
-                    .write_descriptor(index, Descriptor::SampledImage(*view))?;
+            for (written, (index, view)) in (first..).zip(&views).enumerate() {
+                if let Err(error) =
+                    self.backend
+                        .write_descriptor(index, Descriptor::SampledImage(*view))
+                {
+                    self.fail_run(HeapArray::SampledImages, first, written as u32, 2);
+                    return Err(error);
+                }
             }
             let format = descriptor.pixel_format;
             let flag = |set: bool, flag: u32| if set { flag } else { 0 };
@@ -1561,13 +1589,24 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 return Err(error);
             }
         };
-        let texture = self.resources.textures.get_mut(id.0)?;
-        for (index, view_handle) in (first..).zip(&created) {
-            texture.attachment_storage.push((view, *view_handle, index));
+        // Publish the cache entries only once both writes succeed: a
+        // failed write must not leave an unwritten descriptor cached for
+        // the next pass to take as this view's storage.
+        for (written, (index, view_handle)) in (first..).zip(created.iter()).enumerate() {
+            if let Err(error) =
+                self.backend
+                    .write_descriptor(index, Descriptor::StorageImage(*view_handle))
+            {
+                self.fail_run(HeapArray::StorageImages, first, written as u32, 2);
+                for view in created {
+                    self.backend.destroy(Object::ImageView(view));
+                }
+                return Err(error);
+            }
         }
+        let texture = self.resources.textures.get_mut(id.0)?;
         for (index, view_handle) in (first..).zip(created) {
-            self.backend
-                .write_descriptor(index, Descriptor::StorageImage(view_handle))?;
+            texture.attachment_storage.push((view, view_handle, index));
         }
         Ok(ResourceId::texture(NULL_DESCRIPTOR, first, 1))
     }

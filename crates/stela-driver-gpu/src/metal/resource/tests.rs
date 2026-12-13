@@ -576,8 +576,8 @@ fn view_minimum_lods_bound_sampling_in_the_images_levels() {
 #[test]
 fn storage_views_keep_every_level_of_default_usage_textures() {
     let capabilities = capabilities();
-    let mut descriptor = descriptor(TextureType::D2, PixelFormat::Rgba8Unorm);
-    descriptor.mipmap_level_count = 4;
+    let mut textured = descriptor(TextureType::D2, PixelFormat::Rgba8Unorm);
+    textured.mipmap_level_count = 4;
     // Default (empty) usage gains shader writes like an explicit
     // `SHADER_WRITE` one: every level's storage view stays, so a write to
     // relative mip 2 selects that mip's descriptor, not the null one.
@@ -585,8 +585,8 @@ fn storage_views_keep_every_level_of_default_usage_textures() {
         TextureUsage::EMPTY,
         TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE,
     ] {
-        descriptor.usage = usage;
-        let plan = texture(&capabilities, &descriptor).unwrap();
+        textured.usage = usage;
+        let plan = texture(&capabilities, &textured).unwrap();
         assert_eq!(plan.views.storage.unwrap().range.level_count, 4, "{usage:?}");
         // A view of it keeps its levels above the base (relative mips).
         let view = TextureViewDescriptor {
@@ -597,16 +597,23 @@ fn storage_views_keep_every_level_of_default_usage_textures() {
             swizzle: SwizzleChannels::IDENTITY,
             min_lod: 0.0,
         };
-        let views = texture_view(&capabilities, &descriptor, &view).unwrap();
+        let views = texture_view(&capabilities, &textured, &view).unwrap();
         let storage = views.storage.unwrap();
         assert_eq!(storage.range.base_mip_level, 1, "{usage:?}");
         assert_eq!(storage.range.level_count, 3, "{usage:?}");
     }
     // Made without shader writes, a texture still views only its base
     // level for storage (the binding-table workaround).
-    descriptor.usage = TextureUsage::SHADER_READ;
-    let plan = texture(&capabilities, &descriptor).unwrap();
+    textured.usage = TextureUsage::SHADER_READ;
+    let plan = texture(&capabilities, &textured).unwrap();
     assert_eq!(plan.views.storage.unwrap().range.level_count, 1);
+    // An explicitly atomic texture keeps its levels without `SHADER_WRITE`:
+    // read-write shaders read the mip count from the descriptor.
+    let mut atomic = descriptor(TextureType::D2, PixelFormat::R32Uint);
+    atomic.mipmap_level_count = 4;
+    atomic.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_ATOMIC;
+    let plan = texture(&capabilities, &atomic).unwrap();
+    assert_eq!(plan.views.storage.unwrap().range.level_count, 4);
 }
 
 #[test]

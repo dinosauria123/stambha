@@ -403,7 +403,17 @@ impl Recorder<'_> {
 
     /// Binds runs of buffers that all set, or all keep, their strides:
     /// `pStrides` covers every buffer of a call or none.
-    fn bind_vertex_buffers(&self, first: u32, buffers: &[VertexBuffer]) {
+    fn bind_vertex_buffers(&self, first: u32, buffers: &[VertexBuffer]) -> Result<()> {
+        // vkCmdBindVertexBuffers2 is core in Vulkan 1.3 and EXT in
+        // VK_EXT_extended_dynamic_state below it: pick by version, and
+        // refuse rather than call a missing core entry point.
+        let core = self.backend.snapshot.identity.api_version >= vk::API_VERSION_1_3;
+        let ext = self.backend.fns.dynamic_state.as_ref();
+        if !core && ext.is_none() {
+            return Err(Error::Unsupported(
+                "vertex buffers without Vulkan 1.3 or VK_EXT_extended_dynamic_state",
+            ));
+        }
         if let [vertex] = buffers {
             let handles = [handle(vertex.buffer.0)];
             let offsets = [vertex.offset];
@@ -411,16 +421,30 @@ impl Recorder<'_> {
             let strides = vertex.stride.as_ref().map(core::slice::from_ref);
             // SAFETY: the buffer is alive with vertex-buffer usage.
             unsafe {
-                self.device().cmd_bind_vertex_buffers2(
-                    self.buffer,
-                    first,
-                    &handles,
-                    &offsets,
-                    Some(&sizes),
-                    strides,
-                );
+                match ext {
+                    Some(ext) if !core => {
+                        ext.cmd_bind_vertex_buffers2(
+                            self.buffer,
+                            first,
+                            &handles,
+                            &offsets,
+                            Some(&sizes),
+                            strides,
+                        );
+                    }
+                    _ => {
+                        self.device().cmd_bind_vertex_buffers2(
+                            self.buffer,
+                            first,
+                            &handles,
+                            &offsets,
+                            Some(&sizes),
+                            strides,
+                        );
+                    }
+                }
             }
-            return;
+            return Ok(());
         }
         let mut binding = first;
         for run in buffers.chunk_by(|a, b| a.stride.is_some() == b.stride.is_some()) {
@@ -431,17 +455,32 @@ impl Recorder<'_> {
             let strides: Option<Vec<u64>> = run.iter().map(|vertex| vertex.stride).collect();
             // SAFETY: the buffers are alive with vertex-buffer usage.
             unsafe {
-                self.device().cmd_bind_vertex_buffers2(
-                    self.buffer,
-                    binding,
-                    &handles,
-                    &offsets,
-                    Some(&sizes),
-                    strides.as_deref(),
-                );
+                match ext {
+                    Some(ext) if !core => {
+                        ext.cmd_bind_vertex_buffers2(
+                            self.buffer,
+                            binding,
+                            &handles,
+                            &offsets,
+                            Some(&sizes),
+                            strides.as_deref(),
+                        );
+                    }
+                    _ => {
+                        self.device().cmd_bind_vertex_buffers2(
+                            self.buffer,
+                            binding,
+                            &handles,
+                            &offsets,
+                            Some(&sizes),
+                            strides.as_deref(),
+                        );
+                    }
+                }
             }
             binding += run.len() as u32;
         }
+        Ok(())
     }
 
     /// Dispatches an internal kernel over `threads` with `arguments` in the
@@ -491,18 +530,50 @@ impl Recorder<'_> {
                 ),
                 Command::PushConstants(constants) => self.push_constants(constants),
                 Command::SetViewport(set) => {
-                    device.cmd_set_viewport_with_count(buffer, &[viewport(set)]);
+                    if core_dynamic {
+                        device.cmd_set_viewport_with_count(buffer, &[viewport(set)]);
+                    } else if let Some(state) = fns.dynamic_state.as_ref() {
+                        state.cmd_set_viewport_with_count(buffer, &[viewport(set)]);
+                    } else {
+                        return Err(Error::Unsupported(
+                            "viewport state without Vulkan 1.3 or VK_EXT_extended_dynamic_state",
+                        ));
+                    }
                 }
                 Command::SetViewports(viewports) => {
                     let viewports: Vec<_> = viewports.iter().map(viewport).collect();
-                    device.cmd_set_viewport_with_count(buffer, &viewports);
+                    if core_dynamic {
+                        device.cmd_set_viewport_with_count(buffer, &viewports);
+                    } else if let Some(state) = fns.dynamic_state.as_ref() {
+                        state.cmd_set_viewport_with_count(buffer, &viewports);
+                    } else {
+                        return Err(Error::Unsupported(
+                            "viewport state without Vulkan 1.3 or VK_EXT_extended_dynamic_state",
+                        ));
+                    }
                 }
                 Command::SetScissor(rect) => {
-                    device.cmd_set_scissor_with_count(buffer, &[scissor(rect)]);
+                    if core_dynamic {
+                        device.cmd_set_scissor_with_count(buffer, &[scissor(rect)]);
+                    } else if let Some(state) = fns.dynamic_state.as_ref() {
+                        state.cmd_set_scissor_with_count(buffer, &[scissor(rect)]);
+                    } else {
+                        return Err(Error::Unsupported(
+                            "scissor state without Vulkan 1.3 or VK_EXT_extended_dynamic_state",
+                        ));
+                    }
                 }
                 Command::SetScissors(rects) => {
                     let rects: Vec<_> = rects.iter().map(scissor).collect();
-                    device.cmd_set_scissor_with_count(buffer, &rects);
+                    if core_dynamic {
+                        device.cmd_set_scissor_with_count(buffer, &rects);
+                    } else if let Some(state) = fns.dynamic_state.as_ref() {
+                        state.cmd_set_scissor_with_count(buffer, &rects);
+                    } else {
+                        return Err(Error::Unsupported(
+                            "scissor state without Vulkan 1.3 or VK_EXT_extended_dynamic_state",
+                        ));
+                    }
                 }
                 &Command::SetDepthBias {
                     enable,
@@ -522,10 +593,13 @@ impl Recorder<'_> {
                             .depth_bias_slope_factor(slope);
                         (bias.fp().cmd_set_depth_bias2_ext)(buffer, &info);
                     } else {
-                        // Gen7.5 has no VK_EXT_depth_bias_control. The core
-                        // call carries the same constant, clamp and slope,
-                        // with the default representation.
-                        device.cmd_set_depth_bias(buffer, constant, clamp, slope);
+                        // Gen7.5 has no VK_EXT_depth_bias_control, and the
+                        // core call's floats cannot cross to Mesa on this
+                        // target (see the `depth_bias` bridge in native.rs):
+                        // refuse rather than record a wrong bias.
+                        return Err(Error::Unsupported(
+                            "depth bias without VK_EXT_depth_bias_control",
+                        ));
                     }
                 }
                 Command::SetBlendConstants(constants) => {
@@ -632,7 +706,7 @@ impl Recorder<'_> {
                     }
                 }
                 Command::BindVertexBuffers { first, buffers } => {
-                    self.bind_vertex_buffers(*first, buffers);
+                    self.bind_vertex_buffers(*first, buffers)?;
                 }
                 &Command::BindIndexBuffer {
                     buffer: index,

@@ -755,10 +755,9 @@ impl CommandBuffer {
                 let copy = planes.copy.map_or(0, |copy| copy.color);
                 // The writer publishes only when this recording commits
                 // (with its plane changes); a discard leaves the committed
-                // writer untouched.
-                if copy != 0 {
-                    self.planes.note_encoded(planes.surface, copy);
-                }
+                // writer untouched. The texture, not the copy address: a
+                // device without buffer device addresses has none to name.
+                self.planes.note_encoded(planes.surface, planes.texture);
                 crate::metal::device::pass_times::note_encode(
                     planes.surface,
                     copy,
@@ -1573,6 +1572,17 @@ impl CommandBuffer {
             "the pipeline's imageblock data exceeds the pass's imageblockSampleLength",
         )?;
         let matches = |pipeline: Option<_>, pass: Option<_>| pipeline.is_none() || pipeline == pass;
+        // A pipeline slot left unused may pair with a bound pass slot only
+        // where the device supports unused attachments; without the
+        // feature the pipeline would emit an undefined format against a
+        // real view.
+        ensure(
+            self.features.unused_attachments
+                || (0..MAX_COLOR_ATTACHMENTS).all(|index| {
+                    plan.color_formats[index].is_some() || pass.color_formats[index].is_none()
+                }),
+            "pipeline leaves a color slot unused that the pass binds",
+        )?;
         ensure(
             (0..MAX_COLOR_ATTACHMENTS)
                 .all(|index| matches(plan.color_formats[index], pass.color_formats[index])),

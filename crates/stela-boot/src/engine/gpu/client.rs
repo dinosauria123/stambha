@@ -2237,7 +2237,14 @@ unsafe extern "C" fn stela_libc_release(pointer: *mut u8, size: usize, alignment
     if watched(address) {
         match was {
             None => output::arguments(format_args!(
-                "!! LIBC WATCH FREE-NOT-LIVE va={address:#x} +{size} site=image+{:#x}\n",
+                "!! LIBC WATCH {} va={address:#x} +{size} site=image+{:#x}\n",
+                if REPORT_NEXT.load(Ordering::Relaxed) > REPORT_SLOTS {
+                    // The 4096-entry ring wrapped: a live record may have
+                    // been evicted, which is not a confirmed non-live free.
+                    "FREE-RECORD-UNAVAILABLE"
+                } else {
+                    "FREE-NOT-LIVE"
+                },
                 caller_offset()
             )),
             Some(original) if original != size => output::arguments(format_args!(
@@ -2261,9 +2268,11 @@ unsafe extern "C" fn stela_libc_log(pointer: *const u8, size: usize) {
     if let Ok(line) = str::from_utf8(bytes) {
         super::slice::without_yields(|| {
             output::arguments(format_args!("{line}"));
-            // A long driver call gives no step boundary to flush at: keep
-            // every C trace on the stick as it is written.
-            output::flush_log();
+            // A long driver call gives no step boundary to flush at, and
+            // this call may hold the host drivers' lock, where a
+            // synchronous flush cannot store: keep the line buffered and
+            // make the logs due at the next safe flush instead.
+            output::store_soon();
         });
     }
 }

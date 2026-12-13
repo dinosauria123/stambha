@@ -161,13 +161,24 @@ fn allocated_or_freed(pointer: usize, bytes: usize, allocated: bool) {
 /// an address without touching the heap's locks.
 pub(crate) fn block_at(address: u64) -> Option<(u64, u64, u64)> {
     BLOCKS.iter().find_map(|slot| {
-        let pointer = slot.pointer.load(Ordering::Acquire);
-        if pointer == 0 || pointer == VACATED {
-            return None;
+        // Bounded snapshot validation: if the slot was freed and reused
+        // mid-read, its pointer changed — retry a few times, then report
+        // unknown rather than pairing one block's pointer with another's
+        // metadata in a fatal report.
+        for _ in 0..3 {
+            let pointer = slot.pointer.load(Ordering::Acquire);
+            if pointer == 0 || pointer == VACATED {
+                return None;
+            }
+            let bytes = slot.bytes.load(Ordering::Relaxed);
+            let site = slot.words[0].load(Ordering::Relaxed);
+            if slot.pointer.load(Ordering::Acquire) != pointer {
+                continue;
+            }
+            return (bytes != 0 && (pointer..pointer.saturating_add(bytes)).contains(&address))
+                .then_some((pointer, bytes, site));
         }
-        let bytes = slot.bytes.load(Ordering::Relaxed);
-        (bytes != 0 && (pointer..pointer.saturating_add(bytes)).contains(&address))
-            .then_some((pointer, bytes, slot.words[0].load(Ordering::Relaxed)))
+        None
     })
 }
 

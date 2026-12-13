@@ -193,7 +193,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // operation's refusal for the service to misattribute.
         self.shortage.refused_allocation = None;
         let over = self.over_cap();
-        let share = self.share_refuses(bytes);
+        // One observation for both the admission flag and the refusal
+        // detail: the share is probed again only for later decisions, so
+        // the final line cannot pair this flag with newer numbers.
+        let (share, share_at_admission) = self.share_admission(bytes);
         let first = if over || share {
             Err(Error::OutOfMemory)
         } else {
@@ -235,17 +238,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 "{what}: asked={bytes} bytes ({}M), over_cap={over}, share_refuses={share}",
                 bytes >> 20
             );
-            if let Some(budget) = self.share
-                && let Some(base) = budget.base
-                && let Some(state) = (budget.probe)()
-            {
+            if let Some((state, base, guest)) = share_at_admission {
                 detail.push_str("; share ");
-                detail.push_str(&super::share::refusal(
-                    state,
-                    base,
-                    self.guest_bytes(),
-                    bytes,
-                ));
+                detail.push_str(&super::share::refusal(state, base, guest, bytes));
             }
             detail.push_str(&format!("; {}", self.driver_heaps()));
             self.shortage.refused_allocation = Some(detail);
@@ -370,18 +365,30 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// allocation of `bytes` ([`super::share::refuses`]). The first asks
     /// the share's state is the base the device's growth starts from.
     fn share_refuses(&mut self, bytes: u64) -> bool {
+        self.share_admission(bytes).0
+    }
+
+    /// Whether the share refuses `bytes` now, with the state, base and
+    /// guest bytes the decision read, for one coherent refusal line.
+    fn share_admission(
+        &mut self,
+        bytes: u64,
+    ) -> (bool, Option<(super::share::ShareState, super::share::Base, u64)>) {
         let guest = self.guest_bytes();
         let Some(budget) = &mut self.share else {
-            return false;
+            return (false, None);
         };
         let Some(state) = (budget.probe)() else {
-            return false;
+            return (false, None);
         };
         let base = *budget.base.get_or_insert(super::share::Base {
             held: state.held,
             guest,
         });
-        super::share::refuses(state, base, guest, bytes)
+        (
+            super::share::refuses(state, base, guest, bytes),
+            Some((state, base, guest)),
+        )
     }
 
     /// The share's state for a note: Linux's pages of it and its size.

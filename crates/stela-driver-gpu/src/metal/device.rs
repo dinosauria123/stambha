@@ -167,9 +167,11 @@ pub struct Device<B: Backend, C: Compiler> {
     /// Freed descriptor runs whose nulling waits for the retirement that
     /// frees them ([`Self::flush_pending_nulls`]), in release order.
     pending_nulls: VecDeque<(pins::Release, HeapArray, u32, u32)>,
-    /// Each IOSurface's last committed encode writer: the device copy
-    /// address its display selection takes ([`Self::apply_plane_changes`]).
-    encoded_writers: Vec<(u32, u64)>,
+    /// Each IOSurface's last committed encode writer: the texture that
+    /// last encoded it, whose copy or working image the display selection
+    /// takes ([`Self::apply_plane_changes`]). A texture id, not a device
+    /// address: a device without buffer device addresses has none.
+    encoded_writers: Vec<(u32, u32)>,
     /// Ticks the next retirement may spend destroying what it frees, zero
     /// for no bound ([`Self::bound_destruction`]), and whether one left
     /// freeable objects for the next.
@@ -688,6 +690,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             HeapArray::Samplers => return Ok(()),
         };
         self.backend.write_descriptor(index, descriptor)
+    }
+
+    /// Cleans up a descriptor run whose writes failed part-way: nulls the
+    /// slots already written (before their views are destroyed by the
+    /// caller) and releases the whole run so no capacity leaks.
+    fn fail_run(&mut self, array: HeapArray, first: u32, written: u32, total: u32) {
+        for index in first..first.saturating_add(written) {
+            let _ = self.null_descriptor(array, index);
+        }
+        for index in first..first.saturating_add(total) {
+            self.release_descriptor(array, index);
+        }
     }
 
     fn release_memory(&mut self, memory: Memory, bytes: u64) {

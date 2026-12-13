@@ -85,9 +85,21 @@ fn report(address: u64, end: u64) {
 /// Whether `address` lies in one of the recent code allocations.
 pub(crate) fn fault_allocation(address: u64) -> Option<(u64, u64)> {
     (0..REPORT_SLOTS).find_map(|slot| {
-        let base = REPORT_BASE[slot].load(Ordering::Acquire);
-        (base != 0 && (base..REPORT_END[slot].load(Ordering::Relaxed)).contains(&address))
-            .then_some((base, REPORT_END[slot].load(Ordering::Relaxed)))
+        // Bounded snapshot validation: a reused slot's new end must not be
+        // paired with the old base (or vice versa); if the slot keeps
+        // changing under the read, report unknown rather than wait.
+        for _ in 0..3 {
+            let base = REPORT_BASE[slot].load(Ordering::Acquire);
+            if base == 0 {
+                return None;
+            }
+            let end = REPORT_END[slot].load(Ordering::Relaxed);
+            if REPORT_BASE[slot].load(Ordering::Acquire) != base {
+                continue;
+            }
+            return (base..end).contains(&address).then_some((base, end));
+        }
+        None
     })
 }
 

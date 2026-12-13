@@ -166,6 +166,8 @@ fn backend(device: ash::Device, drops: &Arc<AtomicUsize>) -> NativeBackend {
         device,
         fns: ExtensionFns {
             host_image_copy: None,
+            dynamic_state: None,
+            dynamic_state2: None,
             dynamic_state3: None,
             sample_locations: None,
             depth_bias: None,

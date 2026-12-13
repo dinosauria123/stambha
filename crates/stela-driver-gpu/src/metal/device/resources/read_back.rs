@@ -206,6 +206,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .and_then(|()| {
                 commands.copy_buffer(source, source_offset, destination, 0, length)
             })
+            .and_then(|()| {
+                // The copy's writing must be visible to the host read the
+                // completion publishes, even without a completion marker
+                // (host coherence removes invalidation, not synchronization).
+                commands.synchronize()
+            })
             .and_then(|()| commands.end_encoding(&mut self.resolver()));
         let committed = match recorded {
             Ok(()) => self.commit_on(key, READ_BACK_QUEUE, commands),

@@ -531,6 +531,7 @@ pub fn software_for(device: u32) -> Option<&'static GpuStack> {
         stela_vulkan_swrast,
         not(stela_vulkan_intel_hasvk),
         feature = "metal-linked",
+        feature = "i915-port",
         not(test),
         target_os = "uefi"
     ))]

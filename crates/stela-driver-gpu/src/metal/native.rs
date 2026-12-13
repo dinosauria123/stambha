@@ -693,7 +693,7 @@ impl Executables {
                     statistics,
                     ..ShaderImage::default()
                 };
-                for (name, bytes) in self.representations(&info) {
+                for (name, bytes) in self.representations(&info).unwrap_or_default() {
                     match name.as_str() {
                         "NAK program header" => image.header = fault_dump::words(&bytes),
                         "NAK geometry program header" => {
@@ -710,21 +710,50 @@ impl Executables {
 
     /// Whether the driver reports a compute stage of `pipeline` with no
     /// code: dispatching it loses the device (`GPU FAULT ... code=0`).
+    /// A failed metadata query is not an empty shader: only a successful
+    /// query reporting no (or empty) code counts.
     fn compute_code_empty(&self, pipeline: vk::Pipeline) -> bool {
         if !self.representations {
             return false;
         }
-        self.images(pipeline).iter().any(|image| {
-            image.stage.to_ascii_lowercase().contains("compute") && image.code.is_empty()
+        let info = vk::PipelineInfoKHR::default().pipeline(pipeline);
+        // SAFETY: the pipeline is alive: the device holds the object that
+        // made it. The driver reads only its CPU copy of each shader.
+        let Ok(executables) = (unsafe { self.fns.get_pipeline_executable_properties(&info) })
+        else {
+            return false;
+        };
+        executables.iter().enumerate().any(|(index, executable)| {
+            if !described(executable.name_as_c_str())
+                .to_ascii_lowercase()
+                .contains("compute")
+            {
+                return false;
+            }
+            let info = vk::PipelineExecutableInfoKHR::default()
+                .pipeline(pipeline)
+                .executable_index(index as u32);
+            match self.representations(&info) {
+                Some(list) => {
+                    !list
+                        .iter()
+                        .any(|(name, bytes)| name == "NAK binary" && !bytes.is_empty())
+                }
+                None => false,
+            }
         })
     }
 
     /// The executable's internal representations, by name, with their
     /// bytes: the driver says each one's size, then fills buffers of them.
-    /// None from a driver that cannot be asked ([`reads_representations`]).
-    fn representations(&self, info: &vk::PipelineExecutableInfoKHR<'_>) -> Vec<(String, Vec<u8>)> {
+    /// `None` when the query fails (or asks a driver that cannot be asked,
+    /// [`reads_representations`]): unavailable, never a confirmed empty.
+    fn representations(
+        &self,
+        info: &vk::PipelineExecutableInfoKHR<'_>,
+    ) -> Option<Vec<(String, Vec<u8>)>> {
         if !self.representations {
-            return Vec::new();
+            return None;
         }
         // SAFETY: the executable is one the pipeline listed; with no data
         // pointers the driver writes each representation's size alone.
@@ -732,7 +761,7 @@ impl Executables {
             self.fns
                 .get_pipeline_executable_internal_representations(info)
         }) else {
-            return Vec::new();
+            return None;
         };
         let mut buffers: Vec<Vec<u8>> = sized
             .iter()
@@ -761,17 +790,19 @@ impl Executables {
             )
         };
         if result != vk::Result::SUCCESS {
-            return Vec::new();
+            return None;
         }
-        filled
-            .iter()
-            .zip(buffers)
-            .take(count as usize)
-            .map(|(representation, mut bytes)| {
-                bytes.truncate(representation.data_size);
-                (described(representation.name_as_c_str()), bytes)
-            })
-            .collect()
+        Some(
+            filled
+                .iter()
+                .zip(buffers)
+                .take(count as usize)
+                .map(|(representation, mut bytes)| {
+                    bytes.truncate(representation.data_size);
+                    (described(representation.name_as_c_str()), bytes)
+                })
+                .collect(),
+        )
     }
 }
 

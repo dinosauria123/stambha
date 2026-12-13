@@ -512,6 +512,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             length: bytes,
         };
         let mut commands = self.new_command_buffer();
+        // The span both transfers cover: pitch between rows, visible
+        // bytes only in the final row (above which the compose bounds were
+        // validated), zero for an empty row range.
+        let offset = u64::from(rows.start) * pitch;
+        let span = {
+            let count = u64::from(rows.end.saturating_sub(rows.start));
+            if count == 0 {
+                0
+            } else {
+                (count - 1) * pitch + u64::from(frame.width) * 4
+            }
+        };
         let recorded = commands
             .begin_blit()
             .and_then(|()| {
@@ -519,10 +531,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 // the previous frame (and, on the first one, a sentinel the
                 // CPU wrote): a compose that writes none of it then leaves
                 // the sentinel for the copy back, not a guess at zero memory.
+                // Only the span copied back is seeded.
                 let Some(native) = native else {
                     return Ok(());
                 };
-                commands.copy_buffer(imported_ref(), 0, native_ref(native), 0, bytes)
+                if span == 0 {
+                    return Ok(());
+                }
+                commands.copy_buffer(imported_ref(), offset, native_ref(native), offset, span)
             })
             .and_then(|()| commands.compose(&mut self.resolver(), &arguments))
             .and_then(|()| {
@@ -531,9 +547,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 let Some(native) = native else {
                     return Ok(());
                 };
-                let offset = u64::from(rows.start) * pitch;
-                let size = u64::from(rows.end.saturating_sub(rows.start)) * pitch;
-                commands.copy_buffer(native_ref(native), offset, imported_ref(), offset, size)
+                if span == 0 {
+                    return Ok(());
+                }
+                commands.copy_buffer(native_ref(native), offset, imported_ref(), offset, span)
             })
             .and_then(|()| commands.end_encoding(&mut self.resolver()));
         match recorded {

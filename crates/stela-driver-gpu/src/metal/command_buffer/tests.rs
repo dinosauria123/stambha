@@ -229,6 +229,7 @@ const FEATURES: DynamicFeatures = DynamicFeatures {
     depth_clamp: true,
     polygon_mode: true,
     sample_locations: false,
+    unused_attachments: true,
 };
 
 fn texture(pixel_format: PixelFormat) -> TextureDescriptor {

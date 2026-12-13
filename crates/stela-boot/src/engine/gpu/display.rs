@@ -393,6 +393,10 @@ struct KmsScanout {
     /// The counter at which the next look is due, and the looks so far.
     next_look: u64,
     looks: u32,
+    /// A retime was requested off the boot CPU, so its mode set applies
+    /// only at a later flush there: the backlight restore queues then,
+    /// not at the request ([`Scanout::set_refresh`]).
+    retime_pending: bool,
     tsc_hz: u64,
     /// A refused look was reported.
     reported: bool,
@@ -519,7 +523,7 @@ impl Scanout for KmsScanout {
                 error = format!("{error:?}")
             )
         })?;
-        if lit {
+        if lit && on_boot_cpu() {
             // The mode set can leave the panel's outputs and PWM off; the
             // guest asked the display on, so light it again.
             if let Err(error) = display.set_power(true) {
@@ -528,6 +532,12 @@ impl Scanout for KmsScanout {
                 ));
             }
             request_relight();
+        } else if lit {
+            // Off the boot CPU the mode set waits for a later flush there:
+            // queue the restore only once that flush applies it, or the
+            // pump could consume it first and the mode set's PWM loss
+            // would never be relit.
+            self.retime_pending = true;
         } else {
             cancel_relight();
         }
@@ -563,6 +573,13 @@ impl Scanout for KmsScanout {
             self.composition.flush(name, display, self.tsc_hz);
             let flushed = display.flush();
             finish_present(display, flushed)?;
+            if self.retime_pending && on_boot_cpu() {
+                self.retime_pending = false;
+                if self.panel.lit() {
+                    // The deferred mode set just applied on this CPU.
+                    request_relight();
+                }
+            }
         }
         self.follow_lid();
         self.follow_brightness();
@@ -727,6 +744,7 @@ impl KmsScanout {
             blank: false,
             next_look: host::rdtsc().saturating_add(tsc_hz.saturating_mul(LOOK_SECONDS)),
             looks: 0,
+            retime_pending: false,
             tsc_hz,
             reported: false,
             vblank_tsc: None,
