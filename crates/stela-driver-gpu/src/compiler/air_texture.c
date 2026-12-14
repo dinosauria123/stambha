@@ -1443,16 +1443,21 @@ read_texel(struct call *call, nir_def **result)
    nir_def *value;
    if (image) {
       nir_def *level;
+      /* A cube (array) read-write read fetches through the 2D-array face
+       * view, as the read-only path does: texel fetches take no cube
+       * dimension, and the face-layer index rides as the last component. */
+      bool cube_faces = shape->dim == GLSL_SAMPLER_DIM_CUBE;
       if (!image_level(call, &level) || !access_operand(call, texture->access) ||
-          !finished(call) || !(deref = read_texture_deref(call)))
+          !finished(call) ||
+          !(deref = cube_faces ? faces_deref(call) : read_texture_deref(call)))
          return false;
       if (clamps) {
-         struct tex size = {.op = nir_texop_txs, .texture = deref, .faces = false, .lod = level};
+         struct tex size = {.op = nir_texop_txs, .texture = deref, .faces = cube_faces, .lod = level};
          position = edge_clamped(call, position, emit(call, &size));
       }
       nir_def *coord = image_coord(call, position, face, layer, false);
       struct tex t = {.op = sample ? nir_texop_txf_ms : nir_texop_txf, .texture = deref,
-                      .coord = coord, .ms_index = sample, .lod = level};
+                      .coord = coord, .ms_index = sample, .faces = cube_faces, .lod = level};
       value = emit(call, &t);
    } else {
       nir_def *lod = NULL;
