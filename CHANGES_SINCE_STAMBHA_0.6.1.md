@@ -208,6 +208,10 @@ cargo xtask boot build
 
 ### リリース EFI（Intel ポートを残すため `xtask dist` ではなく直接ビルド）
 
+`stela-mesa` の `build.rs` は事前にビルド済みの GPU アーカイブを要求するため、
+クリーンツリーでこのコマンドを直接実行すると失敗する。先に上の
+`cargo xtask boot build`（または `cargo xtask gpu nvk`）でアーカイブを作っておくこと。
+
 ```sh
 cargo build --locked --manifest-path crates/stela-boot/Cargo.toml \
   --target x86_64-unknown-uefi --target-dir target/boot --release \
@@ -241,10 +245,14 @@ backup="$STELA/stela/BOOTX64.EFI.prev$(date +%Y%m%d-%H%M%S)"
 test ! -e "$backup"
 cp "$EFI/BOOTX64.EFI" "$backup"
 mv "$EFI/BOOTX64.EFI.new" "$EFI/BOOTX64.EFI"
-# setup.json の stela_version を sha256 の先頭 16 hex に更新（JSON 妥当性を確認）
+# setup.json の stela_version を sha256 の先頭 16 hex に更新し、
+# stela_release もビルドのバージョン（例: 0.6.5）に更新（JSON 妥当性を確認）
 ```
 退避済み: `BOOTX64.EFI.stela-backup`（0.6.1 オリジナル）, `.prev`〜`.prev6`。
 `setup.json.bak`〜`.bak7` も退避済み。
+
+`stela_release` を更新しないと、CLI はこのスティックを古いリリース（`Older`）と
+判定する。`stela_version` と `stela_release` は必ず同じ差し替えで更新すること。
 
 ---
 
@@ -257,7 +265,7 @@ mv "$EFI/BOOTX64.EFI.new" "$EFI/BOOTX64.EFI"
 ```sh
 # 先に ./resume-haswell-build.sh（または cargo xtask dist）で CLI を作る。
 ./target/release/stambha log /run/media/dino/EFI/EFI/stela/boot.log -o /tmp/boot.txt -y -n
-grep -n '^=== STAMBHA BOOT ' /tmp/boot.txt | tail -3   # 最新ブートの区間
+grep -nE '^=== (STAMBHA|STELA) BOOT ' /tmp/boot.txt | tail -3   # 最新ブートの区間（0.6.1 以前は STELA）
 ```
 
 FATAL は `STAMBHA FATAL`、停止は `STAMBHA STOPPED code=0x..`、再起動は

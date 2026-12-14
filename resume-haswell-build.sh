@@ -24,7 +24,7 @@ cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 export STELA_VULKAN_AMD=1
 export STELA_VULKAN_INTEL_HASVK=1
-unset STELA_RELEASE CLANG CXX 2>/dev/null || true
+unset STELA_RELEASE STELA_VULKAN_INTEL CLANG CXX 2>/dev/null || true
 
 # The .tools/gpu Python venv was copied from an older checkout.  Its scripts
 # keep that checkout's absolute shebang; meson then fails with ENOENT.

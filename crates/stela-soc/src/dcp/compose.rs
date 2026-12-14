@@ -294,7 +294,19 @@ impl Compose {
             let height = u64::from(layer.surface.height);
             for gy in 0..16u64 {
                 for gx in 0..16u64 {
-                    let at = iova + (gy * height / 16) * stride + (gx * width / 16) * 4;
+                    // A diagnostic only: a cropped or bypassed surface may
+                    // make the whole-surface arithmetic overflow, and the
+                    // scanout must still return. Skip such a sample.
+                    let sample = (|| {
+                        let row = gy.checked_mul(height)? / 16;
+                        let column = gx.checked_mul(width)? / 16;
+                        iova
+                            .checked_add(row.checked_mul(stride)?)?
+                            .checked_add(column.checked_mul(4)?)
+                    })();
+                    let Some(at) = sample else {
+                        continue;
+                    };
                     let mut pixel = [0u8; 4];
                     if matches!(pages.read(memory, at, &mut pixel), Ok(true)) {
                         sampled += 1;

@@ -10,8 +10,10 @@
 
 // The hooks are declared here rather than in stela/host.h: adding them to
 // that header would make every Mesa C unit that reads it compile again. The
-// image supplies the definitions in stela-boot's GPU code module; the hosted
-// harnesses supply them in their own hosts.
+// image supplies the definitions in stela-boot's GPU code module, which is
+// part of the companion split PR (#130); the hosted harnesses supply them in
+// their own hosts. A standalone #131 SWRAST image (without #130) has no
+// definitions for these three symbols and does not link a usable image.
 extern "C" {
 void *stela_libc_code_alloc(size_t size);
 int stela_libc_code_release(void *address, size_t size);

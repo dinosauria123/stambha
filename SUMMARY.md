@@ -181,6 +181,10 @@ Three separate problems remain, in the order they block each other.
   `stela_version` in `EFI/stela/setup.json` to the first 16 hex digits of its
   SHA-256. `stela.cfg` and `setup.json` live on the USB stick and are not in
   the repository, so they cannot be checked from the tree.
+- When replacing an older stick's loader, also update `stela_release` in
+  `EFI/stela/setup.json` to the build's version (for example `0.6.5`);
+  changing only `stela_version` leaves the CLI classifying the stick as
+  `Older`. `stela_version` and `stela_release` belong to the same swap.
 - Diagnostics: `./target/release/stambha log <boot.log> -o <out> -y`
   (`-o` overwrites its target; `log` has no dry run).
   The log is a 16 MiB ring; find `BOOT LOG FILE ... boot=N`.

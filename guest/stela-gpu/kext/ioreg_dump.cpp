@@ -62,6 +62,9 @@ void dump(unsigned round)
 			break;
 		}
 	}
+	/* The pinned XNU iterator retains the entries it visited until it is
+	 * released, on every finish or break path out of the loop above. */
+	iterator->release();
 
 	IOLog("STELA-IOREG round=%u END seen=%u busy=%u\n", round, seen, named);
 }

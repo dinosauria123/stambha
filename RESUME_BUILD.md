@@ -2027,7 +2027,7 @@ cd /home/dino/stambha-recovered
 USBまで書き込む場合（USBを挿したまま）:
 
 ```sh
-./resume-haswell-build.sh --write-usb
+./resume-haswell-build.sh --write-usb /run/media/dino/STELA
 ```
 
 手動で実行する場合:
@@ -2036,7 +2036,7 @@ USBまで書き込む場合（USBを挿したまま）:
 export PATH="$HOME/.cargo/bin:$PATH"
 export STELA_VULKAN_AMD=1
 export STELA_VULKAN_INTEL_HASVK=1
-unset STELA_RELEASE CLANG CXX
+unset STELA_RELEASE STELA_VULKAN_INTEL CLANG CXX
 
 cargo xtask gpu nvk --jobs 8
 cargo xtask dist

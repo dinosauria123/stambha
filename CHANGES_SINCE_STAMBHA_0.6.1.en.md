@@ -43,8 +43,9 @@ The stock EFI stopped at `no driver here runs Stambha's Metal device on this Int
 ## 4. Guest Metal plugin (`guest/stela-gpu/`)
 - `supportsFamily:` answers Apple8/9/10 and the negative "Common" families from the Apple7
   capability table (macOS 27 QuartzCore/MPSCore ask for them).
-- `newBufferWithBytesNoCopy:` no longer returns `nil` when import fails — it falls back to a
-  private allocation plus copy, logging `(copying)`.
+- `newBufferWithBytesNoCopy:` returns `nil` when the guest's pages cannot be wired:
+  it reports the failure instead of falling back to a private allocation plus copy,
+  which would break sharing (later caller writes and GPU writes would miss it).
 - IORegistry dump instrumentation in the kext; `OSBundleRequired = Root` in `Info.plist`.
 - UART console text is mirrored onto the GOP framebuffer and reclaimed after GPU retirement.
 
