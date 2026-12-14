@@ -1486,6 +1486,16 @@ pub fn build(jobs: u16) -> Result<()> {
                 .to_string_lossy(),
         )
     });
+    let names: Vec<&str> = choice.drivers.iter().map(|driver| driver.name).collect();
+    let list = names.join("\n") + "\n";
+    let changed = fs::read_to_string(&linked).ok().as_deref() != Some(list.as_str());
+    if changed {
+        // The archives below replace their old contents member by member: an
+        // interrupted rebuild must not leave the old driver names beside a
+        // half-replaced archive, so drop the list before touching them and
+        // write it only once both archives are whole.
+        let _ = fs::remove_file(&linked);
+    }
     let archive = directory.join("libstela-nvk.a");
     for (name, members) in [("libstela-vulkan.a", &whole), ("libstela-nvk.a", &lazy)] {
         let archive = directory.join(name);
@@ -1498,9 +1508,7 @@ pub fn build(jobs: u16) -> Result<()> {
             members.iter().map(|unit| &unit.output),
         )?;
     }
-    let names: Vec<&str> = choice.drivers.iter().map(|driver| driver.name).collect();
-    let list = names.join("\n") + "\n";
-    if fs::read_to_string(&linked).ok().as_deref() != Some(list.as_str()) {
+    if changed {
         fs::write(&linked, list)?;
     }
     println!(

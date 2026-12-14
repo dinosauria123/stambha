@@ -1112,14 +1112,14 @@ static BOOL claims(const StelaBlock *capabilities, NSInteger family)
 {
 	/* macOS 27's QuartzCore and MPSCore ask for Apple9/Apple10 and the
 	 * Common families (negative codes). The device claims Apple7's feature
-	 * set; those later aliases add no capability this device uses, so
-	 * answer them from the same table rather than refuse the client.
-	 * Only the validated aliases: Metal3/Metal4 (5001/5002) are real,
-	 * unsupported families the host omits from the capability block, so
-	 * they must keep answering NO. */
+	 * set; Apple8/Apple9 add no capability this device uses, so answer
+	 * them from the same table rather than refuse the client. Apple10 is
+	 * not claimed: its sampler features (e.g. lodBias) are not modeled, so
+	 * the public family answer must stay NO until they are. Metal3/Metal4
+	 * (5001/5002) are unsupported families and keep answering from the
+	 * capability table. */
 	if (claims(_capabilities, MTLGPUFamilyApple7)
-	    && (family < 0 || family == MTLGPUFamilyApple8 || family == MTLGPUFamilyApple9
-		|| family == MTLGPUFamilyApple10)) {
+	    && (family < 0 || family == MTLGPUFamilyApple8 || family == MTLGPUFamilyApple9)) {
 		return YES;
 	}
 	BOOL claimed = claims(_capabilities, family);

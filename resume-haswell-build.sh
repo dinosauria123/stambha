@@ -25,10 +25,18 @@ export PATH="$HOME/.cargo/bin:$PATH"
 export STELA_VULKAN_AMD=1
 export STELA_VULKAN_INTEL_HASVK=1
 unset STELA_RELEASE STELA_VULKAN_INTEL CLANG CXX 2>/dev/null || true
+# The build, the artifact check and `stambha update` name this directory.
+export CARGO_TARGET_DIR="$PWD/target"
 
 # The .tools/gpu Python venv was copied from an older checkout.  Its scripts
 # keep that checkout's absolute shebang; meson then fails with ENOENT.
 old_prefix='/run/media/dino/4b8444f7-7e98-465f-a723-8260395ac96a/stambha'
+# A venv interpreter link is not text, so the sed repair cannot retarget it:
+# remove a venv whose python3 link dangles, and the install step recreates it.
+if [ -L .tools/gpu/generators/bin/python3 ] && [ ! -e .tools/gpu/generators/bin/python3 ]; then
+    echo "== removing venv with a dangling interpreter link =="
+    rm -rf .tools/gpu/generators
+fi
 if grep -rIl "$old_prefix" .tools/gpu >/dev/null 2>&1; then
     echo "== fixing stale venv scripts in .tools/gpu =="
     # Escape the replacement for sed: the path may hold \ & or the delimiter.

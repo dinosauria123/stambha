@@ -40,7 +40,7 @@
 		<key>StelaIOReg</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
-			<string>com.stela.StelaIOReg</string>
+			<string>com.stela.StelaGPU</string>
 			<key>IOClass</key>
 			<string>StelaIOReg</string>
 			<key>IOMatchCategory</key>

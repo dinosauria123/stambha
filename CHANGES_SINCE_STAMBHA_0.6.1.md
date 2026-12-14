@@ -264,7 +264,8 @@ mv "$EFI/BOOTX64.EFI.new" "$EFI/BOOTX64.EFI"
 
 ```sh
 # 先に ./resume-haswell-build.sh（または cargo xtask dist）で CLI を作る。
-./target/release/stambha log /run/media/dino/EFI/EFI/stela/boot.log -o /tmp/boot.txt -y -n
+# `log` は -o の出力ファイルを上書きする（ドライランなし）。消してよいパスを指定する。
+./target/release/stambha log /run/media/dino/EFI/EFI/stela/boot.log -o /tmp/boot.txt -y
 grep -nE '^=== (STAMBHA|STELA) BOOT ' /tmp/boot.txt | tail -3   # 最新ブートの区間（0.6.1 以前は STELA）
 ```
 

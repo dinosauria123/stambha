@@ -268,17 +268,12 @@ fn the_engines_initial_variables_read_as_it_sets_them() {
         ask(&mut credentials, &mut counter(), 25, &[7, 0]),
         (-5i32 as u32, Vec::new())
     );
-    // The context pool's statistics (69) and resource usage (75) answer as
-    // empty data, so AppleCredentialManager can read them without the data
-    // provider this model does not have.
-    assert_eq!(
-        ask(&mut credentials, &mut counter(), 25, &69u32.to_le_bytes()),
-        (0, Vec::new())
-    );
-    assert_eq!(
-        ask(&mut credentials, &mut counter(), 25, &75u32.to_le_bytes()),
-        (0, Vec::new())
-    );
+    // The context pool's statistics (69) and resource usage (75) are
+    // answered by data providers this model does not have: their reads are
+    // refused as unmodeled instead of reported as empty success.
+    for variable in [69u32, 75] {
+        refused(&mut credentials, 25, &variable.to_le_bytes());
+    }
 }
 
 fn variable(id: u32) -> Vec<u8> {

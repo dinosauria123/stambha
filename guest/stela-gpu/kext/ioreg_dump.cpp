@@ -32,7 +32,7 @@ void dump(unsigned round)
 {
 	IOLog("STELA-IOREG round=%u BEGIN\n", round);
 
-	IOService *root = OSDynamicCast(IOService, IORegistryEntry::getRegistryRoot());
+	IOService *root = IOService::getServiceRoot();
 	IOLog("STELA-IOREG root busy=%u\n", root ? root->getBusyState() : 0);
 
 	IORegistryIterator *iterator =

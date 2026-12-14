@@ -2033,6 +2033,7 @@ USBまで書き込む場合（USBを挿したまま）:
 手動で実行する場合:
 
 ```sh
+set -e   # a failed build must not reach `stambha update` with an older binary
 export PATH="$HOME/.cargo/bin:$PATH"
 export STELA_VULKAN_AMD=1
 export STELA_VULKAN_INTEL_HASVK=1
