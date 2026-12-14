@@ -354,7 +354,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         key: u64,
         surface: u32,
     ) -> Result<(ReadBack, u32, u32, u32, u32)> {
-        let (texture, _, working_format, image, descriptor, base_layer, layers, extent) = self
+        let (texture, _, working_format, image, descriptor, _base_layer, layers, extent) = self
             .display_image(surface)
             .ok_or(Error::Unsupported("the surface keeps no working image"))?;
         self.begin_working_read_back(
@@ -363,7 +363,6 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             working_format,
             image,
             descriptor,
-            base_layer,
             layers,
             extent,
         )
@@ -377,7 +376,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         surface: u32,
         texture: u32,
     ) -> Result<(ReadBack, u32, u32, u32, u32)> {
-        let (texture, _, working_format, image, descriptor, base_layer, layers, extent) = self
+        let (texture, _, working_format, image, descriptor, _base_layer, layers, extent) = self
             .display_image_of(surface, texture)
             .ok_or(Error::Unsupported("the texture keeps no working image"))?;
         self.begin_working_read_back(
@@ -386,7 +385,6 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             working_format,
             image,
             descriptor,
-            base_layer,
             layers,
             extent,
         )
@@ -399,7 +397,6 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         working_format: Option<crate::metal::vulkan::Format>,
         image: Image,
         mut descriptor: TextureDescriptor,
-        base_layer: u64,
         layers: u32,
         extent: [u32; 2],
     ) -> Result<(ReadBack, u32, u32, u32, u32)> {
@@ -421,8 +418,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         descriptor.pixel_format = pixel_format;
         descriptor.array_length = u64::from(layers) + 2;
         let bytes_per_row = u64::from(width) * texel;
+        // The working image is zero-based, whatever array layer the source
+        // view was named through: its passes rendered layer 0 first, and the
+        // layer after them mirrors the planes. Reading at the view's base
+        // would take that mirror or another layer, not the rendered pixels.
         let region = Region {
-            slice: base_layer,
+            slice: 0,
             level: 0,
             origin: [0, 0, 0],
             size: [u64::from(width), u64::from(height), 1],

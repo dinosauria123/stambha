@@ -142,6 +142,11 @@ struct InFlight {
     workload: Workload,
     /// The platform's ticks when it was committed.
     committed: u64,
+    /// The device-wide order this work reached the queue, assigned at each
+    /// submission: a later commit held for an event runs behind an earlier
+    /// one, so the surface's newest writer is its last encode in this order,
+    /// not its highest commit serial. Zero until submitted.
+    submitted_order: u64,
     /// `vkQueueSubmit2` calls its work took, and the Vulkan command
     /// buffers they submitted.
     submits: u64,
@@ -449,6 +454,9 @@ pub(super) struct Queue {
     late_value: u64,
     /// The newest serial submitted to signal the timeline.
     timeline_serial: u64,
+    /// The device-wide order work last reached the queue, across
+    /// connections and Metal queues ([`InFlight::submitted_order`]).
+    submission_order: u64,
     /// The highest value submitted work or the CPU signals on each
     /// semaphore: a wait on no more than it is safe to submit.
     promised: Vec<(Semaphore, u64)>,
@@ -1167,6 +1175,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             pipelines: recording.pipelines,
             workload: recording.workload,
             committed: self.timing.now(),
+            submitted_order: 0,
             submits: 0,
             segments: 0,
             carries,
@@ -1870,6 +1879,20 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 .is_some_and(|segment| !segment.signals.is_empty()),
             "a submission ends with a signal"
         );
+        // The order the work reaches the device, not the order command
+        // buffers were committed: a later commit held for an event runs
+        // behind an earlier one, and the surface's newest writer is its last
+        // encode in this order.
+        self.queue.submission_order += 1;
+        let submitted_order = self.queue.submission_order;
+        if let Some(flight) = self
+            .queue
+            .in_flight
+            .iter_mut()
+            .find(|flight| flight.serial == held.serial)
+        {
+            flight.submitted_order = submitted_order;
+        }
         self.backend.submit(&held.segments)
     }
 
@@ -2569,9 +2592,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             self.queue.chunks.give(flight.chunks, self.submitted);
             // Its encodes are the display's writers only now that the
             // submission completed: held or refused flights publish
-            // nothing (a refused flight's segments never ran).
+            // nothing (a refused flight's segments never ran). Ordering is
+            // the submission order assigned as work reached the device.
             if !flight.refused {
-                self.publish_encoded(flight.encoded, flight.serial);
+                self.publish_encoded(flight.encoded, flight.submitted_order);
             }
             retired += 1;
             for (query_type, pool) in flight.pools {
@@ -2620,8 +2644,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         self.deferred = kept;
         self.peak_pinned = self.peak_pinned.max(pinned);
-        // Runs whose nulls failed stay out of the free list this pass.
-        if nulls.is_ok() {
+        // Runs whose nulls failed, or are still queued behind a blocked
+        // write, stay out of the free list this pass: a slot returns only
+        // after its own null has landed, so a later occupant's descriptor
+        // cannot be erased by its predecessor's deferred null.
+        if nulls.is_ok() && self.pending_nulls.is_empty() {
             self.descriptors
                 .retire_with(|release| !self.queue.reads(release));
         }

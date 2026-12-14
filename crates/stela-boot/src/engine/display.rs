@@ -120,6 +120,11 @@ pub struct GopScanout {
     probe_every: u64,
     #[cfg(feature = "nvk")]
     next_probe: u64,
+    /// The kept frame's rows are a GPU read-back's working image, not the
+    /// CPU's composition of the guest's planes: a later partial composition
+    /// keeps them as its bottom layer ([`Scanout::keeps_read_back`]).
+    #[cfg(feature = "nvk")]
+    read_back: bool,
 }
 
 /// The screen and the frame kept for it ([`GopScanout`]).
@@ -523,6 +528,10 @@ impl Scanout for MirroredScanout {
         self.scanout.refresh_rates()
     }
 
+    fn keeps_read_back(&self) -> bool {
+        self.scanout.keeps_read_back()
+    }
+
     /// A frame the GPU composes is not kept here: the mirror holds the
     /// frames the CPU composes.
     fn try_present_gpu(
@@ -587,6 +596,8 @@ impl GopScanout {
             probe_every,
             #[cfg(feature = "nvk")]
             next_probe: host::rdtsc().saturating_add(probe_every),
+            #[cfg(feature = "nvk")]
+            read_back: false,
         };
         let frame = StagedFrame::new(width * 4, height);
         if mirror {
@@ -737,6 +748,12 @@ impl Scanout for GopScanout {
         with_staged(|staged| match staged {
             Some(staged) => {
                 staged.frame.store(rows);
+                // The frame is the CPU's composition again: a later partial
+                // composition replaces its bottom layer from the planes.
+                #[cfg(feature = "nvk")]
+                {
+                    self.read_back = false;
+                }
                 PRESENTS.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
@@ -991,6 +1008,10 @@ impl Scanout for GopScanout {
                 };
                 gpu.release(read);
                 decoded?;
+                // The kept rows are the GPU's working image now: a later
+                // partial composition keeps them under its layers instead of
+                // rebuilding the desktop from the guest's older planes.
+                self.read_back = true;
                 if log {
                     crate::output::arguments(format_args!(
                         "SCANOUT gpu read n={n} serial={serial} surface={surface} texture={texture} \
@@ -1085,10 +1106,19 @@ impl Scanout for GopScanout {
         let mut kept_sampled = 0u64;
         let mut kept_nonblack = 0u64;
         let mut kept_first = None;
+        let full = damage.is_none();
         let result = with_staged(|staged| match staged {
             Some(staged) => {
                 PRESENTS.fetch_add(1, Ordering::Relaxed);
                 let filled = staged.frame.fill(damage, &mut wrapped);
+                if filled.is_ok() && full {
+                    // Every row came from the planes again: the kept frame is
+                    // the CPU's composition, not a GPU read-back.
+                    #[cfg(feature = "nvk")]
+                    {
+                        self.read_back = false;
+                    }
+                }
                 if log {
                     for y in (0..height).step_by(64) {
                         for (x, pixel) in staged
@@ -1124,6 +1154,17 @@ impl Scanout for GopScanout {
             ));
         }
         result
+    }
+
+    fn keeps_read_back(&self) -> bool {
+        #[cfg(feature = "nvk")]
+        {
+            self.read_back
+        }
+        #[cfg(not(feature = "nvk"))]
+        {
+            false
+        }
     }
 }
 

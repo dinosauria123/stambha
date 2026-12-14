@@ -546,14 +546,16 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             })
     }
 
-    /// Publishes committed encoded writers at submission serial `serial`:
-    /// each surface's last writer becomes the texture that encoded it,
-    /// unless a newer submission already published (GPU submission order,
-    /// not retirement poll order, decides the final writer).
+    /// Publishes committed encoded writers at device submission order
+    /// `order`: each surface's last writer becomes the texture that encoded
+    /// it, unless work that reached the device later already published.
+    /// The order is the queue's submission order — a later commit held for
+    /// an event runs behind an earlier one — not the commit serial and not
+    /// the retirement poll order.
     pub(in crate::metal::device) fn publish_encoded(
         &mut self,
         encoded: Vec<(u32, u32)>,
-        serial: u64,
+        order: u64,
     ) {
         for (surface, texture) in encoded {
             match self
@@ -562,12 +564,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 .find(|(known, _, _)| *known == surface)
             {
                 Some(slot) => {
-                    if serial >= slot.2 {
+                    if order >= slot.2 {
                         slot.1 = texture;
-                        slot.2 = serial;
+                        slot.2 = order;
                     }
                 }
-                None => self.encoded_writers.push((surface, texture, serial)),
+                None => self.encoded_writers.push((surface, texture, order)),
             }
         }
     }

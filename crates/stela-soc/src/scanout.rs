@@ -252,6 +252,15 @@ pub trait Scanout {
         Ok(false)
     }
 
+    /// Whether the rows [`Self::try_present_rows`] fills sit beneath a frame
+    /// the sink took from a GPU read-back, not from the guest's planes: the
+    /// damaged-row composer then keeps the sink's pixels for the bottom
+    /// layer instead of replacing them with the (by then stale) planes, so a
+    /// cursor-only update blends onto the desktop already on screen.
+    fn keeps_read_back(&self) -> bool {
+        false
+    }
+
     /// The refresh rates in millihertz the monitor runs [`Self::mode`] at,
     /// fastest first, [`Self::refresh_millihertz`] among them: what the
     /// model advertises for the mode.
@@ -1171,8 +1180,15 @@ fn present_rows(
 ) -> Result<()> {
     let mode = sink.mode();
     let height = mode.height as usize;
+    // Only a partial composition can keep the sink's rows: a whole frame
+    // (`None`) is composed from the planes again.
+    let over_kept = damage.is_some() && sink.keeps_read_back();
     if sink.try_present_rows(damage.clone(), &mut |y, row| {
-        rows.compose(y, row, &mut read)
+        if over_kept {
+            rows.compose_kept(y, row, &mut read)
+        } else {
+            rows.compose(y, row, &mut read)
+        }
     })? {
         composed.current = false;
         return Ok(());
@@ -1309,7 +1325,29 @@ impl<'a> Rows<'a> {
         out: &mut [u8],
         read: &mut impl FnMut(usize, u64, &mut [u8]) -> bool,
     ) -> Result<()> {
-        if !self.direct_base {
+        self.compose_rows(y, out, read, false)
+    }
+
+    /// [`Self::compose`] over the pixels `out` already holds, which the sink
+    /// took from a GPU read-back: the bottom layer's pixels are those, not
+    /// the guest's planes, and the layers above blend over them.
+    fn compose_kept(
+        &mut self,
+        y: usize,
+        out: &mut [u8],
+        read: &mut impl FnMut(usize, u64, &mut [u8]) -> bool,
+    ) -> Result<()> {
+        self.compose_rows(y, out, read, true)
+    }
+
+    fn compose_rows(
+        &mut self,
+        y: usize,
+        out: &mut [u8],
+        read: &mut impl FnMut(usize, u64, &mut [u8]) -> bool,
+        kept: bool,
+    ) -> Result<()> {
+        if !kept && !self.direct_base {
             out.as_chunks_mut::<4>().0.fill([0, 0, 0, 0xff]);
         }
         self.drawn.clear();
@@ -1334,6 +1372,12 @@ impl<'a> Rows<'a> {
             let out = &mut out[xs[0] * 4..xs[1] * 4];
             let read = &mut |iova: u64, bytes: &mut [u8]| read(index, iova, bytes);
             if index == 0 && self.direct_base {
+                if kept {
+                    // The kept pixels are this layer's, rendered on the GPU
+                    // and already opaque: reading the plane here would
+                    // replace the desktop with older guest pixels.
+                    continue;
+                }
                 // The bottom layer covers the screen: its alpha plane says
                 // nothing about the pixels shown over black. Take its color
                 // plane as opaque; a GPU that did not write a two-plane

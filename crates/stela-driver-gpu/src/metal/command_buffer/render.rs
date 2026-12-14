@@ -1583,6 +1583,15 @@ impl CommandBuffer {
                 }),
             "pipeline leaves a color slot unused that the pass binds",
         )?;
+        // The depth and stencil slots follow the color rule: without the
+        // feature a pipeline's undefined format cannot pair with a pass's
+        // real attachment.
+        ensure(
+            self.unused_attachments
+                || (plan.depth_format.is_some() || pass.depth_format.is_none())
+                    && (plan.stencil_format.is_some() || pass.stencil_format.is_none()),
+            "pipeline leaves a depth or stencil slot unused that the pass binds",
+        )?;
         ensure(
             (0..MAX_COLOR_ATTACHMENTS)
                 .all(|index| matches(plan.color_formats[index], pass.color_formats[index])),
