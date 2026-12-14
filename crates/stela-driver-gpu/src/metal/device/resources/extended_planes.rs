@@ -591,7 +591,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     pub(in crate::metal::device) fn display_copy(
         &self,
         surface: u32,
-    ) -> Option<(BufferRef, u64, u32, u32)> {
+    ) -> Option<(BufferRef, u64, u32, u32, u32)> {
         self.resources
             .extended_planes
             .iter()
@@ -626,6 +626,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     color_offset,
                     copy.color_bytes_per_row,
                     height as u32,
+                    id,
                 ))
             })
     }

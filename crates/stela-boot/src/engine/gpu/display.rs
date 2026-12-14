@@ -141,6 +141,15 @@ impl GpuScanout {
         self.pending.as_ref().map(|read| read.present)
     }
 
+    /// Returns one stalled-read slot for `generation`: a completed read
+    /// proves the device is retiring staging again, while reads released
+    /// after expiry stay charged until completions like this one.
+    pub(in crate::engine) fn note_completed(&mut self, generation: u64) {
+        if self.stalled.0 == generation {
+            self.stalled.1 = self.stalled.1.saturating_sub(1);
+        }
+    }
+
     /// Runs `body` under the generation reader guard of the device that
     /// made `read`: copy-out from its staging memory cannot race the
     /// device replacement that frees it. `None` once that generation ended.
@@ -283,7 +292,6 @@ impl GpuScanout {
                     });
                     // This turn drained the spent read-backs it freed:
                     // their staging capacity is returned.
-                    self.stalled.1 = 0;
                     self.pending_age = 0;
                     return Ok(());
                 }
@@ -316,7 +324,6 @@ impl GpuScanout {
                             generation,
                             offer: self.offer_counter,
                         });
-                        self.stalled.1 = 0;
                         self.pending_age = 0;
                         return Ok(());
                     }

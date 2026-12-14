@@ -287,9 +287,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .ok_or(Error::Unsupported(
                 "a display frame without a two-plane surface",
             ))?;
-        let (source, color_offset, bytes_per_row, height) = self
+        let (source, color_offset, bytes_per_row, height, texture) = self
             .display_copy(layer.surface)
             .ok_or(Error::Unsupported("the surface keeps no device copy"))?;
+        // Pin the source texture for this key-0 copy, as the working-image
+        // read-back does: its connection-scoped release must wait for it.
+        self.add_readers(super::resources::Readers::Texture, texture);
         let color_bytes = u64::from(bytes_per_row) * u64::from(height);
         ensure(
             color_bytes <= scanout.bytes,
@@ -451,9 +454,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         surface: u32,
     ) -> Result<(ReadBack, u32, u32)> {
         self.ensure_admission()?;
-        let (source, offset, bytes_per_row, height) = self
+        let (source, offset, bytes_per_row, height, texture) = self
             .display_copy(surface)
             .ok_or(Error::Unsupported("the surface keeps no device copy"))?;
+        self.add_readers(super::resources::Readers::Texture, texture);
         let read = self.begin_buffer_read_back(key, source, offset, bytes_per_row, height)?;
         Ok((read, bytes_per_row, height))
     }

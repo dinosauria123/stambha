@@ -843,6 +843,7 @@ impl Scanout for GopScanout {
                 let surface = read.surface;
                 let texture = read.texture;
                 let codes = read.codes;
+                gpu.note_completed(read.generation);
                 if !codes && bpr < width * texel {
                     gpu.release(read);
                     return Err(refuse!(
