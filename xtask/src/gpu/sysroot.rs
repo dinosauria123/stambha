@@ -155,22 +155,47 @@ impl Sysroot {
             .into_iter()
             .flatten()
             .find(|path| {
-                path.is_file()
-                    && std::process::Command::new(path)
-                        .arg("--libdir")
-                        .output()
-                        .ok()
-                        .is_some_and(|out| {
-                            out.status.success()
-                                && std::fs::read_dir(String::from_utf8_lossy(&out.stdout).trim())
-                                    .is_ok_and(|entries| {
-                                        entries.filter_map(Result::ok).any(|entry| {
-                                            let name = entry.file_name();
-                                            let name = name.to_string_lossy();
-                                            name.starts_with("libLLVM") && name.contains(".so")
-                                        })
-                                    })
-                        })
+                if !path.is_file() {
+                    return false;
+                }
+                let Ok(libdir) = std::process::Command::new(path).arg("--libdir").output()
+                else {
+                    return false;
+                };
+                if !libdir.status.success() {
+                    return false;
+                }
+                let libdir = String::from_utf8_lossy(&libdir.stdout).trim().to_owned();
+                let has_shared = std::fs::read_dir(&libdir).is_ok_and(|entries| {
+                    entries.filter_map(Result::ok).any(|entry| {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        name.starts_with("libLLVM") && name.contains(".so")
+                    })
+                });
+                if !has_shared {
+                    return false;
+                }
+                // The candidate's own `--link-shared` names the library Meson
+                // will link (`-lLLVM-17`): it must live in the libdir this
+                // candidate reports, or another version's library would be
+                // selected beside it.
+                let Ok(shared) = std::process::Command::new(path).arg("--link-shared").output()
+                else {
+                    return false;
+                };
+                if !shared.status.success() {
+                    return false;
+                }
+                let flag = String::from_utf8_lossy(&shared.stdout);
+                let flag = flag.trim();
+                let name = flag.strip_prefix("-l").unwrap_or(flag);
+                let file = if name.ends_with(".so") {
+                    name.to_owned()
+                } else {
+                    format!("lib{name}.so")
+                };
+                std::path::Path::new(&libdir).join(file).is_file()
             })
             .map_or(String::new(), |path| {
                 format!("llvm-config = '{}'\n", slashed(&path))
