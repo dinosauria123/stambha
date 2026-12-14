@@ -317,7 +317,7 @@ pub struct RecycleReport {
 /// Whose memory the readers of a destroyed resource read
 /// ([`Device::add_readers`]).
 #[derive(Clone, Copy, Debug)]
-enum Readers {
+pub(super) enum Readers {
     Buffer,
     Texture,
     Heap,
@@ -721,7 +721,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
 
     /// Notes that the readers of what is released now read the memory of
     /// `owner`'s `slot`.
-    fn add_readers(&mut self, owner: Readers, slot: u32) {
+    pub(super) fn add_readers(&mut self, owner: Readers, slot: u32) {
         let readers = match owner {
             Readers::Buffer => &mut self.resources.buffer_readers,
             Readers::Texture => &mut self.resources.texture_readers,

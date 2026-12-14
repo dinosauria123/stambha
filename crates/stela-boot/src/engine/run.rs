@@ -1153,7 +1153,12 @@ pub(super) fn run<H: Host>(
         // its own (`super::watch_guest`).
         // A stop the machine made itself, a reset among them, goes first.
         let slice_ended = waiting || matches!(stop, Stop::Budget) && !budget_reached;
-        let panicked = super::watch_guest().filter(|_| slice_ended);
+        // A crash halt (`--stop-on-crash`) outranks a guest reset requested
+        // in the same slice: the halt is the dev boot's whole point.
+        let panicked = super::watch_guest().filter(|halt| {
+            slice_ended
+                || matches!(halt, Stop::Reset(reset) if reset.transition == Transition::Halt)
+        });
         let sliced = slice_ended && panicked.is_none();
         let now = host::rdtsc();
         if !sliced {

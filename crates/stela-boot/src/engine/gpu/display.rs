@@ -65,10 +65,13 @@ pub(in crate::engine) struct GpuScanout {
     /// The last composition was one untransformed full-frame layer: only
     /// then may a read-back's rows replace the composed frame as-is.
     simple_offer: bool,
-    /// Stalled reads released while still outstanding: their staging
-    /// buffers stay allocated until the device frees them, so reissues
-    /// are capped ([`Self::start_probe`]).
-    stalled: u32,
+    /// Monotonic counter of compositions offered: a read captures the
+    /// offer it started under, and stages only while it is still current.
+    offer_counter: u64,
+    /// Stalled reads released while still outstanding on `stalled_generation`:
+    /// their staging buffers stay allocated until the device frees them,
+    /// so reissues are capped per generation ([`Self::start_probe`]).
+    stalled: (u64, u32),
     /// TSC ticks before the first probe; zero starts at once. Set to hold
     /// probes back while a long shader compile runs.
     start_after: u64,
@@ -100,6 +103,10 @@ pub(in crate::engine) struct DisplayRead {
     /// in the turn that started it: completion and release name it, so a
     /// replacement device's reads are checked against their own device.
     pub(in crate::engine) generation: u64,
+    /// The offer counter at the read's start: staging is allowed only
+    /// while it is still the current offer (same surface, same content
+    /// epoch), never for a newer swap reusing the surface id.
+    pub(in crate::engine) offer: u64,
 }
 
 impl GpuScanout {
@@ -165,6 +172,11 @@ impl GpuScanout {
         self.simple_offer
     }
 
+    /// The current offer counter, stamped onto reads at their start.
+    pub(in crate::engine) fn current_offer(&self) -> u64 {
+        self.offer_counter
+    }
+
     /// Starts a read of the known surface's working image; `present` decodes
     /// it into the screen, else it is only logged.
     pub(in crate::engine) fn start_probe(
@@ -182,10 +194,16 @@ impl GpuScanout {
             // copy is outstanding, so reissues are capped: past the cap,
             // keep waiting on the current read instead of allocating more.
             self.pending_age = 0;
-            if self.stalled >= 4 {
+            // The cap is per device generation: a replacement device holds
+            // none of the old generation's staging buffers.
+            let generation = self.pending.as_ref().map_or(0, |read| read.generation);
+            if self.stalled.0 != generation {
+                self.stalled = (generation, 0);
+            }
+            if self.stalled.1 >= 4 {
                 return Ok(());
             }
-            self.stalled += 1;
+            self.stalled.1 += 1;
             if let Some(read) = self.pending.take() {
                 let service = self.service.clone();
                 let epoch = read.generation;
@@ -257,6 +275,7 @@ impl GpuScanout {
                         codes: false,
                         present,
                         generation,
+                        offer: self.offer_counter,
                     });
                     self.pending_age = 0;
                     return Ok(());
@@ -288,6 +307,7 @@ impl GpuScanout {
                             codes: true,
                             present,
                             generation,
+                            offer: self.offer_counter,
                         });
                         self.pending_age = 0;
                         return Ok(());
@@ -368,7 +388,8 @@ pub(in crate::engine) fn compose_framebuffer(
             next_surface: 0,
             next_textures: Vec::new(),
             simple_offer: false,
-            stalled: 0,
+            offer_counter: 0,
+            stalled: (0, 0),
             start_after: 0,
             pending_age: 0,
         });
@@ -379,6 +400,7 @@ pub(in crate::engine) fn compose_framebuffer(
         && layers[0].source == layers[0].destination
         && layers[0].source[0] == 0
         && layers[0].source[1] == 0;
+    gpu.offer_counter = gpu.offer_counter.wrapping_add(1);
     match start {
         true => gpu.start_probe(present),
         false => Ok(()),

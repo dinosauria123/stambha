@@ -743,7 +743,7 @@ uses_threadgroup(struct stela_air_metadata *m, LLVMValueRef fn)
  * entry inlining was skipped for) must still see a helper's discard and
  * globals, or pipeline planning decides self-tests/early tests on facts
  * the later compile contradicts. */
-static void
+static bool
 entry_facts(const struct stela_air_metadata *m, LLVMValueRef fn, uint64_t *threadgroup_bytes,
             bool *discards)
 {
@@ -803,17 +803,12 @@ entry_facts(const struct stela_air_metadata *m, LLVMValueRef fn, uint64_t *threa
    }
    #undef PUSH
    if (!collected) {
-      /* Allocation failed mid-walk: fall back to the entry body alone
-       * (discards already seen stay seen). */
+      /* Allocation failed mid-walk: facts would be incomplete, and a
+       * discarding helper could be missed entirely. Propagate instead of
+       * publishing entry-only facts as complete. */
       free(seen);
       free(work);
-      work = NULL;
-      work_count = work_capacity = 0;
-      seen = malloc(sizeof(*seen));
-      seen_count = seen ? 1 : 0;
-      seen_capacity = seen_count;
-      if (seen)
-         seen[0] = fn;
+      return false;
    }
    for (LLVMValueRef global = LLVMGetFirstGlobal(m->module); global;
         global = LLVMGetNextGlobal(global)) {
@@ -832,23 +827,9 @@ entry_facts(const struct stela_air_metadata *m, LLVMValueRef fn, uint64_t *threa
          }
       }
    }
-   if (!seen_count) {
-      /* No allocation at all: the pre-transitive behaviour, entry body only
-       * (discards were not scanned either in that case). */
-      for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
-           block = LLVMGetNextBasicBlock(block)) {
-         for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst;
-              inst = LLVMGetNextInstruction(inst)) {
-            LLVMValueRef callee = LLVMIsACallInst(inst) ? LLVMGetCalledValue(inst) : NULL;
-            size_t bytes = 0;
-            const char *name = callee && LLVMIsAFunction(callee) ? LLVMGetValueName2(callee, &bytes) : NULL;
-            *discards |= name && bytes == strlen("air.discard_fragment") &&
-                         !memcmp(name, "air.discard_fragment", bytes);
-         }
-      }
-   }
    free(seen);
    free(work);
+   return true;
 }
 
 /* This is reflection admission, not a change to executable/NIR admission.
@@ -2760,7 +2741,8 @@ stela_air_metadata_stage(struct stela_air_metadata *m, LLVMValueRef fn,
       return fail(m, STELA_AIR_METADATA, "selected entry is not a supported render stage");
    r->entry.input_count = r->arguments.count;
    r->entry.inputs = r->inputs; r->entry.outputs = r->outputs;
-   entry_facts(m, fn, &r->entry.threadgroup_bytes, &r->entry.discards);
+   if (!entry_facts(m, fn, &r->entry.threadgroup_bytes, &r->entry.discards))
+      return fail(m, STELA_AIR_ALLOCATION, "entry facts allocation failed");
    for (unsigned i = 0; i < r->entry.input_count; i++) {
       struct stela_air_stage_io *io = &r->inputs[i];
       /* Control points name their members instead. */
@@ -3365,7 +3347,10 @@ inspect(const void *bitcode, size_t size, const struct stela_air_constants *cons
          .imageblock_bytes = entries[i].kernel.imageblock_size,
       };
       bool discards;
-      entry_facts(&m, entries[i].fn, &entry.threadgroup_bytes, &discards);
+      if (!entry_facts(&m, entries[i].fn, &entry.threadgroup_bytes, &discards)) {
+         fail(&m, STELA_AIR_ALLOCATION, "entry facts allocation failed");
+         goto done;
+      }
       if (!visit(&info, &entry, data)) {
          fail(&m, STELA_AIR_LIMIT, "AIR manifest receiver refused entry");
          goto done;

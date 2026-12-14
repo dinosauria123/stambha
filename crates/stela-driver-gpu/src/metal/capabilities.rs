@@ -18,6 +18,7 @@ use super::{
         SparsePageSize, TextureType,
     },
     pixel_format::{Compression, Description, Encoding, Kind, PixelFormat, Planes, Realization},
+    binding::{HeapArray, HeapLayout as DescriptorHeapLayout},
     resource::{raw_rendered, raw_texel_format},
     vertex::VertexFormat,
     vulkan::{
@@ -1772,7 +1773,19 @@ impl Derivation<'_> {
             && limits.max_descriptor_set_update_after_bind_storage_images
                 >= TIER2_ARGUMENT_RESOURCES
             && limits.max_descriptor_set_update_after_bind_samplers >= TIER2_ARGUMENT_SAMPLERS
-            && limits.max_sampler_allocation_count >= TIER2_ARGUMENT_SAMPLERS;
+            && limits.max_sampler_allocation_count >= TIER2_ARGUMENT_SAMPLERS
+            // The heap actually allocated must hold the tier's counts: the
+            // layout clamps some devices (Haswell's hasvk to a few hundred
+            // descriptors) far below what their limits advertise.
+            && DescriptorHeapLayout::of(self.device)
+                .count(HeapArray::Samplers)
+                >= TIER2_ARGUMENT_SAMPLERS
+            && DescriptorHeapLayout::of(self.device)
+                .count(HeapArray::SampledImages)
+                >= TIER2_ARGUMENT_RESOURCES
+            && DescriptorHeapLayout::of(self.device)
+                .count(HeapArray::StorageImages)
+                >= TIER2_ARGUMENT_RESOURCES;
         let tier1 = self.check(shader(
             "argument buffers",
             bindless,

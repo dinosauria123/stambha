@@ -410,7 +410,9 @@ pub struct UsbCables {
     pub system_control: bool,
     /// Leave the keyboard and pointer's hub port disconnected. macOS then
     /// creates no `IOUSBHostInterface`s for the modeled HID function, whose
-    /// DriverKit match can hold the IORegistry root busy.
+    /// DriverKit match can hold the IORegistry root busy. A `system_control`
+    /// input keeps the port connected (its sleep report rides it), so this
+    /// flag has no effect then.
     pub hide_input: bool,
     /// An emulated Magic Trackpad 2 fed the host's touch frames, on the
     /// hub's last port at full speed; refused by a build without

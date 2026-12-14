@@ -192,7 +192,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             }
         };
         self.book_memory(memory, bytes, || format!("scanout buffer of {bytes} bytes"));
-        let (buffer, imported_address) = self.addressed(memory, bytes)?;
+        let (buffer, imported_address) = match self.addressed(memory, bytes) {
+            Ok(addressed) => addressed,
+            Err(error) => {
+                if let Some(allocation) = native_allocation {
+                    self.release_for(Scope::DEVICE, |device| {
+                        device.defer(Object::Buffer(allocation.buffer));
+                        device.release_memory(allocation.memory, allocation.allocated);
+                    });
+                }
+                return Err(error);
+            }
+        };
         let (address, native) = match native_allocation {
             Some(allocation) => (
                 allocation.address,
@@ -390,6 +401,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         extent: [u32; 2],
     ) -> Result<(ReadBack, u32, u32, u32, u32)> {
         self.ensure_admission()?;
+        // Register this read's reader on the source texture: the copy
+        // commits under key 0, which the texture's connection-scoped
+        // release would not otherwise see, and could destroy the working
+        // image while the copy still reads it.
+        self.add_readers(super::resources::Readers::Texture, texture);
         let [width, height] = extent;
         // The working image holds its texels in the format it was made with,
         // in `layers + 2` array layers.

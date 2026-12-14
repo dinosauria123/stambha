@@ -636,11 +636,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// contents stay valid for recorded work until nothing that may read
     /// them is pending, and no later recording can reach the slot before
     /// the null lands (runs return to the free list only at that point).
-    /// Samplers keep their descriptors ([`Self::null_descriptor`]).
+    /// Samplers queue too: without `PARTIALLY_BOUND` every remaining slot
+    /// of the statically used sampler binding must stay valid, so a freed
+    /// sampler restores the backend's null sampler at retirement.
     fn defer_nulls(&mut self, release: pins::Release, array: HeapArray, first: u32, length: u32) {
-        if array != HeapArray::Samplers {
-            self.pending_nulls.push_back((release, array, first, length));
-        }
+        self.pending_nulls.push_back((release, array, first, length));
     }
 
     /// Nulls every freed run whose readers have finished, in release
@@ -674,9 +674,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// recorded later reads a null surface for it instead of the destroyed
     /// view the slot held (boots 237-239: hasvk recording dereferenced a
     /// freed view's image for a reused slot and faulted in the system
-    /// engine). Samplers keep theirs: the backend's null sampler handle is
-    /// its own. Called only at retirement ([`Self::flush_pending_nulls`]),
-    /// when no recorded work can still read the slot.
+    /// engine). Samplers restore the backend's own null sampler, a real
+    /// handle valid without `nullDescriptor`. Called only at retirement
+    /// ([`Self::flush_pending_nulls`]), when no recorded work can still
+    /// read the slot.
     fn null_descriptor(&mut self, array: HeapArray, index: u32) -> Result<()> {
         let descriptor = match array {
             HeapArray::SampledImages => Descriptor::SampledImage(ImageView(0)),
@@ -687,7 +688,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             HeapArray::StorageTexelBuffers => {
                 Descriptor::StorageTexelBuffer(BufferView(0))
             }
-            HeapArray::Samplers => return Ok(()),
+            HeapArray::Samplers => Descriptor::Sampler(self.backend.null_sampler()),
         };
         self.backend.write_descriptor(index, descriptor)
     }

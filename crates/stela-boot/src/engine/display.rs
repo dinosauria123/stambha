@@ -681,11 +681,15 @@ impl Scanout for GopScanout {
         if on {
             #[cfg(feature = "nvk")]
             crate::engine::gpu::display::request_relight();
+            Ok(())
         } else {
             #[cfg(feature = "nvk")]
             crate::engine::gpu::display::cancel_relight();
+            // The firmware framebuffer has no power control: report the
+            // refusal (as the default sink does) instead of a success
+            // that leaves the monitor lit, keeping the cancellation.
+            Err(refuse!("the firmware framebuffer cannot be turned off"))
         }
-        Ok(())
     }
 
     fn present(&mut self, rows: &[u8]) -> Result<()> {
@@ -917,11 +921,15 @@ impl Scanout for GopScanout {
                     return Ok(());
                 }
                 // A later composition may have stopped offering this
-                // read's surface while it was pending, or may offer it
-                // transformed under other layers: its rows are no longer
-                // the frame as-is, so release it unstaged (the CPU
+                // read's surface while it was pending, may offer it
+                // transformed under other layers, or may offer newer
+                // content under the same surface id: its rows are no
+                // longer the frame as-is, so release it unstaged (the CPU
                 // composition already staged stands).
-                if !gpu.offers(surface) || !gpu.simple_offer() {
+                if !gpu.offers(surface)
+                    || !gpu.simple_offer()
+                    || read.offer != gpu.current_offer()
+                {
                     gpu.release(read);
                     return Ok(());
                 }

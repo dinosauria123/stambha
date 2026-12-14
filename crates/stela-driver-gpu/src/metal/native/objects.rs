@@ -201,6 +201,7 @@ pub(super) fn imported_buffer<T>(
 
 pub(super) fn image<T>(
     info: &ImageInfo,
+    drm_modifier: bool,
     build: impl FnOnce(&vk::ImageCreateInfo<'_>) -> Result<T>,
 ) -> Result<T> {
     let formats: Vec<vk::Format> = info.view_formats.iter().copied().map(format).collect();
@@ -227,7 +228,7 @@ pub(super) fn image<T>(
     if !formats.is_empty() {
         create = create.push_next(&mut list);
     }
-    if info.linear.is_some() {
+    if info.linear.is_some() && drm_modifier {
         create = create.push_next(&mut linear);
     }
     build(&create)

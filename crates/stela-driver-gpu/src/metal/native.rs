@@ -3045,7 +3045,10 @@ impl Backend for NativeBackend {
     }
 
     fn image_requirements(&mut self, info: &ImageInfo) -> Result<Requirements> {
-        objects::image(info, |create| {
+        objects::image(
+            info,
+            self.snapshot.features.image_drm_format_modifier,
+            |create| {
             let info = vk::DeviceImageMemoryRequirements::default().create_info(create);
             let mut requirements = vk::MemoryRequirements2::default();
             // SAFETY: the create info outlives the call.
@@ -3214,7 +3217,10 @@ impl Backend for NativeBackend {
         if let Some(made) = self.premade.take(&key) {
             return self.premade_image(made, info, started);
         }
-        let image = objects::image(info, |create| {
+        let image = objects::image(
+            info,
+            self.snapshot.features.image_drm_format_modifier,
+            |create| {
             // SAFETY: the create info and its chain outlive the call.
             unsafe { self.device.create_image(create, None) }.map_err(failure)
         })?;
@@ -3277,7 +3283,10 @@ impl Backend for NativeBackend {
         memory: Memory,
         offset: u64,
     ) -> Result<Image> {
-        let image = objects::image(info, |create| {
+        let image = objects::image(
+            info,
+            self.snapshot.features.image_drm_format_modifier,
+            |create| {
             // SAFETY: the create info and its chain outlive the call.
             unsafe { self.device.create_image(create, None) }.map_err(failure)
         })?;
@@ -3307,7 +3316,10 @@ impl Backend for NativeBackend {
         &mut self,
         info: &ImageInfo,
     ) -> Result<(Image, SparseImageRequirements)> {
-        let image = objects::image(info, |create| {
+        let image = objects::image(
+            info,
+            self.snapshot.features.image_drm_format_modifier,
+            |create| {
             // SAFETY: the create info and its chain outlive the call.
             unsafe { self.device.create_image(create, None) }.map_err(failure)
         })?;
@@ -3651,6 +3663,10 @@ impl Backend for NativeBackend {
             unsafe { self.device.update_descriptor_sets(&[*write], &[]) }
         });
         Ok(())
+    }
+
+    fn null_sampler(&self) -> Sampler {
+        Sampler(raw(self.null_sampler))
     }
 
     fn maps_words(&self) -> bool {

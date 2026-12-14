@@ -163,6 +163,10 @@ fn allocate(size: usize) -> Result<u64, c_int> {
 }
 
 fn release(address: u64, size: usize) -> Result<(), c_int> {
+    // No slice suspension while the window lock is held below: the table
+    // guard ends before the window operations, whose shootdown may
+    // allocate, and a suspended owner would strand spinners behind it.
+    slice::without_yields(|| {
     let count = size.div_ceil(PAGE as usize);
     let taken = with(|table| {
         let starts = table.allocations.get(&address).map(|a| a.pages);
@@ -195,6 +199,7 @@ fn release(address: u64, size: usize) -> Result<(), c_int> {
         size
     ));
     Ok(())
+    })
 }
 
 #[unsafe(no_mangle)]

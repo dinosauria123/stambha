@@ -1732,19 +1732,18 @@ nir_shader *stela_metal_store_texels_kernel(const nir_shader_compiler_options *o
             &b, 4, 32, &t.image->def, t.coord, nir_undef(&b, 1, 32), nir_imm_int(&b, 0),
             .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true, .format = PIPE_FORMAT_NONE,
             .dest_type = nir_type_uint32);
-         nir_def *kept_alpha = nir_u2f32(&b, nir_channel(&b, kept, 3));
+         nir_def *kept_alpha = nir_channel(&b, kept, 3);
          nir_def *a = nir_bcsel(&b, has_alpha, nir_fmul_imm(&b, nir_u2f32(&b, byte), 1.0 / 255.0),
                                 kept_alpha);
          nir_def *blue = nir_iand_imm(&b, lo, 0x3ff);
          nir_def *green = nir_iand_imm(&b, nir_ushr_imm(&b, lo, 10), 0x3ff);
          nir_def *red = nir_iand_imm(&b, nir_ushr_imm(&b, lo, 20), 0x3ff);
-         /* The working image is full floats: store each channel's bits in
-          * its own lane, as the encode reads them back. */
+         /* The working image is full floats, stored through its raw uint
+          * view: the float values' bits go in as they are (no numeric
+          * conversion), as the write-back path below stores them. */
          nir_image_deref_store(&b, &t.image->def, t.coord, nir_undef(&b, 1, 32),
-                               nir_vec4(&b, nir_f2u32(&b, xr_value(&b, red, srgb)),
-                                        nir_f2u32(&b, xr_value(&b, green, srgb)),
-                                        nir_f2u32(&b, xr_value(&b, blue, srgb)),
-                                        nir_f2u32(&b, a)),
+                               nir_vec4(&b, xr_value(&b, red, srgb), xr_value(&b, green, srgb),
+                                        xr_value(&b, blue, srgb), a),
                                nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
                                .image_array = true, .format = PIPE_FORMAT_NONE,
                                .src_type = nir_type_uint32);

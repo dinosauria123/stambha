@@ -378,6 +378,13 @@ pub trait Backend {
     /// update-after-bind must first prove no pending submission reads it.
     fn write_descriptor(&mut self, index: u32, descriptor: Descriptor) -> Result<()>;
 
+    /// The backend-owned sampler a freed sampler slot is restored to: a
+    /// real sampler, valid without `nullDescriptor`. Zero by default,
+    /// which only a mock backend with no sampler objects ever writes.
+    fn null_sampler(&self) -> Sampler {
+        Sampler(0)
+    }
+
     /// Whether [`Self::host_word`] gives the host's view of mapped memory,
     /// so the device keeps a completion marker.
     fn maps_words(&self) -> bool {
