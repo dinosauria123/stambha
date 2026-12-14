@@ -130,23 +130,7 @@ pub(super) fn allocate_raw(
         info = info.push_next(dedicated);
     }
     // SAFETY: the allocate info and its chain outlive the call.
-    let memory = match unsafe { device.allocate_memory(&info, None) } {
-        Ok(memory) => memory,
-        Err(vk::Result::ERROR_FEATURE_NOT_PRESENT) => {
-            // The device did not enable bufferDeviceAddress (admitted
-            // through the substitute): the flag is invalid there, so
-            // retry the same allocation without it, chain rebuilt.
-            let mut retry_info = vk::MemoryAllocateInfo::default()
-                .allocation_size(bytes)
-                .memory_type_index(memory_type);
-            if let Some(dedicated) = dedicated.as_mut() {
-                retry_info = retry_info.push_next(&mut *dedicated);
-            }
-            // SAFETY: as above.
-            unsafe { device.allocate_memory(&retry_info, None) }?
-        }
-        Err(error) => return Err(error),
-    };
+    let memory = unsafe { device.allocate_memory(&info, None) }?;
     if !mapped {
         return Ok((memory, None));
     }
