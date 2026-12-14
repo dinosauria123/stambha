@@ -776,12 +776,14 @@ impl Scanout for GopScanout {
         #[cfg(feature = "nvk")]
         {
             let start = self.gpu.is_none();
+            let screen = [self.mode.width, self.mode.height];
             if let Err(reason) = crate::engine::gpu::display::compose_framebuffer(
                 &mut self.gpu,
                 layers,
                 physical,
                 true,
                 start,
+                screen,
             ) {
                 static REFUSED: AtomicBool = AtomicBool::new(false);
                 if !REFUSED.swap(true, Ordering::Relaxed) {

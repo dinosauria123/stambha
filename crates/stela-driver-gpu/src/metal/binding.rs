@@ -620,6 +620,11 @@ pub struct TexelArguments {
     pub copy_bytes_per_row: u32,
     pub copy_alpha_bytes_per_row: u32,
     pub copy_alpha: u64,
+    /// Whether the raw storage view holds the full-float IOSurface working
+    /// image rather than the texture's own packed half texels: the
+    /// two-plane encodings store four float components there and two packed
+    /// half pairs in a texture's texel.
+    pub float_storage: u32,
 }
 
 impl TexelArguments {
@@ -640,7 +645,8 @@ impl TexelArguments {
     pub const COPY_ROW_OFFSET: u32 = 80;
     pub const COPY_ALPHA_ROW_OFFSET: u32 = 84;
     pub const COPY_ALPHA_OFFSET: u32 = 88;
-    pub const BYTES: u32 = 96;
+    pub const FLOAT_STORAGE_OFFSET: u32 = 96;
+    pub const BYTES: u32 = 100;
     /// `STELA_METAL_TEXELS_MIRROR_WRITE` and `_COMPARE`, and `_COPY`: the
     /// planes' device copy holds what they do in the mirror's place.
     pub const MIRROR_WRITE: u32 = 1;
@@ -679,6 +685,7 @@ impl TexelArguments {
         writer.u32(self.copy_bytes_per_row);
         writer.u32(self.copy_alpha_bytes_per_row);
         writer.u64(self.copy_alpha);
+        writer.u32(self.float_storage);
         bytes
     }
 }
@@ -1718,6 +1725,10 @@ mod tests {
             (
                 "STELA_METAL_TEXELS_COPY_ALPHA",
                 TexelArguments::COPY_ALPHA_OFFSET,
+            ),
+            (
+                "STELA_METAL_TEXELS_FLOAT_STORAGE",
+                TexelArguments::FLOAT_STORAGE_OFFSET,
             ),
             (
                 "STELA_METAL_TEXELS_MIRROR_WRITE",

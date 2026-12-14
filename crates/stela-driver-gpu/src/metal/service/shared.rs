@@ -2696,6 +2696,12 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
                 }
                 Err(fault) => {
                     drop(jobs);
+                    // The call is not parked: its deferred jobs never run,
+                    // so no reflection adopts them and the cancelled entry
+                    // must not outlive it.
+                    if let Some(compiler) = air(turn.device().compiler_mut()) {
+                        compiler.forget_deferred();
+                    }
                     served = Err(fault);
                 }
             }

@@ -2125,20 +2125,73 @@ pub(in crate::engine) static LIBC_HEAP: stela_boot_core::heap::tally::Tally =
 const REPORT_SLOTS: usize = 4096;
 static REPORT_BASE: [AtomicU64; REPORT_SLOTS] = [const { AtomicU64::new(0) }; REPORT_SLOTS];
 static REPORT_SIZE: [AtomicUsize; REPORT_SLOTS] = [const { AtomicUsize::new(0) }; REPORT_SLOTS];
+/// Odd while a slot's record is being replaced: a reader that finds it odd,
+/// or changing across its read, answers unknown rather than pair a new size
+/// with the old base (or the reverse).
+static REPORT_STAMP: [AtomicU64; REPORT_SLOTS] = [const { AtomicU64::new(0) }; REPORT_SLOTS];
+/// Serializes the writers that replace one slot's record: an allocation's
+/// slot may wrap onto one a free is scanning. Readers never take it.
+static REPORT_BUSY: [AtomicBool; REPORT_SLOTS] = [const { AtomicBool::new(false) }; REPORT_SLOTS];
 static REPORT_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Replaces `slot`'s record under its stamp: one writer at a time, and the
+/// odd stamp tells a lock-free reader to retry or answer unknown instead of
+/// pairing fields from two records.
+fn publish(slot: usize, replace: impl FnOnce()) {
+    while REPORT_BUSY[slot]
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    REPORT_STAMP[slot].fetch_add(1, Ordering::Relaxed);
+    replace();
+    REPORT_STAMP[slot].fetch_add(1, Ordering::Release);
+    REPORT_BUSY[slot].store(false, Ordering::Release);
+}
+
+/// Slot `slot`'s record when it was stable across the read, `None` while a
+/// writer replaces it.
+fn reported(slot: usize) -> Option<(u64, usize)> {
+    for _ in 0..4 {
+        let stamp = REPORT_STAMP[slot].load(Ordering::Acquire);
+        if stamp & 1 != 0 {
+            continue;
+        }
+        let base = REPORT_BASE[slot].load(Ordering::Relaxed);
+        let size = REPORT_SIZE[slot].load(Ordering::Relaxed);
+        if REPORT_STAMP[slot].load(Ordering::Acquire) == stamp {
+            return Some((base, size));
+        }
+    }
+    None
+}
 
 fn report_alloc(pointer: u64, size: usize) {
     let slot = REPORT_NEXT.fetch_add(1, Ordering::Relaxed) % REPORT_SLOTS;
-    REPORT_SIZE[slot].store(size, Ordering::Relaxed);
-    REPORT_BASE[slot].store(pointer, Ordering::Release);
+    publish(slot, || {
+        REPORT_SIZE[slot].store(size, Ordering::Relaxed);
+        REPORT_BASE[slot].store(pointer, Ordering::Relaxed);
+    });
 }
 
 fn forget_alloc(pointer: u64) -> Option<usize> {
     for slot in 0..REPORT_SLOTS {
-        if REPORT_BASE[slot].load(Ordering::Relaxed) == pointer {
-            let size = REPORT_SIZE[slot].swap(0, Ordering::Relaxed);
-            REPORT_BASE[slot].store(0, Ordering::Release);
-            return Some(size);
+        if REPORT_BASE[slot].load(Ordering::Relaxed) != pointer {
+            continue;
+        }
+        let mut cleared = None;
+        publish(slot, || {
+            // The slot may have wrapped onto another allocation while this
+            // free looked: clear only the record this free still owns.
+            if REPORT_BASE[slot].load(Ordering::Relaxed) == pointer {
+                cleared = Some(REPORT_SIZE[slot].load(Ordering::Relaxed));
+                REPORT_SIZE[slot].store(0, Ordering::Relaxed);
+                REPORT_BASE[slot].store(0, Ordering::Relaxed);
+            }
+        });
+        if cleared.is_some() {
+            return cleared;
         }
     }
     None
@@ -2161,11 +2214,10 @@ fn caller_offset() -> u64 {
 fn overlap(pointer: u64, size: usize) -> Option<(u64, usize)> {
     let end = pointer.saturating_add(size as u64);
     (0..REPORT_SLOTS).find_map(|slot| {
-        let base = REPORT_BASE[slot].load(Ordering::Acquire);
+        let (base, bytes) = reported(slot)?;
         if base == 0 {
             return None;
         }
-        let bytes = REPORT_SIZE[slot].load(Ordering::Relaxed);
         if bytes != 0 && base < end && pointer < base.saturating_add(bytes as u64) {
             Some((base, bytes))
         } else {
@@ -2180,12 +2232,8 @@ fn overlap(pointer: u64, size: usize) -> Option<(u64, usize)> {
 pub(crate) fn fault_allocation(address: u64) -> Option<(u64, usize, &'static str)> {
     let physmap = crate::layout::physical(0);
     (0..REPORT_SLOTS).find_map(|slot| {
-        let base = REPORT_BASE[slot].load(Ordering::Acquire);
-        if base == 0 {
-            return None;
-        }
-        let size = REPORT_SIZE[slot].load(Ordering::Relaxed);
-        if size == 0 {
+        let (base, size) = reported(slot)?;
+        if base == 0 || size == 0 {
             return None;
         }
         let bytes = size as u64;

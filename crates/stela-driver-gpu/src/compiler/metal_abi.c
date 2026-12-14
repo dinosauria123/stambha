@@ -1543,6 +1543,9 @@ struct texels {
    nir_def *arguments, *buffer, *encoding, *coord, *offset;
    /* The alpha plane's texel of a two-plane encoding, or zero. */
    nir_def *alpha;
+   /* Whether the raw storage view is the full-float IOSurface working
+    * image rather than the texture's packed half texels. */
+   nir_def *float_storage;
    /* STELA_METAL_TEXELS_MIRROR_*, and the mirror's coordinate. */
    nir_def *mirror, *mirror_coord;
    /* The planes' device copy's codes word and alpha byte of the texel, or
@@ -1583,6 +1586,7 @@ static nir_builder texels(const nir_shader_compiler_options *options, const char
    t->coord = nir_vec4(&b, nir_iadd(&b, x, origin[0]), nir_iadd(&b, y, origin[1]),
                        nir_iadd(&b, z, origin[2]), nir_imm_int(&b, 0));
    t->encoding = load(&b, arguments, STELA_METAL_TEXELS_ENCODING, 32);
+   t->float_storage = load(&b, arguments, STELA_METAL_TEXELS_FLOAT_STORAGE, 32);
    nir_def *wide = nir_ior(&b, nir_ieq_imm(&b, t->encoding, STELA_METAL_TEXELS_XR10X4),
                            nir_ieq_imm(&b, t->encoding, STELA_METAL_TEXELS_XR10X4_SRGB));
    nir_def *narrow = nir_ior(&b, nir_ieq_imm(&b, t->encoding, STELA_METAL_TEXELS_ROTATED16),
@@ -1732,21 +1736,35 @@ nir_shader *stela_metal_store_texels_kernel(const nir_shader_compiler_options *o
             &b, 4, 32, &t.image->def, t.coord, nir_undef(&b, 1, 32), nir_imm_int(&b, 0),
             .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true, .format = PIPE_FORMAT_NONE,
             .dest_type = nir_type_uint32);
-         nir_def *kept_alpha = nir_channel(&b, kept, 3);
-         nir_def *a = nir_bcsel(&b, has_alpha, nir_fmul_imm(&b, nir_u2f32(&b, byte), 1.0 / 255.0),
-                                kept_alpha);
+         nir_def *alpha_byte_value =
+            nir_fmul_imm(&b, nir_u2f32(&b, byte), 1.0 / 255.0);
          nir_def *blue = nir_iand_imm(&b, lo, 0x3ff);
          nir_def *green = nir_iand_imm(&b, nir_ushr_imm(&b, lo, 10), 0x3ff);
          nir_def *red = nir_iand_imm(&b, nir_ushr_imm(&b, lo, 20), 0x3ff);
-         /* The working image is full floats, stored through its raw uint
-          * view: the float values' bits go in as they are (no numeric
-          * conversion), as the write-back path below stores them. */
+         /* The IOSurface working image is full floats, stored through its
+          * raw uint view: the float values' bits go in as they are (no
+          * numeric conversion), as the write-back path below stores them.
+          * A texture's own two-plane texel holds them as packed halves. */
+         nir_push_if(&b, nir_ine_imm(&b, t.float_storage, 0));
+         nir_def *full_alpha = nir_bcsel(&b, has_alpha, alpha_byte_value,
+                                         nir_channel(&b, kept, 3));
          nir_image_deref_store(&b, &t.image->def, t.coord, nir_undef(&b, 1, 32),
                                nir_vec4(&b, xr_value(&b, red, srgb), xr_value(&b, green, srgb),
-                                        xr_value(&b, blue, srgb), a),
+                                        xr_value(&b, blue, srgb), full_alpha),
                                nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
                                .image_array = true, .format = PIPE_FORMAT_NONE,
                                .src_type = nir_type_uint32);
+         nir_push_else(&b, NULL);
+         nir_def *kept_half_alpha =
+            nir_f2f32(&b, nir_unpack_32_2x16_split_y(&b, nir_channel(&b, kept, 1)));
+         nir_def *half_alpha = nir_bcsel(&b, has_alpha, alpha_byte_value, kept_half_alpha);
+         nir_image_deref_store(&b, &t.image->def, t.coord, nir_undef(&b, 1, 32),
+                               halves(&b, xr_value(&b, red, srgb), xr_value(&b, green, srgb),
+                                      xr_value(&b, blue, srgb), half_alpha),
+                               nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .image_array = true, .format = PIPE_FORMAT_NONE,
+                               .src_type = nir_type_uint32);
+         nir_pop_if(&b, NULL);
          /* The mirror holds what the planes do. */
          nir_push_if(&b, mirrors(&b, &t));
          store_mirror(&b, &t, lo, byte);
@@ -1961,7 +1979,9 @@ nir_shader *stela_metal_load_texels_kernel(const nir_shader_compiler_options *op
       nir_pop_if(&b, NULL);
    }
    /* The planes' texture renders in a full-float working image, whose texel
-    * holds the four channel values as 32-bit components. */
+    * holds the four channel values as 32-bit components; a texture's own
+    * two-plane texel holds them as packed halves, which `r`, `g`, `bl` and
+    * `a` above widen. */
    nir_def *planar = nir_image_deref_load(&b, 4, 32, &t.image->def, t.coord, nir_undef(&b, 1, 32),
                                           nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
                                           .image_array = true, .format = PIPE_FORMAT_NONE,
@@ -1970,16 +1990,26 @@ nir_shader *stela_metal_load_texels_kernel(const nir_shader_compiler_options *op
    nir_def *pg = nir_channel(&b, planar, 1);
    nir_def *pb = nir_channel(&b, planar, 2);
    nir_def *pa = nir_channel(&b, planar, 3);
+   nir_def *float_storage = nir_ine_imm(&b, t.float_storage, 0);
    for (unsigned e = STELA_METAL_TEXELS_XR10_PLANES; e <= STELA_METAL_TEXELS_XR10_PLANES_SRGB; e++) {
       bool srgb = e == STELA_METAL_TEXELS_XR10_PLANES_SRGB;
       nir_push_if(&b, nir_ieq_imm(&b, t.encoding, e));
-      nir_def *codes[3] = {xr_code(&b, pb, srgb, 0, 1023), xr_code(&b, pg, srgb, 0, 1023),
-                           xr_code(&b, pr, srgb, 0, 1023)};
-      nir_def *steps = nir_fround_even(&b, nir_fmul_imm(&b, nir_fsat(&b, pa), 255.0));
+      nir_def *full_codes[3] = {xr_code(&b, pb, srgb, 0, 1023), xr_code(&b, pg, srgb, 0, 1023),
+                                xr_code(&b, pr, srgb, 0, 1023)};
+      nir_def *half_codes[3] = {xr_code(&b, bl, srgb, 0, 1023), xr_code(&b, g, srgb, 0, 1023),
+                                xr_code(&b, r, srgb, 0, 1023)};
+      nir_def *codes[3] = {
+         nir_bcsel(&b, float_storage, full_codes[0], half_codes[0]),
+         nir_bcsel(&b, float_storage, full_codes[1], half_codes[1]),
+         nir_bcsel(&b, float_storage, full_codes[2], half_codes[2]),
+      };
+      nir_def *full_steps = nir_fround_even(&b, nir_fmul_imm(&b, nir_fsat(&b, pa), 255.0));
+      nir_def *half_steps = nir_fround_even(&b, nir_fmul_imm(&b, nir_fsat(&b, a), 255.0));
       /* Blue, green and red from bit 0; the top two bits are zero. */
       nir_def *word = nir_ior(&b, nir_ior(&b, codes[0], nir_ishl_imm(&b, codes[1], 10)),
                               nir_ishl_imm(&b, codes[2], 20));
-      nir_def *alpha_byte = nir_f2u32(&b, steps);
+      nir_def *alpha_byte =
+         nir_bcsel(&b, float_storage, nir_f2u32(&b, full_steps), nir_f2u32(&b, half_steps));
       /* A texel whose codes and alpha the planes hold already, as the
        * mirror or their device copy says, is not written again. */
       nir_def *compares = nir_ieq_imm(&b, t.mirror, STELA_METAL_TEXELS_MIRROR_COMPARE);
@@ -2013,7 +2043,7 @@ nir_shader *stela_metal_load_texels_kernel(const nir_shader_compiler_options *op
           * whose bits the raw uint view stores as they are. */
          nir_def *value = nir_vec4(&b, xr_value(&b, codes[2], srgb), xr_value(&b, codes[1], srgb),
                                    xr_value(&b, codes[0], srgb),
-                                   nir_fmul_imm(&b, steps, 1.0 / 255.0));
+                                   nir_fmul_imm(&b, nir_u2f32(&b, alpha_byte), 1.0 / 255.0));
          nir_image_deref_store(&b, &t.image->def, t.coord, nir_undef(&b, 1, 32), value,
                                nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
                                .image_array = true, .format = PIPE_FORMAT_NONE,

@@ -484,6 +484,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 Ok(Some((allocation, layouts, size)))
             }
             Err(Error::OutOfMemory) if !self.deferred_for_memory() => {
+                // The planes are sampled in place instead: this attempt's
+                // refusal must not ride along to a later operation's line.
+                self.clear_allocation_refusal();
                 self.unsupported(
                     "device copies of rendered two-plane extended-range surfaces, which are \
                      then sampled in guest RAM",

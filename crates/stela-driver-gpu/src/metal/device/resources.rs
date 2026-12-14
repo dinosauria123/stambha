@@ -1871,6 +1871,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.attachment_storage(id, view)
     }
 
+    /// Whether the storage view [`Self::texel_storage`] returns for texture
+    /// `id` is the full-float IOSurface working image rather than the
+    /// texture's own packed half texels: a texel kernel stores four float
+    /// components in the first and two packed half pairs in the second.
+    pub fn texel_storage_is_full_float(&self, id: TextureId) -> bool {
+        self.has_extended_planes(id)
+    }
+
     /// `region` as bands that each hold whole block rows of one image, whose
     /// bytes span at most [`CPU_BAND_BYTES`] of the caller's layout (one row
     /// at least). A transfer that moves a band at a time holds a bounded

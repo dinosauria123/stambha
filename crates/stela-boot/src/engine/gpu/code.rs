@@ -23,6 +23,7 @@ use stela_drivers::bus::dma::memory::{CacheAttribute, PageSource, PinnedPages};
 const ENODEV: c_int = 19;
 const EINVAL: c_int = 22;
 const ENOMEM: c_int = 12;
+const EBUSY: c_int = 16;
 
 /// One JIT allocation: the window addresses and the pages behind them.
 struct Allocation {
@@ -74,12 +75,18 @@ fn with<T>(body: impl FnOnce(&mut Table) -> T) -> T {
 const REPORT_SLOTS: usize = 8;
 static REPORT_BASE: [AtomicU64; REPORT_SLOTS] = [const { AtomicU64::new(0) }; REPORT_SLOTS];
 static REPORT_END: [AtomicU64; REPORT_SLOTS] = [const { AtomicU64::new(0) }; REPORT_SLOTS];
+/// Odd while a slot's record is being replaced: a fault read retries and
+/// answers unknown rather than pair a new end with the old base (or the
+/// reverse) when the eight-slot ring wraps.
+static REPORT_STAMP: [AtomicU64; REPORT_SLOTS] = [const { AtomicU64::new(0) }; REPORT_SLOTS];
 static REPORT_NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn report(address: u64, end: u64) {
     let slot = REPORT_NEXT.fetch_add(1, Ordering::Relaxed) % REPORT_SLOTS;
+    REPORT_STAMP[slot].fetch_add(1, Ordering::Relaxed);
     REPORT_END[slot].store(end, Ordering::Relaxed);
-    REPORT_BASE[slot].store(address, Ordering::Release);
+    REPORT_BASE[slot].store(address, Ordering::Relaxed);
+    REPORT_STAMP[slot].fetch_add(1, Ordering::Release);
 }
 
 /// Whether `address` lies in one of the recent code allocations.
@@ -89,12 +96,16 @@ pub(crate) fn fault_allocation(address: u64) -> Option<(u64, u64)> {
         // paired with the old base (or vice versa); if the slot keeps
         // changing under the read, report unknown rather than wait.
         for _ in 0..3 {
-            let base = REPORT_BASE[slot].load(Ordering::Acquire);
+            let stamp = REPORT_STAMP[slot].load(Ordering::Acquire);
+            if stamp & 1 != 0 {
+                continue;
+            }
+            let base = REPORT_BASE[slot].load(Ordering::Relaxed);
             if base == 0 {
                 return None;
             }
             let end = REPORT_END[slot].load(Ordering::Relaxed);
-            if REPORT_BASE[slot].load(Ordering::Acquire) != base {
+            if REPORT_STAMP[slot].load(Ordering::Acquire) != stamp {
                 continue;
             }
             return (base..end).contains(&address).then_some((base, end));
@@ -188,15 +199,22 @@ fn release(address: u64, size: usize) -> Result<(), c_int> {
     // If the shootdown times out, the reservation stays and the backing
     // stays pinned with it (leaked deliberately): dropping it would
     // return pages another processor can still translate to the heap.
-    if gpu.window.remove(address, count) {
-        gpu.window.release(address, count);
-        drop(allocation);
-    } else {
+    if !gpu.window.remove(address, count) {
+        // The retirement did not complete (no record could be reserved, or
+        // a shootdown timed out): the backing and its reservation stay
+        // pinned, and the caller is told the release did not finish rather
+        // than promised one that happened.
         core::mem::forget(allocation);
+        output::arguments(format_args!(
+            "GPU JIT code release {address:#x} +{size:#x} bytes retained: the window did not \
+             complete the retirement\n"
+        ));
+        return Err(EBUSY);
     }
+    gpu.window.release(address, count);
+    drop(allocation);
     output::arguments(format_args!(
-        "GPU JIT code release {address:#x} +{:#x} bytes\n",
-        size
+        "GPU JIT code release {address:#x} +{size:#x} bytes\n"
     ));
     Ok(())
     })

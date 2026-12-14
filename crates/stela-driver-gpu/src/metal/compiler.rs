@@ -733,6 +733,13 @@ impl AirCompiler {
         self.release_doomed();
     }
 
+    /// Forgets the entry of a deferred reflection whose job was dropped
+    /// without running: only the call that left it (or the job adopting it)
+    /// names it, and neither will.
+    pub fn forget_deferred(&mut self) {
+        self.deferred_entry = None;
+    }
+
     fn release_doomed(&mut self) {
         let doomed = self.nir.as_mut().map(NirCache::take_doomed);
         for code in doomed.into_iter().flatten() {

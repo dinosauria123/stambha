@@ -2645,12 +2645,16 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.deferred = kept;
         self.peak_pinned = self.peak_pinned.max(pinned);
         // Runs whose nulls failed, or are still queued behind a blocked
-        // write, stay out of the free list this pass: a slot returns only
-        // after its own null has landed, so a later occupant's descriptor
-        // cannot be erased by its predecessor's deferred null.
-        if nulls.is_ok() && self.pending_nulls.is_empty() {
-            self.descriptors
-                .retire_with(|release| !self.queue.reads(release));
+        // write, stay out of the free list this pass. Each release's runs
+        // return only after its own null has landed — so a later occupant's
+        // descriptor cannot be erased by a predecessor's deferred null — and
+        // another connection's pending null does not hold this one's back.
+        if nulls.is_ok() {
+            let queue = &self.queue;
+            let pending = &self.pending_nulls;
+            self.descriptors.retire_with(|release| {
+                !queue.reads(release) && !pending.iter().any(|(held, ..)| held == release)
+            });
         }
         self.execution_sets.retire(self.freeable());
         outcome.and(nulls)

@@ -930,6 +930,10 @@ impl Derivation<'_> {
         if (self.platform.architecture == "llvmpipe"
             || self.platform.architecture == "HASWELL")
             && requirement.api != ApiFeatures::PROGRAMMABLE_SAMPLE_POSITIONS
+            // An explicitly unsupported driver feature stays unsupported:
+            // the shim admits what this port's lowering makes work, not a
+            // capability that has no implementation behind it.
+            && requirement.name != "primitive motion blur"
         {
             return None;
         }

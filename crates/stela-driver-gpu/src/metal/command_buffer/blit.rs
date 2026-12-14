@@ -242,6 +242,21 @@ impl CommandBuffer {
         region: Region,
         options: BlitOption,
     ) -> Result<()> {
+        self.copy_buffer_to_texture_storage(resolver, src, dst, region, options, false)
+    }
+
+    /// [`Self::copy_buffer_to_texture`] of a texture whose raw storage view
+    /// is the full-float IOSurface working image rather than the texture's
+    /// packed half texels (`float_storage`).
+    pub fn copy_buffer_to_texture_storage(
+        &mut self,
+        resolver: &mut dyn Resolver,
+        src: BufferLayout,
+        dst: BlitTexture,
+        region: Region,
+        options: BlitOption,
+        float_storage: bool,
+    ) -> Result<()> {
         self.blit()?;
         if let Some(blocks) = dst.blocks {
             if whole_levels(&dst) {
@@ -258,7 +273,7 @@ impl CommandBuffer {
             self.copy_regions(src.buffer.buffer, blocks.buffer, copies);
             return self.decode_blocks(resolver, &dst, held, &region);
         }
-        if let Some(arguments) = texel_arguments(&src, &dst, &region, options)? {
+        if let Some(arguments) = texel_arguments(&src, &dst, &region, options, float_storage)? {
             return self.convert_texels(resolver, arguments, true);
         }
         let copy = buffer_image_copy(&src, &dst, &region, options)?;
@@ -280,6 +295,21 @@ impl CommandBuffer {
         dst: BufferLayout,
         options: BlitOption,
     ) -> Result<()> {
+        self.copy_texture_to_buffer_storage(resolver, src, region, dst, options, false)
+    }
+
+    /// [`Self::copy_texture_to_buffer`] of a texture whose raw storage view
+    /// is the full-float IOSurface working image rather than the texture's
+    /// packed half texels (`float_storage`).
+    pub fn copy_texture_to_buffer_storage(
+        &mut self,
+        resolver: &mut dyn Resolver,
+        src: BlitTexture,
+        region: Region,
+        dst: BufferLayout,
+        options: BlitOption,
+        float_storage: bool,
+    ) -> Result<()> {
         self.blit()?;
         if let Some(blocks) = src.blocks {
             if whole_levels(&src) {
@@ -290,7 +320,7 @@ impl CommandBuffer {
             self.copy_regions(blocks.buffer, dst.buffer.buffer, copies);
             return Ok(());
         }
-        if let Some(arguments) = texel_arguments(&dst, &src, &region, options)? {
+        if let Some(arguments) = texel_arguments(&dst, &src, &region, options, float_storage)? {
             return self.convert_texels(resolver, arguments, false);
         }
         let copy = buffer_image_copy(&dst, &src, &region, options)?;
@@ -884,6 +914,7 @@ fn texel_arguments(
     texture: &BlitTexture,
     region: &Region,
     options: BlitOption,
+    float_storage: bool,
 ) -> Result<Option<TexelArguments>> {
     let encoding = texture.description().encoding();
     if encoding.is_exact() {
@@ -915,6 +946,7 @@ fn texel_arguments(
         bytes_per_image: narrow(image_bytes)?,
         // The view holds the copied slice alone.
         origin: [copy.offset[0] as u32, copy.offset[1] as u32, 0],
+        float_storage: u32::from(float_storage),
         ..TexelArguments::default()
     }))
 }

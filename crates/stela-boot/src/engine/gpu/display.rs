@@ -352,6 +352,7 @@ pub(in crate::engine) fn compose_framebuffer(
     physical: &dyn Fn(u64) -> Option<u64>,
     present: bool,
     start: bool,
+    screen: [u32; 2],
 ) -> core::result::Result<(), &'static str> {
     let layers = composition::display_layers(layers, physical, true)?;
     // Every two-plane surface the frame's layers name; the window and the
@@ -366,9 +367,23 @@ pub(in crate::engine) fn compose_framebuffer(
             surfaces.push(layer.surface);
         }
     }
-    let surface = *surfaces
-        .first()
-        .ok_or("the display frame has no two-plane surface")?;
+    let Some(&surface) = surfaces.first() else {
+        // The frame offers no two-plane surface any longer (a BGRA frame,
+        // or none at all): a pending read of an older one must not present
+        // over the CPU's newer composition, and the probe timer must not
+        // reissue reads of it. The read itself stays for its completion and
+        // cleanup.
+        if let Some(gpu) = state.as_mut() {
+            gpu.surfaces.clear();
+            gpu.simple_offer = false;
+            let key = (gpu.surfaces.clone(), gpu.simple_offer);
+            if gpu.offer_key != key {
+                gpu.offer_key = key;
+                gpu.offer_counter = gpu.offer_counter.wrapping_add(1);
+            }
+        }
+        return Err("the display frame has no two-plane surface");
+    };
     if state.is_none() {
         let service = super::gate::shared().first().ok_or("no GPU service")?;
         output::arguments(format_args!(
@@ -412,10 +427,16 @@ pub(in crate::engine) fn compose_framebuffer(
     }
     let gpu = state.as_mut().ok_or("the read buffer is not shared")?;
     gpu.surfaces = surfaces;
+    // A read-back's rows replace the composed frame as-is only when one
+    // untransformed layer covers the scanout: a crop or a smaller source
+    // rectangle would write the working image outside it.
+    let [screen_width, screen_height] = screen;
     gpu.simple_offer = layers.len() == 1
         && layers[0].source == layers[0].destination
         && layers[0].source[0] == 0
-        && layers[0].source[1] == 0;
+        && layers[0].source[1] == 0
+        && layers[0].source[2] >= screen_width
+        && layers[0].source[3] >= screen_height;
     let key = (gpu.surfaces.clone(), gpu.simple_offer);
     if gpu.offer_key != key {
         gpu.offer_key = key;
@@ -1164,6 +1185,13 @@ pub(crate) fn apply_relight() {
     if RELIGHT.swap(false, Ordering::AcqRel) {
         relight_panel();
     }
+}
+
+/// Whether a backlight re-apply waits for the pump ([`request_relight`]).
+/// The request alone keeps the environment ready, so one posted while a
+/// pump was inside its event consumption is still applied.
+pub(crate) fn relight_pending() -> bool {
+    RELIGHT.load(Ordering::Acquire)
 }
 
 /// The connectors `display` shows on, the one that paces it first, which

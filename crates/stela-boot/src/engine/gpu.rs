@@ -5362,7 +5362,15 @@ fn note_step(ticks: u64, shot: u64, serving: [u32; 4]) {
 /// Since when the environment has had work ready, as a TSC value: events
 /// raised or its deadline passed.
 fn ready_since(gpu: &Installed, now: u64) -> Option<u64> {
-    let raised = gpu.events.pending.load(Ordering::Acquire).then(|| {
+    // A relight requested after a pump applied the previous one — in the
+    // window between that and the pump's event consumption — has had its
+    // event cleared: the request itself keeps the environment ready, so a
+    // pump is scheduled to apply it.
+    #[cfg(feature = "nvk")]
+    let relight = display::relight_pending();
+    #[cfg(not(feature = "nvk"))]
+    let relight = false;
+    let raised = (gpu.events.pending.load(Ordering::Acquire) || relight).then(|| {
         // An event raised as a pump cleared its time ages from here.
         match PENDING_SINCE.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => now,

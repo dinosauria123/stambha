@@ -802,9 +802,11 @@ pub fn storage_attachments(
         // An XR10 IOSurface's storage view is its extended working image:
         // full-float texels (`extended_working`), not the half-float
         // realization the format describes, so the metadata must name the
-        // working layout the shader actually loads and stores.
+        // working layout the shader actually loads and stores. The format
+        // stays floating-point so shader blending still runs on it; the raw
+        // storage view underneath keeps the UINT layout.
         let (layout, bytes) = if format.extended_planes().is_some() {
-            (Format::R32G32B32A32Uint.raw(), 16)
+            (Format::R32G32B32A32Sfloat.raw(), 16)
         } else {
             (realization.format.raw(), description.stored_block_bytes())
         };

@@ -56,7 +56,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                 self.note_written(connection, commands, request.texture)?;
                 let source = self.buffer_layout(connection, request.source)?;
                 let region = region(&request.region);
-                let (image, descriptor, storage, blocks) =
+                let (image, descriptor, storage, blocks, full_float) =
                     self.copied_texture(connection, request.texture, &region)?;
                 let options = blit_options(request.options)?;
                 let texture = BlitTexture {
@@ -65,18 +65,19 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                     storage,
                     blocks,
                 };
-                commands.copy_buffer_to_texture(
+                commands.copy_buffer_to_texture_storage(
                     &mut self.device.resolver(),
                     source,
                     texture,
                     region,
                     options,
+                    full_float,
                 )?;
             }
             BlitCode::CopyTextureToBuffer => {
                 let request: CopyTextureToBuffer = payload.record()?;
                 let region = region(&request.region);
-                let (image, descriptor, storage, blocks) =
+                let (image, descriptor, storage, blocks, full_float) =
                     self.copied_texture(connection, request.texture, &region)?;
                 let destination = self.buffer_layout(connection, request.destination)?;
                 let options = blit_options(request.options)?;
@@ -86,12 +87,13 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                     storage,
                     blocks,
                 };
-                commands.copy_texture_to_buffer(
+                commands.copy_texture_to_buffer_storage(
                     &mut self.device.resolver(),
                     texture,
                     region,
                     destination,
                     options,
+                    full_float,
                 )?;
             }
             BlitCode::CopyTexture => {
@@ -214,7 +216,14 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         let descriptor = *self.device.texture_descriptor(id)?;
         let storage = self.device.texel_storage(id, region.level, region.slice)?;
         let blocks = self.device.texture_blocks(id)?;
-        Ok((self.device.texture_image(id)?, descriptor, storage, blocks))
+        let full_float = self.device.texel_storage_is_full_float(id);
+        Ok((
+            self.device.texture_image(id)?,
+            descriptor,
+            storage,
+            blocks,
+            full_float,
+        ))
     }
 
     /// Synchronizes subresources of a managed texture: each is copied to
@@ -267,8 +276,15 @@ impl<B: Backend, C: Compiler> Service<B, C> {
     }
 }
 
-/// A copied texture's image, descriptor, raw storage view and blocks.
-type CopiedTexture = (Image, TextureDescriptor, ResourceId, Option<BufferRef>);
+/// A copied texture's image, descriptor, raw storage view, blocks, and
+/// whether that view is the full-float IOSurface working image.
+type CopiedTexture = (
+    Image,
+    TextureDescriptor,
+    ResourceId,
+    Option<BufferRef>,
+    bool,
+);
 
 fn blit_options(raw: u64) -> Result<BlitOption, Fault> {
     decode_bits(BlitOption::from_bits, raw, "blit options")
