@@ -107,11 +107,7 @@
 #define STELA_METAL_TEXELS_COPY_ROW 80u
 #define STELA_METAL_TEXELS_COPY_ALPHA_ROW 84u
 #define STELA_METAL_TEXELS_COPY_ALPHA 88u
-/* Whether the raw storage view holds the full-float IOSurface working
- * image (nonzero) rather than the texture's own packed half texels: the
- * two-plane encodings store four float components or four half floats. */
-#define STELA_METAL_TEXELS_FLOAT_STORAGE 96u
-#define STELA_METAL_TEXELS_BYTES 100u
+#define STELA_METAL_TEXELS_BYTES 96u
 
 /* What the two-plane encodings do with the planes' mirror
  * (STELA_METAL_TEXELS_MIRROR): nothing; every conversion writes it; or as

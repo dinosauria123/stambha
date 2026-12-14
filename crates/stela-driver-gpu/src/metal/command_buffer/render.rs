@@ -1367,8 +1367,6 @@ fn plane_conversion(
                 .filter(|_| planes.alpha != 0)
                 .map_or(0, |copy| at(copy.alpha, copy.alpha_bytes_per_row, 1)),
             copy_alpha_bytes_per_row: planes.copy.map_or(0, |copy| copy.alpha_bytes_per_row),
-            // The planes live in the full-float working image.
-            float_storage: 1,
             ..TexelArguments::default()
         },
         count,
