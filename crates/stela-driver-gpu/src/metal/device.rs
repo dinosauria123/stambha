@@ -168,10 +168,11 @@ pub struct Device<B: Backend, C: Compiler> {
     /// frees them ([`Self::flush_pending_nulls`]), in release order.
     pending_nulls: VecDeque<(pins::Release, HeapArray, u32, u32)>,
     /// Each IOSurface's last committed encode writer: the texture that
-    /// last encoded it, whose copy or working image the display selection
-    /// takes ([`Self::apply_plane_changes`]). A texture id, not a device
+    /// last encoded it and the serial that published it, whose copy or
+    /// working image the display selection takes
+    /// ([`Self::apply_plane_changes`]). A texture id, not a device
     /// address: a device without buffer device addresses has none.
-    encoded_writers: Vec<(u32, u32)>,
+    encoded_writers: Vec<(u32, u32, u64)>,
     /// Ticks the next retirement may spend destroying what it frees, zero
     /// for no bound ([`Self::bound_destruction`]), and whether one left
     /// freeable objects for the next.

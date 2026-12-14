@@ -503,7 +503,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // A destroyed writer no longer selects anything: a surviving
         // texture over the surface must not be rejected for a dead writer.
         self.encoded_writers
-            .retain(|(_, texture)| *texture != id.0);
+            .retain(|(_, texture, _)| *texture != id.0);
+        self.queue.forget_writer(id.0);
         if let Some((surface, _)) = state.surface
             && !self
                 .resources
@@ -514,7 +515,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             self.resources.extended_generations.remove(&surface);
             // No texture follows the surface any longer: its writer
             // entry goes with the generation, not for the device's life.
-            self.encoded_writers.retain(|(known, _)| *known != surface);
+            self.encoded_writers.retain(|(known, _, _)| *known != surface);
         }
     }
 
@@ -545,17 +546,28 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             })
     }
 
-    /// Publishes committed encoded writers: each surface's last writer
-    /// becomes the texture that encoded it.
-    pub(in crate::metal::device) fn publish_encoded(&mut self, encoded: Vec<(u32, u32)>) {
+    /// Publishes committed encoded writers at submission serial `serial`:
+    /// each surface's last writer becomes the texture that encoded it,
+    /// unless a newer submission already published (GPU submission order,
+    /// not retirement poll order, decides the final writer).
+    pub(in crate::metal::device) fn publish_encoded(
+        &mut self,
+        encoded: Vec<(u32, u32)>,
+        serial: u64,
+    ) {
         for (surface, texture) in encoded {
             match self
                 .encoded_writers
                 .iter_mut()
-                .find(|(known, _)| *known == surface)
+                .find(|(known, _, _)| *known == surface)
             {
-                Some(slot) => slot.1 = texture,
-                None => self.encoded_writers.push((surface, texture)),
+                Some(slot) => {
+                    if serial >= slot.2 {
+                        slot.1 = texture;
+                        slot.2 = serial;
+                    }
+                }
+                None => self.encoded_writers.push((surface, texture, serial)),
             }
         }
     }
@@ -567,8 +579,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     fn encoded_writer(&self, surface: u32) -> Option<u32> {
         self.encoded_writers
             .iter()
-            .find(|(known, _)| *known == surface)
-            .map(|&(_, texture)| texture)
+            .find(|(known, _, _)| *known == surface)
+            .map(|&(_, texture, _)| texture)
     }
 
     /// The device copy of IOSurface `surface`'s planes as a buffer the copy
@@ -948,7 +960,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // committed them: a discarded recording never reaches this. (The
         // queue takes its submissions' writers out first and publishes
         // them at flight completion instead.)
-        self.publish_encoded(encoded);
+        self.publish_encoded(encoded, u64::MAX);
         if states.is_empty() && surfaces.is_empty() && unreported == 0 {
             return;
         }
@@ -988,7 +1000,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         });
         let live: Vec<u32> = self.resources.extended_generations.keys().copied().collect();
         self.encoded_writers
-            .retain(|(surface, _)| live.contains(surface));
+            .retain(|(surface, _, _)| live.contains(surface));
     }
 
     /// What a pass converts of its color attachment `id`, attached as

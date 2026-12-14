@@ -539,6 +539,14 @@ impl Queue {
             .map(|flight| flight.key)
     }
 
+    /// Drops a destroyed texture's pending encoded writers from every
+    /// flight, so retirement cannot reinstall it as a surface's writer.
+    pub(super) fn forget_writer(&mut self, texture: u32) {
+        for flight in &mut self.in_flight {
+            flight.encoded.retain(|(_, writer)| *writer != texture);
+        }
+    }
+
     /// The connections with command buffers held for an event, oldest
     /// first, without repeats.
     pub(super) fn holders(&self) -> Vec<u64> {
@@ -2563,7 +2571,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // submission completed: held or refused flights publish
             // nothing (a refused flight's segments never ran).
             if !flight.refused {
-                self.publish_encoded(flight.encoded);
+                self.publish_encoded(flight.encoded, flight.serial);
             }
             retired += 1;
             for (query_type, pool) in flight.pools {
