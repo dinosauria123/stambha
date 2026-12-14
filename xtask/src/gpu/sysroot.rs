@@ -140,9 +140,10 @@ impl Sysroot {
         link.push("-lc".to_owned());
         link_cxx.extend(["-lc++".to_owned(), "-lc".to_owned()]);
         // lavapipe needs LLVM's code generator; Meson's LLVM dependency in a
-        // cross build looks for llvm-config, and expects the shared library
-        // its `--link-shared` reports to exist. Distributions keep that one
-        // beside /usr/bin while the toolchain's own static release has none.
+        // cross build looks for llvm-config, and expects the shared libraries
+        // its `--link-shared --libfiles` names to exist in its libdir.
+        // Distributions keep them beside /usr/bin while the toolchain's own
+        // static release has none.
         let candidates = [
             toolchain.clang.parent().map(|dir| dir.join("llvm-config")),
             Some(std::path::PathBuf::from(format!(
@@ -176,26 +177,33 @@ impl Sysroot {
                 if !has_shared {
                     return false;
                 }
-                // The candidate's own `--link-shared` names the library Meson
-                // will link (`-lLLVM-17`): it must live in the libdir this
-                // candidate reports, or another version's library would be
-                // selected beside it.
-                let Ok(shared) = std::process::Command::new(path).arg("--link-shared").output()
+                // `--link-shared --libfiles` names the shared library paths
+                // Meson links; each must exist in the libdir this candidate
+                // reports, or another version's library would be selected
+                // beside it.
+                let Ok(files) = std::process::Command::new(path)
+                    .args(["--link-shared", "--libfiles"])
+                    .output()
                 else {
                     return false;
                 };
-                if !shared.status.success() {
+                if !files.status.success() {
                     return false;
                 }
-                let flag = String::from_utf8_lossy(&shared.stdout);
-                let flag = flag.trim();
-                let name = flag.strip_prefix("-l").unwrap_or(flag);
-                let file = if name.ends_with(".so") {
-                    name.to_owned()
-                } else {
-                    format!("lib{name}.so")
-                };
-                std::path::Path::new(&libdir).join(file).is_file()
+                let files = String::from_utf8_lossy(&files.stdout);
+                let mut any = false;
+                for line in files.lines() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let file = std::path::Path::new(line);
+                    if !file.is_file() || !file.starts_with(&libdir) {
+                        return false;
+                    }
+                    any = true;
+                }
+                any
             })
             .map_or(String::new(), |path| {
                 format!("llvm-config = '{}'\n", slashed(&path))

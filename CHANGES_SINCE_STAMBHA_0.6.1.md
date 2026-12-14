@@ -206,7 +206,11 @@ M4=/tmp/opencode/tools-root/usr/bin/m4 \
 cargo xtask boot build
 ```
 
-### リリース EFI（Intel ポートを残すため `xtask dist` ではなく直接ビルド）
+### リリース EFI（`STELA_RELEASE` を設定すると Intel ポートが外れる）
+
+`STELA_RELEASE` を設定したビルドでは `linked_features` が Intel ポートを外す。
+Intel ポートを残すには `STELA_RELEASE` を未設定のままにする。`cargo xtask dist` でも
+同じ選択になるため、以下は同等の直接ビルド手順（代替）である。
 
 `stela-mesa` の `build.rs` は事前にビルド済みの GPU アーカイブを要求するため、
 クリーンツリーでこのコマンドを直接実行すると失敗する。先に上の

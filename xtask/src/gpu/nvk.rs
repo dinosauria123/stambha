@@ -1511,7 +1511,30 @@ pub fn build(jobs: u16) -> Result<()> {
         )?;
     }
     for name in ["libstela-vulkan.a", "libstela-nvk.a"] {
-        fs::rename(directory.join(format!("{name}.tmp")), directory.join(name))?;
+        if let Err(error) =
+            fs::rename(directory.join(format!("{name}.tmp")), directory.join(name))
+        {
+            // A mixed pair (one new archive, one old) must not survive: the
+            // archive-existence check would accept it. Remove both archives,
+            // their staged response files and the driver record, so the next
+            // build rebuilds instead of linking the mixture.
+            for name in ["libstela-vulkan.a", "libstela-nvk.a"] {
+                let _ = fs::remove_file(directory.join(name));
+                let _ = fs::remove_file(directory.join(format!("{name}.tmp")));
+                let _ = fs::remove_file(directory.join(format!("{name}.rsp")));
+            }
+            let _ = fs::remove_file(&linked);
+            return Err(error);
+        }
+    }
+    // `support::archive` names a staged archive's response file after the
+    // staged path (`libstela-vulkan.a.rsp`), while image-test reads
+    // `libstela-vulkan.rsp`: publish the expected names after both archives.
+    for name in ["libstela-vulkan", "libstela-nvk"] {
+        let staged = directory.join(format!("{name}.a.rsp"));
+        if staged.is_file() {
+            fs::rename(staged, directory.join(format!("{name}.rsp")))?;
+        }
     }
     if changed {
         fs::write(&linked, list)?;
