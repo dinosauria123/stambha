@@ -821,14 +821,22 @@ fn texture_buffers_are_bounded_texel_views() {
 /// one keeps a view per level for the mip levels shaders may write.
 #[test]
 fn an_implicitly_writable_texture_takes_only_the_base_storage_level() {
+    let capabilities = capabilities();
     let mut descriptor = descriptor(TextureType::D2, PixelFormat::Bgra8Unorm);
     descriptor.mipmap_level_count = 4;
     descriptor.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
-    let plan = texture(&capabilities(), &descriptor).unwrap();
+    // Elsewhere the image's levels each keep a storage view.
+    let plan = texture(&capabilities, &descriptor).unwrap();
+    assert_eq!(plan.views.storage.unwrap().range.level_count, 4);
+    // The constrained backend caps an implicitly writable texture at its
+    // base level; an explicit SHADER_WRITE keeps every level.
+    let mut haswell = capabilities.clone();
+    haswell.architecture = alloc::string::String::from("HASWELL");
+    let plan = texture(&haswell, &descriptor).unwrap();
     assert_eq!(plan.views.storage.unwrap().range.level_count, 1);
     assert_eq!(plan.image.mip_levels, 4, "the image keeps every level");
     descriptor.usage |= TextureUsage::SHADER_WRITE;
-    let plan = texture(&capabilities(), &descriptor).unwrap();
+    let plan = texture(&haswell, &descriptor).unwrap();
     assert_eq!(plan.views.storage.unwrap().range.level_count, 4);
 }
 

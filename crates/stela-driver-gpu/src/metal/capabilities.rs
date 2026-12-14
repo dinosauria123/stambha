@@ -1882,7 +1882,11 @@ impl Derivation<'_> {
                         ShaderFeatures::LAYERED_RENDERING,
                     ),
                     tessellation(&features),
-                    driver("depth clamping", capabilities.depth_clamp),
+                    // Family admission does not depend on depth clamping:
+                    // the runtime capability keeps the real check, so an
+                    // explicit clamp request is still refused without
+                    // VK_EXT_extended_dynamic_state3.
+                    driver("depth clamping in a GPU family", capabilities.depth_clamp),
                     driver("dual-source blending", capabilities.dual_source_blending),
                 ],
             );

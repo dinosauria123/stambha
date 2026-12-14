@@ -564,3 +564,19 @@ index 736854f63d3324812ada86815e07fc5178820237..b50d69e1b82b06a448bd4cfdae274b09
                        "threaddispatch=%u force=%d",
                        dwords[0] | pipeline->gfx7.wm[0],
                        dwords[1] | pipeline->gfx7.wm[1],
+diff --git a/src/compiler/nir/nir_opt_cse.c b/src/compiler/nir/nir_opt_cse.c
+--- a/src/compiler/nir/nir_opt_cse.c
++++ b/src/compiler/nir/nir_opt_cse.c
+@@ -89,6 +89,12 @@ nir_opt_cse_impl(nir_function_impl *impl)
+    bool progress = false;
+    nir_foreach_block(block, impl) {
+       nir_foreach_instr_safe(instr, block) {
++         /* Stela: a texture fetch is CSE-able, but a read of a mutable
++          * image after a fence must see the writes the barrier orders:
++          * drop the set so the fetch is not folded across it. */
++         if (instr->type == nir_instr_type_intrinsic &&
++             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_barrier)
++            _mesa_set_clear(&instr_set, NULL);
+          if (nir_instr_set_add_or_rewrite(&instr_set, instr, dominates)) {
+             progress = true;
+             nir_instr_remove(instr);

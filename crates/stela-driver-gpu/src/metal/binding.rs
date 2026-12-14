@@ -1248,11 +1248,13 @@ impl HeapLayout {
             // viewed attachment's raw view take a slot. Storage took 128
             // then, sampled 64 and samplers 40, but boot 239 ran out of
             // sampled images at 63 of 64 on WindowServer's first textures
-            // (storage 106, samplers 8). Sampled takes 80 now, storage 112
-            // and samplers 40, texel buffers 2 each: 234 of the 238 the
-            // table leaves.
+            // (storage 106, samplers 8). Sampled takes 78 now, storage 112
+            // and samplers 40, texel buffers 4 each: 238 of the 238 the
+            // table leaves. Each texel array's index zero is the null
+            // descriptor, so four entries keep three live texture buffers
+            // (two R32Uint TextureBuffers used to exhaust the array).
             if !physical.features.descriptor_indexing {
-                layout.counts = [80, 112, 40, 2, 2];
+                layout.counts = [78, 112, 40, 4, 4];
             }
         }
         layout
