@@ -1524,7 +1524,7 @@ pub fn build(jobs: u16) -> Result<()> {
                 let _ = fs::remove_file(directory.join(format!("{name}.rsp")));
             }
             let _ = fs::remove_file(&linked);
-            return Err(error);
+            return Err(error.into());
         }
     }
     // `support::archive` names a staged archive's response file after the
