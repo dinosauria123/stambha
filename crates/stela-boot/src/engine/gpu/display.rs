@@ -62,6 +62,13 @@ pub(in crate::engine) struct GpuScanout {
     /// known surface is probed in rotation.
     next_surface: usize,
     next_textures: Vec<(u32, usize)>,
+    /// The last composition was one untransformed full-frame layer: only
+    /// then may a read-back's rows replace the composed frame as-is.
+    simple_offer: bool,
+    /// Stalled reads released while still outstanding: their staging
+    /// buffers stay allocated until the device frees them, so reissues
+    /// are capped ([`Self::start_probe`]).
+    stalled: u32,
     /// TSC ticks before the first probe; zero starts at once. Set to hold
     /// probes back while a long shader compile runs.
     start_after: u64,
@@ -123,6 +130,17 @@ impl GpuScanout {
         self.pending.as_ref().map(|read| read.present)
     }
 
+    /// Runs `body` under the generation reader guard of the device that
+    /// made `read`: copy-out from its staging memory cannot race the
+    /// device replacement that frees it. `None` once that generation ended.
+    pub(in crate::engine) fn with_generation<T>(
+        &self,
+        generation: u64,
+        body: impl FnOnce() -> T,
+    ) -> Option<T> {
+        self.service.with_generation(generation, body)
+    }
+
     /// Frees `read`'s staging memory once nothing reads it.
     pub(in crate::engine) fn release(&self, read: DisplayRead) {
         self.service
@@ -141,6 +159,12 @@ impl GpuScanout {
         self.surfaces.contains(&surface)
     }
 
+    /// Whether the last composition was a single untransformed layer, so
+    /// a read-back's rows may replace the composed frame as-is.
+    pub(in crate::engine) fn simple_offer(&self) -> bool {
+        self.simple_offer
+    }
+
     /// Starts a read of the known surface's working image; `present` decodes
     /// it into the screen, else it is only logged.
     pub(in crate::engine) fn start_probe(
@@ -153,8 +177,15 @@ impl GpuScanout {
                 return Ok(());
             }
             // The pending copy never signalled: release it and issue a
-            // fresh read below instead of probing planes forever.
+            // fresh read below instead of probing planes forever. The
+            // released copy's staging buffer stays allocated while the
+            // copy is outstanding, so reissues are capped: past the cap,
+            // keep waiting on the current read instead of allocating more.
             self.pending_age = 0;
+            if self.stalled >= 4 {
+                return Ok(());
+            }
+            self.stalled += 1;
             if let Some(read) = self.pending.take() {
                 let service = self.service.clone();
                 let epoch = read.generation;
@@ -336,12 +367,18 @@ pub(in crate::engine) fn compose_framebuffer(
             surfaces: surfaces.clone(),
             next_surface: 0,
             next_textures: Vec::new(),
+            simple_offer: false,
+            stalled: 0,
             start_after: 0,
             pending_age: 0,
         });
     }
     let gpu = state.as_mut().ok_or("the read buffer is not shared")?;
     gpu.surfaces = surfaces;
+    gpu.simple_offer = layers.len() == 1
+        && layers[0].source == layers[0].destination
+        && layers[0].source[0] == 0
+        && layers[0].source[1] == 0;
     match start {
         true => gpu.start_probe(present),
         false => Ok(()),
@@ -596,10 +633,13 @@ impl Scanout for KmsScanout {
                 self.retime_pending = false;
             }
             let flushed = display.flush();
-            finish_present(display, flushed)?;
+            let presented = finish_present(display, flushed);
+            // The mode set applied above even if the flip failed: relight
+            // for it regardless, then report the flip's failure.
             if deferred_applied && self.panel.lit() {
                 request_relight();
             }
+            presented?;
         }
         self.follow_lid();
         self.follow_brightness();

@@ -857,7 +857,11 @@ impl Scanout for GopScanout {
                     let mut sampled = 0u64;
                     let mut nonblack = 0u64;
                     let mut first = None;
-                    let decoded = read.read_back.write_out(|offset, run| -> Result<()> {
+                    // The whole copy-out runs under the generation guard:
+                    // the device that made this read cannot retire (and
+                    // free its staging) mid-copy.
+                    let decoded = gpu.with_generation(read.generation, || {
+                        read.read_back.write_out(|offset, run| -> Result<()> {
                         for y in 0..rows {
                             let start = offset as usize + y * bpr;
                             let Some(source) = run.get(start..start + bpr) else {
@@ -897,7 +901,12 @@ impl Scanout for GopScanout {
                             }
                         }
                         Ok(())
+                        })
                     });
+                    let Some(decoded) = decoded else {
+                        gpu.release(read);
+                        return Ok(());
+                    };
                     gpu.release(read);
                     decoded?;
                     crate::output::arguments(format_args!(
@@ -908,16 +917,19 @@ impl Scanout for GopScanout {
                     return Ok(());
                 }
                 // A later composition may have stopped offering this
-                // read's surface while it was pending: its rows are no
-                // longer the frame, so release it unstaged.
-                if !gpu.offers(surface) {
+                // read's surface while it was pending, or may offer it
+                // transformed under other layers: its rows are no longer
+                // the frame as-is, so release it unstaged (the CPU
+                // composition already staged stands).
+                if !gpu.offers(surface) || !gpu.simple_offer() {
                     gpu.release(read);
                     return Ok(());
                 }
                 let mut sampled = 0u64;
                 let mut nonblack = 0u64;
                 let mut first = None;
-                let decoded = read.read_back.write_out(|offset, run| -> Result<()> {
+                let decoded = gpu.with_generation(read.generation, || {
+                    read.read_back.write_out(|offset, run| -> Result<()> {
                     with_staged(|staged| {
                         let Some(staged) = staged else {
                             return Ok(());
@@ -968,7 +980,12 @@ impl Scanout for GopScanout {
                                 Ok(())
                             })
                     })
+                    })
                 });
+                let Some(decoded) = decoded else {
+                    gpu.release(read);
+                    return Ok(());
+                };
                 gpu.release(read);
                 decoded?;
                 if log {

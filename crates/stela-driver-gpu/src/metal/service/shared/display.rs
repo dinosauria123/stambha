@@ -58,27 +58,34 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     /// the caller closes. After another error the driver may have taken
     /// some, which it closes with their memory: the caller leaves them all
     /// open.
-    pub fn share_scanouts(&self, buffers: &[(i32, u64)]) -> Result<DisplayTarget> {
+    pub fn share_scanouts(&self, buffers: &[(i32, u64)]) -> (Result<DisplayTarget>, usize) {
         let epoch = self.read_backs.generation.current();
-        self.in_turn(|service| {
+        match self.in_turn(|service| {
             let device = service.device();
             if device.is_lost() {
-                return Err(Error::DeviceLost);
+                return (Err(Error::DeviceLost), 0);
             }
             let mut scanouts = Vec::new();
             for &(fd, bytes) in buffers {
                 match device.import_scanout(fd, bytes) {
                     Ok(scanout) => scanouts.push(scanout),
                     Err(error) => {
+                        let consumed = scanouts.len();
                         for scanout in scanouts {
                             device.release_scanout(scanout);
                         }
-                        return Err(error);
+                        return (Err(error), consumed);
                     }
                 }
             }
-            Ok(DisplayTarget { epoch, scanouts })
-        })?
+            (
+                Ok(DisplayTarget { epoch, scanouts }),
+                buffers.len(),
+            )
+        }) {
+            Ok((result, consumed)) => (result, consumed),
+            Err(error) => (Err(error), 0),
+        }
     }
 
     /// Frees `target`'s buffers once no composition writes them; those of a
@@ -201,6 +208,13 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     /// `epoch` completed; `None` once that device was lost or replaced.
     pub fn display_read_back_complete(&self, epoch: u64, read_back: &ReadBack) -> Option<bool> {
         self.serial_done(epoch, read_back.serial())
+    }
+
+    /// Runs `body` under the generation reader guard for `epoch`: the
+    /// device generation cannot retire (freeing its memory) while the
+    /// guard is held. `None` once that generation has ended.
+    pub fn with_generation<T>(&self, epoch: u64, body: impl FnOnce() -> T) -> Option<T> {
+        self.read_backs.generation.read(epoch, body)
     }
 
     /// Frees `read_back`'s memory in the next turn, unless its device was

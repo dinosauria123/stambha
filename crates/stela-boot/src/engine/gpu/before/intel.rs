@@ -210,8 +210,16 @@ impl Drivers {
             self.i915.is_some().then_some("i915"),
             self.xe.then_some("xe"),
         ];
+        // The display workaround is Haswell's: only its i915 generation
+        // loses the panel PPS state to macOS's leave-on. Skylake-and-newer
+        // i915 keeps its native display (disabling it there would stop
+        // connector registration with no xe fallback restoring it).
+        let haswell_i915 = self
+            .i915
+            .as_ref()
+            .is_some_and(|platform| platform.name == "HASWELL");
         for driver in drivers.into_iter().flatten() {
-            if driver == "i915" {
+            if driver == "i915" && haswell_i915 {
                 // The guest's frames go to the firmware framebuffer when no
                 // GPU display is taken (the DCP composes on the CPU), so
                 // i915's display side stays out: its probe used to take the

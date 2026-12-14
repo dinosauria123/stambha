@@ -2723,10 +2723,17 @@ impl NativeOutside {
                 // device with the feature, an unflagged allocation cannot
                 // back an address-requiring buffer, so keep the error.
                 if !self.buffer_device_address.load(Ordering::Acquire) {
+                    // A fresh chain: `from_fd`'s p_next already links the
+                    // DEVICE_ADDRESS flags struct from the first attempt,
+                    // and push_next preserves an existing chain.
+                    let mut retry_from_fd =
+                        vk::ImportMemoryFdInfoKHR::default()
+                            .handle_type(DMA_BUF)
+                            .fd(exported.fd);
                     let retry = vk::MemoryAllocateInfo::default()
                         .allocation_size(exported.bytes)
                         .memory_type_index(index)
-                        .push_next(&mut from_fd);
+                        .push_next(&mut retry_from_fd);
                     match unsafe { self.device.allocate_memory(&retry, None) } {
                         Ok(memory) => {
                             self.import_type.store(index, Ordering::Release);

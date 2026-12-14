@@ -2079,8 +2079,19 @@ fn place_devices(
     #[cfg(feature = "nvk")]
     hardware_step("scanout");
     #[cfg(feature = "nvk")]
+    let retired_screen = handoff.screen.is_some_and(|screen| !screen.available());
+    #[cfg(feature = "nvk")]
     let scanout = gpu::display::scanout()
         .map(mirrored)
+        // A retired firmware screen prefers the awaited native scanout,
+        // which retries late connectors; only without one does the
+        // reclaimed GOP fallback take the frames.
+        .or_else(|| {
+            retired_screen
+                .then(|| gpu::display::awaited(handoff.screen))
+                .flatten()
+                .map(mirrored)
+        })
         .or_else(|| firmware_scanout(gpu::display::drawn_without_display()))
         .or_else(|| gpu::display::awaited(handoff.screen).map(mirrored))
         .or_else(headless_scanout);

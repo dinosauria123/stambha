@@ -415,25 +415,6 @@ read_texture_deref(const struct call *call)
       call, glsl_texture_type(shape->dim, shape->array, base_type(call->texture)), false, NULL);
 }
 
-/* Diagnostic (Haswell bring-up): a constant opaque green for every
- * texture read/sample result, so a boot shows whether fragments execute
- * and reach the screen at all, independent of argument IDs and texel
- * data (boots 259-262: ID colours stayed black). */
-static nir_def *
-diagnostic_id_color(struct call *call, nir_deref_instr *deref,
-                    nir_deref_instr *sampler)
-{
-   static bool logged;
-   (void)deref;
-   (void)sampler;
-   if (!logged) {
-      logged = true;
-      mesa_logw("STELA diagnostic: texture reads show heap slot ids");
-   }
-   nir_builder *b = call->b;
-   return nir_imm_vec4(b, 0.0f, 1.0f, 0.0f, 1.0f);
-}
-
 /* A cube texture's faces: a 2D array whose layer is face + 6 * cube. */
 static nir_deref_instr *
 faces_deref(const struct call *call)
@@ -564,10 +545,6 @@ resident(struct call *call, nir_def *value)
    unsigned components = value->num_components - 1;
    nir_def *code = nir_channel(b, value, components);
    call->residency = nir_b2iN(b, nir_inot(b, nir_is_sparse_texels_resident(b, 1, code)), 8);
-   /* Stela diagnostic: report resident regardless of the send's code, so
-    * a miss the diagnostic colour already replaced cannot discard the
-    * fragment through the sparse path either. */
-   call->residency = nir_imm_int(b, 0);
    return nir_trim_vector(b, value, components);
 }
 
@@ -1120,13 +1097,6 @@ sample(struct call *call, enum operation op, nir_def **result)
    } else if (!(value = one_sample(call, &t, compare))) {
       return false;
    }
-   /* Diagnostic: show the heap slot this sample indexes, not its texel. */
-   if (!compare && !call->texture->depth &&
-       base_type(call->texture) == GLSL_TYPE_FLOAT) {
-      nir_def *color = diagnostic_id_color(call, t.texture, t.sampler);
-      if (color)
-         value = color;
-   }
    *result = texel(call, resident(call, value), false);
    return true;
 }
@@ -1176,7 +1146,9 @@ gather(struct call *call, enum operation op, nir_def **result)
 }
 
 /* An image coordinate: the position, then the cube face (plus six per
- * layer of a cube array) or the layer, padded to four components. */
+ * layer of a cube array) or the layer, with no padding: for an array
+ * image the layer must be the last component, or NIR reads the padding
+ * zero as the array index instead. */
 static nir_def *
 image_coord(const struct call *call, nir_def *position, nir_def *face, nir_def *layer)
 {
@@ -1189,9 +1161,7 @@ image_coord(const struct call *call, nir_def *position, nir_def *face, nir_def *
       components[n++] = layer ? nir_iadd(b, face, nir_imul_imm(b, layer, 6)) : face;
    else if (layer)
       components[n++] = layer;
-   while (n < 4)
-      components[n++] = nir_imm_int(b, 0);
-   return nir_vec(b, components, 4);
+   return nir_vec(b, components, n);
 }
 
 /* The level operand of a mipmapped texture's image access, which selects its
@@ -1526,12 +1496,6 @@ read_texel(struct call *call, nir_def **result)
       } else {
          value = emit(call, &t);
       }
-   }
-   /* Diagnostic: show the heap slot this read indexes, not its texel. */
-   if (!texture->depth && base_type(texture) == GLSL_TYPE_FLOAT) {
-      nir_def *color = diagnostic_id_color(call, deref, NULL);
-      if (color)
-         value = color;
    }
    value = resident(call, value);
    /* A sampled view decodes its sRGB format in hardware; the storage

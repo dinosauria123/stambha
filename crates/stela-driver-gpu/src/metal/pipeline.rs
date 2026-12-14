@@ -1383,8 +1383,11 @@ pub fn tile_target(
         )?;
         // As in `storage_attachments`: an XR10 IOSurface's storage view is
         // its full-float working image, not the half-float realization.
+        // The tile format stays floating-point, though: imageblock reads
+        // of it as half4/float4 must pass the tile type check, while the
+        // raw storage view underneath keeps the UINT layout.
         let (layout, bytes) = if format.extended_planes().is_some() {
-            (Format::R32G32B32A32Uint.raw(), 16)
+            (Format::R32G32B32A32Sfloat.raw(), 16)
         } else {
             (realization.format.raw(), description.stored_block_bytes())
         };

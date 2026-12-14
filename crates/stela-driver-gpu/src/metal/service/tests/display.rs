@@ -54,7 +54,7 @@ fn frame() -> DisplayFrame {
 #[test]
 fn a_display_composition_completes_as_the_gpu_finishes_it() {
     let shared = Shared::new(service(), HOST);
-    let target = shared.share_scanouts(&[(3, 128), (4, 128)]).unwrap();
+    let target = shared.share_scanouts(&[(3, 128), (4, 128)]).0.unwrap();
     assert_eq!(target.len(), 2);
     let (serial, copied) = shared.compose_display(&target, 1, &frame()).unwrap();
     assert_eq!(copied, 0);
@@ -80,7 +80,7 @@ fn a_display_composition_completes_as_the_gpu_finishes_it() {
 fn a_lost_device_takes_no_scanout_buffer_and_keeps_its_generation() {
     let shared = Shared::new(service(), HOST);
     let generation = shared.generation();
-    let target = shared.share_scanouts(&[(3, 128)]).unwrap();
+    let target = shared.share_scanouts(&[(3, 128)]).0.unwrap();
     assert_eq!(target.epoch(), generation);
     let imported = {
         let mut turn = shared.try_turn().unwrap();
@@ -88,7 +88,7 @@ fn a_lost_device_takes_no_scanout_buffer_and_keeps_its_generation() {
         turn.device().backend().dma_bufs.len()
     };
     assert!(matches!(
-        shared.share_scanouts(&[(4, 128), (5, 128)]),
+        shared.share_scanouts(&[(4, 128), (5, 128)]).0,
         Err(Error::DeviceLost)
     ));
     let mut turn = shared.try_turn().unwrap();
@@ -104,7 +104,7 @@ fn a_lost_device_takes_no_scanout_buffer_and_keeps_its_generation() {
 #[test]
 fn a_busy_service_refuses_a_composition_past_the_wait_bound() {
     let shared = Shared::new(service(), HOST);
-    let target = shared.share_scanouts(&[(3, 128)]).unwrap();
+    let target = shared.share_scanouts(&[(3, 128)]).0.unwrap();
     shared.set_wait_bound(1);
     let held = shared.try_turn().unwrap();
     assert!(matches!(

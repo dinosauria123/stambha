@@ -589,10 +589,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 let allocation = texture.plane_memory.as_ref()?;
                 let copy = state.copy?;
                 // Several textures may lie over one IOSurface: take the copy
-                // the surface's last encode wrote, not merely a current one.
-                if let Some(encoded) = self.encoded_writer(surface)
-                    && id != encoded
-                {
+                // the surface's last completed encode wrote, not merely a
+                // current one — and none at all before the first completes.
+                if self.encoded_writer(surface) != Some(id) {
                     return None;
                 }
                 if !self.device_copy_holds_rows(TextureId(id)) {

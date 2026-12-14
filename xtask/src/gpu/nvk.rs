@@ -1186,7 +1186,15 @@ fn units(
         let (file, words) = model(driver)?;
         for name in driver.stand_ins {
             let source = compat.join("mesa").join(format!("{name}.c"));
-            units.push(like(file, words, &source, name, &[]));
+            // The ELK/BRW nir_options return form is the build's choice,
+            // not a header's presence: ANV's include path sees the ELK
+            // header too. Define the discriminator for hasvk stand-ins.
+            let added: Vec<String> = if driver.name == "intel_hasvk" {
+                vec!["-DSTELA_HASVK_ANV".to_string()]
+            } else {
+                Vec::new()
+            };
+            units.push(like(file, words, &source, name, &added));
         }
         for library in driver.libraries {
             let mut defines: Vec<String> = library

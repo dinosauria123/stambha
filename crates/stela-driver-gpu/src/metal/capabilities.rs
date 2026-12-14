@@ -926,8 +926,9 @@ impl Derivation<'_> {
         // the 64-bit GPU addresses it also lacks, yet macOS opens a Metal
         // device only inside an Apple family. The shader lowering decides
         // what actually runs.
-        if self.platform.architecture == "llvmpipe" ||
-            self.platform.architecture == "HASWELL"
+        if (self.platform.architecture == "llvmpipe"
+            || self.platform.architecture == "HASWELL")
+            && requirement.api != ApiFeatures::PROGRAMMABLE_SAMPLE_POSITIONS
         {
             return None;
         }

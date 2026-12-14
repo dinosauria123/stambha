@@ -738,7 +738,11 @@ uses_threadgroup(struct stela_air_metadata *m, LLVMValueRef fn)
 
 /* The bytes of the threadgroup globals fn uses, in module order at their
  * alignments, and whether it calls air.discard_fragment. Globals are
- * qualified by compilation, which refuses the rest; here they add nothing. */
+ * qualified by compilation, which refuses the rest; here they add nothing.
+ * Both facts are transitive over the call graph: a lazy inspection (a huge
+ * entry inlining was skipped for) must still see a helper's discard and
+ * globals, or pipeline planning decides self-tests/early tests on facts
+ * the later compile contradicts. */
 static void
 entry_facts(const struct stela_air_metadata *m, LLVMValueRef fn, uint64_t *threadgroup_bytes,
             bool *discards)
@@ -748,27 +752,103 @@ entry_facts(const struct stela_air_metadata *m, LLVMValueRef fn, uint64_t *threa
    struct stela_air_error observed_error = {0};
    struct stela_air_metadata observed = *m;
    observed.error = &observed_error;
+   /* Every function reachable from `fn`, entry first, by a worklist walk. */
+   LLVMValueRef *seen = NULL;
+   size_t seen_count = 0, seen_capacity = 0;
+   LLVMValueRef *work = NULL;
+   size_t work_count = 0, work_capacity = 0;
+   bool collected = true;
+   #define PUSH(list, count, capacity, value)                                                     \
+      do {                                                                                       \
+         if ((count) == (capacity)) {                                                            \
+            size_t grown = (capacity) ? (capacity) * 2 : 16;                                     \
+            void *next = realloc((list), grown * sizeof(**(list)));                              \
+            if (!next) {                                                                         \
+               collected = false;                                                                \
+               break;                                                                            \
+            }                                                                                    \
+            (list) = next;                                                                       \
+            (capacity) = grown;                                                                  \
+         }                                                                                       \
+         (list)[(count)++] = (value);                                                            \
+      } while (0)
+   PUSH(work, work_count, work_capacity, fn);
+   while (collected && work_count) {
+      LLVMValueRef current = work[--work_count];
+      bool known = false;
+      for (size_t i = 0; i < seen_count; i++)
+         known |= seen[i] == current;
+      if (known)
+         continue;
+      PUSH(seen, seen_count, seen_capacity, current);
+      if (!collected)
+         break;
+      for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(current); block;
+           block = LLVMGetNextBasicBlock(block)) {
+         for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst;
+              inst = LLVMGetNextInstruction(inst)) {
+            LLVMValueRef callee = LLVMIsACallInst(inst) ? LLVMGetCalledValue(inst) : NULL;
+            size_t bytes = 0;
+            const char *name = callee && LLVMIsAFunction(callee) ? LLVMGetValueName2(callee, &bytes) : NULL;
+            *discards |= name && bytes == strlen("air.discard_fragment") &&
+                         !memcmp(name, "air.discard_fragment", bytes);
+            if (name)
+               PUSH(work, work_count, work_capacity, callee);
+            if (!collected)
+               break;
+         }
+         if (!collected)
+            break;
+      }
+   }
+   #undef PUSH
+   if (!collected) {
+      /* Allocation failed mid-walk: fall back to the entry body alone
+       * (discards already seen stay seen). */
+      free(seen);
+      free(work);
+      work = NULL;
+      work_count = work_capacity = 0;
+      seen = malloc(sizeof(*seen));
+      seen_count = seen ? 1 : 0;
+      seen_capacity = seen_count;
+      if (seen)
+         seen[0] = fn;
+   }
    for (LLVMValueRef global = LLVMGetFirstGlobal(m->module); global;
         global = LLVMGetNextGlobal(global)) {
       struct stela_air_global info;
       observed_error.kind = STELA_AIR_OK;
       if (!stela_air_metadata_global(&observed, global, &info))
          continue;
-      if (!info.constant && used_in(global, fn, 0))
-         *threadgroup_bytes = (*threadgroup_bytes + info.alignment - 1) / info.alignment *
-                                 info.alignment + info.size;
-   }
-   for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
-        block = LLVMGetNextBasicBlock(block)) {
-      for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst;
-           inst = LLVMGetNextInstruction(inst)) {
-         LLVMValueRef callee = LLVMIsACallInst(inst) ? LLVMGetCalledValue(inst) : NULL;
-         size_t bytes = 0;
-         const char *name = callee && LLVMIsAFunction(callee) ? LLVMGetValueName2(callee, &bytes) : NULL;
-         *discards |= name && bytes == strlen("air.discard_fragment") &&
-                      !memcmp(name, "air.discard_fragment", bytes);
+      if (!info.constant) {
+         for (size_t i = 0; i < seen_count; i++) {
+            if (used_in(global, seen[i], 0)) {
+               *threadgroup_bytes = (*threadgroup_bytes + info.alignment - 1) / info.alignment *
+                                        info.alignment +
+                                    info.size;
+               break;
+            }
+         }
       }
    }
+   if (!seen_count) {
+      /* No allocation at all: the pre-transitive behaviour, entry body only
+       * (discards were not scanned either in that case). */
+      for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block;
+           block = LLVMGetNextBasicBlock(block)) {
+         for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst;
+              inst = LLVMGetNextInstruction(inst)) {
+            LLVMValueRef callee = LLVMIsACallInst(inst) ? LLVMGetCalledValue(inst) : NULL;
+            size_t bytes = 0;
+            const char *name = callee && LLVMIsAFunction(callee) ? LLVMGetValueName2(callee, &bytes) : NULL;
+            *discards |= name && bytes == strlen("air.discard_fragment") &&
+                         !memcmp(name, "air.discard_fragment", bytes);
+         }
+      }
+   }
+   free(seen);
+   free(work);
 }
 
 /* This is reflection admission, not a change to executable/NIR admission.
