@@ -948,6 +948,16 @@ impl KmsScanout {
                         false => crate::status::take_screen(Some(screen)),
                     }
                     self.blank = self.presented;
+                    // Preserve the refresh rate accepted before this display
+                    // existed: apply it now, or expose the display's actual
+                    // rate instead of pacing the guest at a refused one.
+                    if let Err(error) = display.set_refresh(self.refresh_millihertz) {
+                        output::arguments(format_args!(
+                            "GPU {name}: display refused the accepted {} mHz: {error:?}\n",
+                            self.refresh_millihertz
+                        ));
+                        self.refresh_millihertz = display.refresh_millihertz();
+                    }
                     // The guest may have asked its display on before this
                     // scanout took one; a display taken now starts as the
                     // panel power says, and its mode set may have left the
