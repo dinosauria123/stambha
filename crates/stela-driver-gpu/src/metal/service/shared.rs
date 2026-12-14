@@ -2752,7 +2752,6 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
                 "CALL OUT op={operation:#x} c={connection_id} status={status:?}"
             );
         }
-        drop(trace);
         for reason in &refused {
             (self.host.report)(reason);
         }
@@ -2767,6 +2766,9 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             }
             self.ask_upkeep(&*outside);
         }
+        // `CALL OUT` marks the call's return, after its cleanup (the outside
+        // frees above may wait for host Linux).
+        drop(trace);
         served
     }
 

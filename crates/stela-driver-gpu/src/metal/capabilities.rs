@@ -929,6 +929,7 @@ impl Derivation<'_> {
         // what actually runs.
         if (self.platform.architecture == "llvmpipe"
             || self.platform.architecture == "HASWELL")
+            && !self.strict_families
             && requirement.api != ApiFeatures::PROGRAMMABLE_SAMPLE_POSITIONS
             // An explicitly unsupported driver feature stays unsupported:
             // the shim admits what this port's lowering makes work, not a

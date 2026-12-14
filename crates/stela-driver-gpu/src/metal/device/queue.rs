@@ -1774,12 +1774,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             flight.submits = state.submits;
             flight.segments = state.segments;
             flight.named.truncate(state.named);
+            // A refused flight runs (part of) no encode: publication must
+            // skip it whichever refusal path this is.
+            flight.refused = true;
             if prior {
                 // The submitted part ends at its late signal; completion
                 // then reaches the refused part's local signals too. ANV
                 // made none of them, so the driver must be told to signal
                 // them when that completion arrives.
-                flight.refused = true;
                 flight.track = match state.track {
                     Track::Started(value) => Track::Late(value),
                     track => track,
@@ -2391,6 +2393,16 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 }
             }
             if let Some(error) = refusal {
+                // The refused flight's encode may not have run: retirement
+                // must not publish it as the surface's writer.
+                if let Some(flight) = self
+                    .queue
+                    .in_flight
+                    .iter_mut()
+                    .find(|flight| flight.key == key && flight.serial == serial)
+                {
+                    flight.refused = true;
+                }
                 self.queue.refused.push((key, serial, error, records));
             }
         }

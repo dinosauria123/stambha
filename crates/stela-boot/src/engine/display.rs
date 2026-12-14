@@ -1008,8 +1008,8 @@ impl Scanout for GopScanout {
                                         let alpha = texel_channel(texel, source, at, 3);
                                         let over_black = |channel: u8| {
                                             if straight {
-                                                (u16::from(channel) * u16::from(alpha) / 255)
-                                                    as u8
+                                                ((u16::from(channel) * u16::from(alpha) + 127)
+                                                    / 255) as u8
                                             } else {
                                                 channel
                                             }
