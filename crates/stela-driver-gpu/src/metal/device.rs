@@ -16,7 +16,7 @@ use super::{
         BufferCreate, BufferUsage, MemoryProperties,
         backend::{Backend, Descriptor, Emulations, Object, requirements},
         object::{
-            Buffer, BufferInfo, BufferView, ImageView, Memory, MemoryRequest, Semaphore,
+            Buffer, BufferInfo, BufferView, ImageView, Memory, MemoryRequest, Sampler, Semaphore,
         },
     },
 };
@@ -167,6 +167,9 @@ pub struct Device<B: Backend, C: Compiler> {
     /// Freed descriptor runs whose nulling waits for the retirement that
     /// frees them ([`Self::flush_pending_nulls`]), in release order.
     pending_nulls: VecDeque<(pins::Release, HeapArray, u32, u32)>,
+    /// Samplers waiting for their descriptor nulls ([`Self::pending_nulls`]):
+    /// destroyed only once every null of their release has landed.
+    deferred_samplers: VecDeque<(pins::Release, Vec<Sampler>)>,
     /// Each IOSurface's last committed encode writer: the texture that
     /// last encoded it and the serial that published it, whose copy or
     /// working image the display selection takes
@@ -418,6 +421,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             quiesce: None,
             deferred: VecDeque::new(),
             pending_nulls: VecDeque::new(),
+            deferred_samplers: VecDeque::new(),
             encoded_writers: Vec::new(),
             destruction_budget: 0,
             destruction_left: false,
@@ -674,6 +678,24 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             }
         }
         self.pending_nulls = kept;
+        // Samplers whose every descriptor null has landed are destroyed now;
+        // one whose release still has a queued null stays alive.
+        let deferred = core::mem::take(&mut self.deferred_samplers);
+        let mut kept_samplers = VecDeque::new();
+        for (release, samplers) in deferred {
+            if self
+                .pending_nulls
+                .iter()
+                .any(|(pending, ..)| pending == &release)
+            {
+                kept_samplers.push_back((release, samplers));
+            } else {
+                for sampler in samplers {
+                    self.destroy_now(Object::Sampler(sampler));
+                }
+            }
+        }
+        self.deferred_samplers = kept_samplers;
         outcome
     }
 

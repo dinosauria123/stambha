@@ -53,11 +53,10 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     }
 
     /// Imports a display's scanout buffers, each a dma-buf descriptor and
-    /// its bytes. Every descriptor is the driver's once this succeeds. A
-    /// lost device answers [`Error::DeviceLost`] having taken none, which
-    /// the caller closes. After another error the driver may have taken
-    /// some, which it closes with their memory: the caller leaves them all
-    /// open.
+    /// its bytes. Every descriptor is the driver's once this succeeds. On
+    /// error the returned count is the leading descriptors the driver owns —
+    /// including the failing one when its import had transferred ownership
+    /// before a later step failed — and the caller closes the rest.
     pub fn share_scanouts(&self, buffers: &[(i32, u64)]) -> (Result<DisplayTarget>, usize) {
         let epoch = self.read_backs.generation.current();
         match self.in_turn(|service| {
@@ -69,12 +68,16 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             for &(fd, bytes) in buffers {
                 match device.import_scanout(fd, bytes) {
                     Ok(scanout) => scanouts.push(scanout),
-                    Err(error) => {
-                        let consumed = scanouts.len();
+                    Err(failure) => {
+                        // The failing descriptor is the driver's too when its
+                        // import had succeeded before placement failed:
+                        // count it as consumed so the caller does not close
+                        // it, and leave pre-import descriptors caller-owned.
+                        let consumed = scanouts.len() + usize::from(failure.taken);
                         for scanout in scanouts {
                             device.release_scanout(scanout);
                         }
-                        return (Err(error), consumed);
+                        return (Err(failure.error), consumed);
                     }
                 }
             }

@@ -61,6 +61,15 @@ impl ScanoutBuffer {
     }
 }
 
+/// Why a scanout import failed, and whether the driver already owns the
+/// descriptor: the import succeeded before a later step failed, so a caller
+/// closing `descriptors.skip(consumed)` must count this one as taken.
+#[derive(Debug)]
+pub struct ImportFailure {
+    pub error: Error,
+    pub taken: bool,
+}
+
 /// A plane of a display layer in guest RAM: its pages in the order the
 /// display's IOMMU maps them, and the offset from their first byte to the
 /// plane's first pixel, negative when the layer's rows start past the
@@ -144,10 +153,20 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     }
 
     /// Imports the dma-buf `fd` of `bytes`, a display's scanout buffer.
-    /// The driver owns `fd` once this succeeds, and after an error once
-    /// the memory was imported but no buffer could be placed on it.
-    pub fn import_scanout(&mut self, fd: i32, bytes: u64) -> Result<ScanoutBuffer> {
-        self.ensure_admission()?;
+    /// The driver owns `fd` once this succeeds, and after an error once the
+    /// memory was imported but no buffer could be placed on it: the failure
+    /// says whether it took the descriptor ([`ImportFailure::taken`]).
+    pub fn import_scanout(
+        &mut self,
+        fd: i32,
+        bytes: u64,
+    ) -> core::result::Result<ScanoutBuffer, ImportFailure> {
+        let pre = |error| ImportFailure {
+            error,
+            taken: false,
+        };
+        let taken = |error| ImportFailure { error, taken: true };
+        self.ensure_admission().map_err(pre)?;
         // The compose kernel writes a buffer of the device's own memory, and
         // the copy engine moves those rows into the imported buffer. Without
         // the memory to spare, compositions write the import directly, which
@@ -177,7 +196,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 self.clear_allocation_refusal();
                 None
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(pre(error)),
         };
         let memory = match self.backend.import_dma_buf(fd, bytes) {
             Ok(memory) => memory,
@@ -188,7 +207,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                         device.release_memory(allocation.memory, allocation.allocated);
                     });
                 }
-                return Err(error);
+                return Err(pre(error));
             }
         };
         self.book_memory(memory, bytes, || format!("scanout buffer of {bytes} bytes"));
@@ -201,7 +220,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                         device.release_memory(allocation.memory, allocation.allocated);
                     });
                 }
-                return Err(error);
+                return Err(taken(error));
             }
         };
         let (address, native) = match native_allocation {

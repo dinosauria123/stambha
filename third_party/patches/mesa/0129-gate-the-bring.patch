@@ -206,8 +206,10 @@ index a6a756915874c8f1dd9f4d69c5d5321d9d1ad484..dce6ce52f1165fd34d35b24f7113e2b3
                                 " at=%u: %08x %08x %08x %08x %08x %08x %08x",
                                 (*bbo)->bo->offset, i * 4,
                                 dws[i], dws[i+1], dws[i+2], dws[i+3],
-@@ -2246,7 +2246,7 @@ anv_queue_exec_locked(struct anv_queue *queue,
-       if (batch_dumped < 1 && cmd_buffer_count &&
+@@ -2246,7 +2246,8 @@ anv_queue_exec_locked(struct anv_queue *queue,
+-      if (batch_dumped < 1 && cmd_buffer_count &&
++      if (debug_get_bool_option("STELA_TRACE", false) && batch_dumped < 1 &&
++          cmd_buffer_count &&
            execbuf.execbuf.batch_len > 0x2000) {
           batch_dumped++;
 -         fprintf(stderr, "STELA BATCHDUMP (v10) #%u len=0x%x\n",

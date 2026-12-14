@@ -932,8 +932,16 @@ impl Derivation<'_> {
             && requirement.api != ApiFeatures::PROGRAMMABLE_SAMPLE_POSITIONS
             // An explicitly unsupported driver feature stays unsupported:
             // the shim admits what this port's lowering makes work, not a
-            // capability that has no implementation behind it.
+            // capability that has no implementation behind it. Ray tracing
+            // is no admission requirement, so its real compiler check stays.
             && requirement.name != "primitive motion blur"
+            && requirement.name != "ray tracing"
+            && requirement.name != "ray tracing from render"
+            // Dynamic line fill and depth clamp need
+            // VK_EXT_extended_dynamic_state3; without it the pipeline keeps
+            // the static path and explicit line/clamp requests are refused.
+            && requirement.name != "triangle line fill"
+            && requirement.name != "depth clamping"
         {
             return None;
         }

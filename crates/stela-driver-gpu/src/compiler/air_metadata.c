@@ -36,6 +36,52 @@ stela_air_md_string(LLVMValueRef value, const char *expected)
    return length == strlen(expected) && !memcmp(string, expected, length);
 }
 
+/* Set while a huge render module's inspection skips inlining: an argument's
+ * only use may then be a call passing it to a helper that ignores it, while
+ * the inlined module finds the argument unused. Inspection runs under the
+ * compiler's one-LLVM-operation lock, so this is set and cleared around one
+ * stage walk at a time. */
+static bool reflect_lazy;
+
+/* Whether `param` is read, following direct calls into the module's own
+ * functions (bounded) so both inspections agree. An external or indirect
+ * call may read it: those count as uses. */
+static bool
+argument_read(LLVMValueRef param, unsigned depth)
+{
+   for (LLVMUseRef use = LLVMGetFirstUse(param); use; use = LLVMGetNextUse(use)) {
+      LLVMValueRef user = LLVMGetUser(use);
+      if (!user || LLVMGetValueKind(user) != LLVMInstructionValueKind)
+         return true;
+      LLVMOpcode opcode = LLVMGetInstructionOpcode(user);
+      if (opcode != LLVMCall && opcode != LLVMInvoke)
+         return true;
+      LLVMValueRef callee = LLVMGetCalledValue(user);
+      if (!callee || LLVMGetValueKind(callee) != LLVMFunctionValueKind ||
+          LLVMIsDeclaration(callee) || depth >= 8)
+         return true;
+      unsigned count = LLVMGetNumArgOperands(user);
+      for (unsigned i = 0; i < count; i++) {
+         if (LLVMGetOperand(user, i + 1) != param)
+            continue;
+         if (i >= LLVMCountParams(callee))
+            return true;
+         LLVMValueRef target = LLVMGetParam(callee, i);
+         if (!target || argument_read(target, depth + 1))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* Whether argument `param` is read: [`argument_read`] where inlining was
+ * skipped, the plain first use otherwise. */
+static bool
+argument_used(LLVMValueRef param)
+{
+   return reflect_lazy ? argument_read(param, 0) : LLVMGetFirstUse(param) != NULL;
+}
+
 /* Whether a module flag's name is in AIR's namespace. */
 static bool
 air_flag(LLVMValueRef value)
@@ -2140,7 +2186,7 @@ metadata_arguments(struct stela_air_metadata *t, LLVMValueRef fn, LLVMValueRef a
              input->location >= STELA_AIR_ATTACHMENTS || !input->components ||
              !stage_type_matches(LLVMTypeOf(param), input->primitive, input->components))
             return fail(t, STELA_AIR_METADATA, "invalid render target input");
-         input->used = LLVMGetFirstUse(param) != NULL;
+         input->used = argument_used(param);
          kernel->arguments[a] = (struct stela_air_argument){
             .value = param, .used = input->used, .absent = !claims,
             .name = input->name, .name_bytes = input->name_bytes};
@@ -2157,7 +2203,7 @@ metadata_arguments(struct stela_air_metadata *t, LLVMValueRef fn, LLVMValueRef a
          if (!imageblock_data(t, fields, 2, fields_count, LLVMTypeOf(param), input,
                               &render->entry.imageblock_bytes))
             return false;
-         input->used = LLVMGetFirstUse(param) != NULL;
+         input->used = argument_used(param);
          kernel->arguments[a] = (struct stela_air_argument){
             .value = param, .used = input->used, .absent = !claims,
             .name = input->name, .name_bytes = input->name_bytes};
@@ -2173,7 +2219,7 @@ metadata_arguments(struct stela_air_metadata *t, LLVMValueRef fn, LLVMValueRef a
          struct stela_air_argument block = {.value = param, .is_imageblock = true,
                                             .implicit_imageblock = implicit_layout,
                                             .absent = !claims,
-                                            .used = LLVMGetFirstUse(param) != NULL ||
+                                            .used = argument_used(param) ||
                                                     calls_imageblock(fn)};
          for (unsigned f = 2; f + 1 < fields_count; f++) {
             if (stela_air_md_string(fields[f], "air.imageblock_data_size") &&
@@ -2545,7 +2591,7 @@ metadata_arguments(struct stela_air_metadata *t, LLVMValueRef fn, LLVMValueRef a
          io->texture = texture_desc; io->sampler = sampler_desc; io->builtin = builtin;
          io->name = name; io->name_bytes = name_bytes;
          io->type_name = type_name; io->type_name_bytes = type_name_bytes;
-         io->used = LLVMGetFirstUse(param) != NULL;
+         io->used = argument_used(param);
          io->absent = absent;
          io->conditional = conditional;
          io->layout = (const struct stela_air_layout *)struct_info;
@@ -2562,7 +2608,7 @@ metadata_arguments(struct stela_air_metadata *t, LLVMValueRef fn, LLVMValueRef a
          .builtin = builtin,
          .plain_buffer_type = primitive != STELA_AIR_PRIMITIVE_UNKNOWN,
          .name = name, .name_bytes = name_bytes, .type_name = type_name, .type_name_bytes = type_name_bytes,
-         .primitive = primitive, .type_components = type_components, .used = LLVMGetFirstUse(param) != NULL,
+         .primitive = primitive, .type_components = type_components, .used = argument_used(param),
          .absent = absent, .conditional = conditional,
       };
    }
@@ -3252,6 +3298,7 @@ inspect(const void *bitcode, size_t size, const struct stela_air_constants *cons
       .commands = command_use(m.module),
       .metadata = &m,
    };
+   reflect_lazy = lazy;
    if (m.render) {
       struct stela_air_render render = {.entry = {.stage = stage}};
       if (stage != STELA_AIR_VISIBLE &&
@@ -3358,6 +3405,7 @@ inspect(const void *bitcode, size_t size, const struct stela_air_constants *cons
    }
    success = true;
 done:
+   reflect_lazy = false;
    stela_air_list_release(&kernels);
    stela_air_release_constructed_constants(&prepared);
    free(entries);

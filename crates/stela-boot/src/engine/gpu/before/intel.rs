@@ -225,6 +225,8 @@ impl Drivers {
                 // i915's display side stays out: its probe used to take the
                 // panel's PPS state down with -ENOMEM after macOS left it on.
                 words.push(alloc::string::String::from("i915.disable_display=1"));
+                #[cfg(feature = "nvk")]
+                super::super::display::disable_late_display();
             }
             if table {
                 words.push(gpu::command_line::video_bios_table(driver, VBT));

@@ -65,6 +65,10 @@ pub(in crate::engine) struct GpuScanout {
     /// The last composition was one untransformed full-frame layer: only
     /// then may a read-back's rows replace the composed frame as-is.
     simple_offer: bool,
+    /// That layer was premultiplied: only then may a color-only packed read
+    /// stand for it, since a straight-alpha layer's zero alpha must show
+    /// black and the codes carry none.
+    simple_premultiplied: bool,
     /// Identity of the current offer (surfaces + simplicity), counted when
     /// it changes: a read captures the counter at its start and stages
     /// only while it is still current, so continuous swaps of the same
@@ -183,6 +187,12 @@ impl GpuScanout {
     /// a read-back's rows may replace the composed frame as-is.
     pub(in crate::engine) fn simple_offer(&self) -> bool {
         self.simple_offer
+    }
+
+    /// Whether the simple offer's layer was premultiplied: a color-only
+    /// packed read may stand for such a layer alone.
+    pub(in crate::engine) fn simple_premultiplied(&self) -> bool {
+        self.simple_premultiplied
     }
 
     /// The current offer counter, stamped onto reads at their start.
@@ -376,6 +386,7 @@ pub(in crate::engine) fn compose_framebuffer(
         if let Some(gpu) = state.as_mut() {
             gpu.surfaces.clear();
             gpu.simple_offer = false;
+            gpu.simple_premultiplied = false;
             let key = (gpu.surfaces.clone(), gpu.simple_offer);
             if gpu.offer_key != key {
                 gpu.offer_key = key;
@@ -418,6 +429,7 @@ pub(in crate::engine) fn compose_framebuffer(
             next_surface: 0,
             next_textures: Vec::new(),
             simple_offer: false,
+            simple_premultiplied: false,
             offer_counter: 0,
             offer_key: (Vec::new(), false),
             stalled: (0, 0),
@@ -437,6 +449,7 @@ pub(in crate::engine) fn compose_framebuffer(
         && layers[0].source[1] == 0
         && layers[0].source[2] >= screen_width
         && layers[0].source[3] >= screen_height;
+    gpu.simple_premultiplied = layers.len() == 1 && layers[0].premultiplied;
     let key = (gpu.surfaces.clone(), gpu.simple_offer);
     if gpu.offer_key != key {
         gpu.offer_key = key;
@@ -1124,20 +1137,20 @@ pub(crate) fn relight_panel() {
     // the GPU pump hits stela_linux_current()'s ud2.
     match client::backlight_info() {
         Ok((_, max)) => {
-            // A relight restores the level the brightness keys chose, not the
-            // boot's maximum, or the panel would jump bright on every mode set
-            // after a dimming.
+            if let Err(error) = client::backlight_power(true) {
+                output::arguments(format_args!(
+                    "GPU panel backlight: power on refused ({error})\n"
+                ));
+            }
+            // Read the selection as late as possible: a brightness key that
+            // succeeded during the power-on must keep its newer level
+            // instead of the one this relight started with.
             let selected = SELECTED_BRIGHTNESS.load(Ordering::Acquire);
             let level = if selected == 0 {
                 max
             } else {
                 selected.min(max)
             };
-            if let Err(error) = client::backlight_power(true) {
-                output::arguments(format_args!(
-                    "GPU panel backlight: power on refused ({error})\n"
-                ));
-            }
             match client::backlight_set(level) {
                 Ok(()) => output::arguments(format_args!(
                     "GPU panel backlight: re-applied {level} of {max}\n"
@@ -1534,14 +1547,30 @@ pub(in crate::engine) fn drawn_without_display() -> bool {
     super::installed().is_some_and(|gpu| !gpu.start.bound.is_empty())
 }
 
+/// Whether a GPU display can still appear later. A Haswell i915 whose display
+/// side is disabled (the panel-PPS workaround) can never attach one, so a
+/// retired firmware screen keeps the frames instead of an awaited scanout
+/// that would only discard them.
+static LATE_DISPLAY: AtomicBool = AtomicBool::new(true);
+
+/// Record that the bound GPU's display side is disabled: no late connector
+/// will appear on it.
+pub(in crate::engine) fn disable_late_display() {
+    LATE_DISPLAY.store(false, Ordering::Release);
+}
+
 /// With no display taken and the firmware's `screen` gone, or with no
 /// firmware screen at all ([`guest_screen::DEFAULT`]), a scanout in the
 /// guest's mode that shows the first display a bound GPU detects later in
-/// it. None when no GPU's node is open.
+/// it. None when no GPU's node is open, or when the bound GPU's display side
+/// is disabled and no late connector can appear.
 ///
 /// [`guest_screen::DEFAULT`]: stela_boot_core::guest_screen::DEFAULT
 pub(in crate::engine) fn awaited(screen: Option<Framebuffer>) -> Option<Box<dyn Scanout>> {
     let gpu = super::installed()?;
+    if !LATE_DISPLAY.load(Ordering::Acquire) {
+        return None;
+    }
     // SAFETY: the one boot CPU, after `take`.
     let waiting = core::mem::take(unsafe { &mut (*TAKEN.0.get()).1 });
     if waiting.is_empty() {

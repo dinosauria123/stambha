@@ -2742,8 +2742,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 );
             }
         }
-        for sampler in sampler.samplers {
-            self.defer(Object::Sampler(sampler));
+        // The bindings are nulled at retirement; the sampler objects stay
+        // alive until those writes land, so a shared sampler binding on a
+        // device without `PARTIALLY_BOUND` never names a destroyed sampler
+        // — even while a later poll is blocked by another connection.
+        if !sampler.samplers.is_empty() {
+            self.deferred_samplers
+                .push_back((self.release_now(), sampler.samplers));
         }
     }
 

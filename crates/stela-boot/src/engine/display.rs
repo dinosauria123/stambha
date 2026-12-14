@@ -943,6 +943,11 @@ impl Scanout for GopScanout {
                 if !gpu.offers(surface)
                     || !gpu.simple_offer()
                     || read.offer != gpu.current_offer()
+                    // A color-only packed read carries no alpha: it may
+                    // stand for a premultiplied layer alone. A straight
+                    // layer keeps the CPU composition, which weights color
+                    // by alpha.
+                    || (codes && !gpu.simple_premultiplied())
                 {
                     gpu.release(read);
                     return Ok(());

@@ -981,7 +981,12 @@ pub fn texture_view(
     let mut usage = ImageUsage::EMPTY;
     let parent_format = capabilities.format(parent.pixel_format);
     let view_format = capabilities.format(view.pixel_format);
-    if parent.usage.is_empty() || parent.usage.contains(TextureUsage::SHADER_READ) {
+    // A view is sampled wherever its parent can be read, including a render
+    // target that gains effective SHADER_READ (a fragment function may read
+    // what it renders to): read-write texture reads select that view.
+    let readable = parent.usage.is_empty()
+        || effective_usage(capabilities, parent)?.contains(TextureUsage::SHADER_READ);
+    if readable {
         usage = usage.with(
             ImageUsage::SAMPLED,
             view_format.contains(C::READ) && parent_format.contains(C::READ),
