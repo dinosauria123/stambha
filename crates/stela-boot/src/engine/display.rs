@@ -955,6 +955,9 @@ impl Scanout for GopScanout {
                 let mut sampled = 0u64;
                 let mut nonblack = 0u64;
                 let mut first = None;
+                // A straight-alpha layer's color is weighted by its alpha
+                // over black; a premultiplied layer already is.
+                let straight = !gpu.simple_premultiplied();
                 let decoded = gpu.with_generation(read.generation, || {
                     read.read_back.write_out(|offset, run| -> Result<()> {
                     with_staged(|staged| {
@@ -981,9 +984,18 @@ impl Scanout for GopScanout {
                                         row[..row_bytes].chunks_exact_mut(4).enumerate()
                                     {
                                         let at = x * texel;
-                                        pixel[0] = texel_channel(texel, source, at, 2);
-                                        pixel[1] = texel_channel(texel, source, at, 1);
-                                        pixel[2] = texel_channel(texel, source, at, 0);
+                                        let alpha = texel_channel(texel, source, at, 3);
+                                        let over_black = |channel: u8| {
+                                            if straight {
+                                                (u16::from(channel) * u16::from(alpha) / 255)
+                                                    as u8
+                                            } else {
+                                                channel
+                                            }
+                                        };
+                                        pixel[0] = over_black(texel_channel(texel, source, at, 2));
+                                        pixel[1] = over_black(texel_channel(texel, source, at, 1));
+                                        pixel[2] = over_black(texel_channel(texel, source, at, 0));
                                         pixel[3] = 255;
                                     }
                                 }

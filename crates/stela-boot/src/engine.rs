@@ -1124,6 +1124,27 @@ fn first_crash_halt() -> bool {
     FIRST_CRASH_HALT.load(Ordering::Relaxed)
 }
 
+/// Writes the native Wi-Fi recovery record the next boot reads to turn native
+/// Wi-Fi off after a panic that names its driver, and asks for it to be
+/// stored with the panic's own lines.
+fn record_native_wifi(driver: stela_boot_core::wifi_native::Driver) {
+    use stela_boot_core::wifi_native::Record;
+    output::arguments(format_args!(
+        "WIFI NATIVE panic: macOS panicked in {} with native Wi-Fi on; the next boot turns \
+         native Wi-Fi off (--wifi-native tries it again)\n",
+        driver.id()
+    ));
+    output::arguments(format_args!(
+        "{}",
+        Record {
+            driver,
+            kept: false
+        }
+        .line()
+    ));
+    output::store_soon();
+}
+
 pub(super) fn watch_guest() -> Option<Stop> {
     use guest_watch::Event;
     FIRST_CRASH_HALT.store(false, Ordering::Relaxed);
@@ -1150,6 +1171,16 @@ pub(super) fn watch_guest() -> Option<Stop> {
                     "GUEST PANIC seen: {line}; --stop-on-crash: the run stops now\n"
                 ));
                 PANIC_SHOWN.store(true, Ordering::Relaxed);
+                // The watch names the Wi-Fi driver on the poll after the
+                // panic's; this halt returns before the caller polls again,
+                // so take that report now and leave the next boot its record.
+                if NATIVE_WIFI.load(Ordering::Relaxed)
+                    && let Some(Event::NativeWifi(driver)) = GUEST_WATCH
+                        .try_with(|watch| watch.poll(now, display::guest_shown()))
+                        .flatten()
+                {
+                    record_native_wifi(driver);
+                }
                 output::store_soon();
                 return Some(Stop::Reset(Reset {
                     transition: Transition::Halt,
@@ -1178,24 +1209,8 @@ pub(super) fn watch_guest() -> Option<Stop> {
             None
         }
         Event::NativeWifi(driver) => {
-            use stela_boot_core::wifi_native::Record;
             if NATIVE_WIFI.load(Ordering::Relaxed) {
-                // The record the next boot reads back (`log_file`), stored
-                // with the panic's own lines.
-                output::arguments(format_args!(
-                    "WIFI NATIVE panic: macOS panicked in {} with native Wi-Fi on; the next boot \
-                     turns native Wi-Fi off (--wifi-native tries it again)\n",
-                    driver.id()
-                ));
-                output::arguments(format_args!(
-                    "{}",
-                    Record {
-                        driver,
-                        kept: false
-                    }
-                    .line()
-                ));
-                output::store_soon();
+                record_native_wifi(driver);
             } else {
                 output::arguments(format_args!(
                     "GUEST PANIC names {} while native Wi-Fi is off: nothing is recorded\n",

@@ -26,7 +26,13 @@ use stela_loader::host_firmware::requirements::Inventory;
 pub(super) static INTEL: Before = Before {
     // The Video BIOS Table's word needs the OpRegion, which only the claim
     // reads; without it the drivers read the table from the OpRegion.
-    ahead: |adapter| Drivers::of(adapter).words(adapter.device, false),
+    ahead: |adapter| {
+        let drivers = Drivers::of(adapter);
+        if drivers.haswell_i915() {
+            super::super::display::disable_late_display(adapter.address);
+        }
+        drivers.words(adapter.device, false)
+    },
     admits: |adapter, catalog| {
         on_usb(
             &files(adapter.device)?,
@@ -136,6 +142,14 @@ impl Drivers {
         }
     }
 
+    /// Whether i915 may bind this adapter's Haswell generation, whose display
+    /// side Stela turns off ([`super::super::display::disable_late_display`]).
+    fn haswell_i915(&self) -> bool {
+        self.i915
+            .as_ref()
+            .is_some_and(|platform| platform.name == "HASWELL")
+    }
+
     /// The words of Linux's command line each driver that may bind `device`
     /// needs: the file it finds the PC's Video BIOS Table under, when the
     /// OpRegion holds one (the display code asks the firmware service for it
@@ -214,10 +228,7 @@ impl Drivers {
         // loses the panel PPS state to macOS's leave-on. Skylake-and-newer
         // i915 keeps its native display (disabling it there would stop
         // connector registration with no xe fallback restoring it).
-        let haswell_i915 = self
-            .i915
-            .as_ref()
-            .is_some_and(|platform| platform.name == "HASWELL");
+        let haswell_i915 = self.haswell_i915();
         for driver in drivers.into_iter().flatten() {
             if driver == "i915" && haswell_i915 {
                 // The guest's frames go to the firmware framebuffer when no
@@ -225,8 +236,6 @@ impl Drivers {
                 // i915's display side stays out: its probe used to take the
                 // panel's PPS state down with -ENOMEM after macOS left it on.
                 words.push(alloc::string::String::from("i915.disable_display=1"));
-                #[cfg(feature = "nvk")]
-                super::super::display::disable_late_display();
             }
             if table {
                 words.push(gpu::command_line::video_bios_table(driver, VBT));

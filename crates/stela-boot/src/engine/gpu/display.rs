@@ -28,7 +28,7 @@ use crate::{Result, output};
 use alloc::sync::Arc;
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::{cell::UnsafeCell, ffi::c_int, ffi::c_void, ptr::NonNull};
 use stela_contracts::refuse;
 use stela_drivers::gpu::metal::binding::ComposeFormat;
@@ -1478,6 +1478,17 @@ pub(in crate::engine) fn take_from(
                         "GPU {name}: outputs unreadable: {error:?}\n"
                     )),
                 }
+                if late_display_disabled(name) {
+                    // This GPU's display side is disabled (the Haswell
+                    // panel workaround): no late connector can appear, so
+                    // its node is closed rather than awaited, and another
+                    // GPU's node stays eligible.
+                    output::arguments(format_args!(
+                        "GPU {name}: display disabled, not awaited\n"
+                    ));
+                    client::close_descriptor(fd);
+                    continue;
+                }
                 waiting.push((name.clone(), fd));
             }
         }
@@ -1547,30 +1558,45 @@ pub(in crate::engine) fn drawn_without_display() -> bool {
     super::installed().is_some_and(|gpu| !gpu.start.bound.is_empty())
 }
 
-/// Whether a GPU display can still appear later. A Haswell i915 whose display
-/// side is disabled (the panel-PPS workaround) can never attach one, so a
-/// retired firmware screen keeps the frames instead of an awaited scanout
-/// that would only discard them.
-static LATE_DISPLAY: AtomicBool = AtomicBool::new(true);
+/// The PCI address of a bound GPU whose display side is disabled (the
+/// Haswell panel workaround): its node is left out of the awaiting list,
+/// while another GPU's node with no display yet stays eligible.
+static LATE_DISPLAY_OFF: AtomicU64 = AtomicU64::new(0);
 
-/// Record that the bound GPU's display side is disabled: no late connector
-/// will appear on it.
-pub(in crate::engine) fn disable_late_display() {
-    LATE_DISPLAY.store(false, Ordering::Release);
+/// FNV-1a of an address string: `bound[].name` and the adapter's address
+/// render alike.
+fn name_hash(name: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash.max(1)
+}
+
+/// Record that `address`'s display side is disabled: no late connector will
+/// appear on it.
+pub(in crate::engine) fn disable_late_display(address: impl core::fmt::Display) {
+    LATE_DISPLAY_OFF.store(
+        name_hash(&alloc::format!("{address}")),
+        Ordering::Release,
+    );
+}
+
+fn late_display_disabled(name: &str) -> bool {
+    let off = LATE_DISPLAY_OFF.load(Ordering::Acquire);
+    off != 0 && off == name_hash(name)
 }
 
 /// With no display taken and the firmware's `screen` gone, or with no
 /// firmware screen at all ([`guest_screen::DEFAULT`]), a scanout in the
 /// guest's mode that shows the first display a bound GPU detects later in
-/// it. None when no GPU's node is open, or when the bound GPU's display side
-/// is disabled and no late connector can appear.
+/// it. None when no GPU's node is open, or when no waiting GPU may still
+/// attach one.
 ///
 /// [`guest_screen::DEFAULT`]: stela_boot_core::guest_screen::DEFAULT
 pub(in crate::engine) fn awaited(screen: Option<Framebuffer>) -> Option<Box<dyn Scanout>> {
     let gpu = super::installed()?;
-    if !LATE_DISPLAY.load(Ordering::Acquire) {
-        return None;
-    }
     // SAFETY: the one boot CPU, after `take`.
     let waiting = core::mem::take(unsafe { &mut (*TAKEN.0.get()).1 });
     if waiting.is_empty() {

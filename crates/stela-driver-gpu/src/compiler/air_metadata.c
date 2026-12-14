@@ -43,35 +43,96 @@ stela_air_md_string(LLVMValueRef value, const char *expected)
  * stage walk at a time. */
 static bool reflect_lazy;
 
+/* Results of one argument-use walk, by parameter and remaining depth: a
+ * chain of helpers passing the same parameter around would otherwise be
+ * rescanned combinatorially on a huge module. */
+struct argument_walk {
+   LLVMValueRef value[64];
+   unsigned depth[64];
+   /* Zero: not seen, one: being walked (a cycle, taken as read),
+    * two: unused, three: read. */
+   unsigned state[64];
+   unsigned count;
+};
+
+static unsigned
+argument_memo(struct argument_walk *walk, LLVMValueRef value, unsigned depth)
+{
+   for (unsigned i = 0; i < walk->count; i++) {
+      if (walk->value[i] == value && walk->depth[i] == depth)
+         return walk->state[i];
+   }
+   return 0;
+}
+
+static void
+argument_remember(struct argument_walk *walk, LLVMValueRef value, unsigned depth,
+                  unsigned state)
+{
+   for (unsigned i = 0; i < walk->count; i++) {
+      if (walk->value[i] == value && walk->depth[i] == depth) {
+         walk->state[i] = state;
+         return;
+      }
+   }
+   if (walk->count < sizeof(walk->value) / sizeof(walk->value[0])) {
+      walk->value[walk->count] = value;
+      walk->depth[walk->count] = depth;
+      walk->state[walk->count] = state;
+      walk->count++;
+   }
+}
+
 /* Whether `param` is read, following direct calls into the module's own
  * functions (bounded) so both inspections agree. An external or indirect
- * call may read it: those count as uses. */
+ * call may read it: those count as uses. Each call is scanned once per
+ * parameter, and a parameter's answer is reused at the same depth. */
 static bool
-argument_read(LLVMValueRef param, unsigned depth)
+argument_read(LLVMValueRef param, unsigned depth, struct argument_walk *walk)
 {
+   switch (argument_memo(walk, param, depth)) {
+   case 1:
+   case 3:
+      return true;
+   case 2:
+      return false;
+   default:
+      break;
+   }
+   argument_remember(walk, param, depth, 1);
+   LLVMValueRef last = NULL;
    for (LLVMUseRef use = LLVMGetFirstUse(param); use; use = LLVMGetNextUse(use)) {
       LLVMValueRef user = LLVMGetUser(use);
       if (!user || LLVMGetValueKind(user) != LLVMInstructionValueKind)
-         return true;
+         goto found;
       LLVMOpcode opcode = LLVMGetInstructionOpcode(user);
       if (opcode != LLVMCall && opcode != LLVMInvoke)
-         return true;
+         goto found;
+      /* A call passing the parameter more than once is one use site: its
+       * operands are scanned once. */
+      if (user == last)
+         continue;
+      last = user;
       LLVMValueRef callee = LLVMGetCalledValue(user);
       if (!callee || LLVMGetValueKind(callee) != LLVMFunctionValueKind ||
           LLVMIsDeclaration(callee) || depth >= 8)
-         return true;
+         goto found;
       unsigned count = LLVMGetNumArgOperands(user);
       for (unsigned i = 0; i < count; i++) {
-         if (LLVMGetOperand(user, i + 1) != param)
+         if (LLVMGetOperand(user, i) != param)
             continue;
          if (i >= LLVMCountParams(callee))
-            return true;
+            goto found;
          LLVMValueRef target = LLVMGetParam(callee, i);
-         if (!target || argument_read(target, depth + 1))
-            return true;
+         if (!target || argument_read(target, depth + 1, walk))
+            goto found;
       }
    }
+   argument_remember(walk, param, depth, 2);
    return false;
+found:
+   argument_remember(walk, param, depth, 3);
+   return true;
 }
 
 /* Whether argument `param` is read: [`argument_read`] where inlining was
@@ -79,7 +140,10 @@ argument_read(LLVMValueRef param, unsigned depth)
 static bool
 argument_used(LLVMValueRef param)
 {
-   return reflect_lazy ? argument_read(param, 0) : LLVMGetFirstUse(param) != NULL;
+   if (!reflect_lazy)
+      return LLVMGetFirstUse(param) != NULL;
+   struct argument_walk walk = {0};
+   return argument_read(param, 0, &walk);
 }
 
 /* Whether a module flag's name is in AIR's namespace. */
