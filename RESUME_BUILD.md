@@ -2035,6 +2035,7 @@ USBまで書き込む場合（USBを挿したまま）:
 ```sh
 set -e   # a failed build must not reach `stambha update` with an older binary
 export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_TARGET_DIR="$PWD/target"
 export STELA_VULKAN_AMD=1
 export STELA_VULKAN_INTEL_HASVK=1
 unset STELA_RELEASE STELA_VULKAN_INTEL CLANG CXX

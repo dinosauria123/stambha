@@ -37,6 +37,13 @@ if [ -L .tools/gpu/generators/bin/python3 ] && [ ! -e .tools/gpu/generators/bin/
     echo "== removing venv with a dangling interpreter link =="
     rm -rf .tools/gpu/generators
 fi
+# A launcher's shebang rewritten to a path with spaces cannot be executed.
+# Remove the copied venv so the installer recreates its launchers instead;
+# the sed repair below is for other text files only.
+if grep -rIl "$old_prefix" .tools/gpu/generators/bin >/dev/null 2>&1; then
+    echo "== recreating GPU venv launchers for this checkout =="
+    rm -rf .tools/gpu/generators
+fi
 if grep -rIl "$old_prefix" .tools/gpu >/dev/null 2>&1; then
     echo "== fixing stale venv scripts in .tools/gpu =="
     # Escape the replacement for sed: the path may hold \ & or the delimiter.
@@ -52,6 +59,9 @@ fi
 # the vendored libdrm headers; `cargo xtask gpu nvk` recreates it on every
 # setup, including when it reuses a cached configuration (the temp directory
 # may have been cleaned since it was made), so nothing to repair here.
+
+echo "== installing the pinned GPU build tools =="
+cargo xtask gpu fetch
 
 echo "== GPU build: nouveau + intel_hasvk + amd =="
 cargo xtask gpu nvk --jobs 8

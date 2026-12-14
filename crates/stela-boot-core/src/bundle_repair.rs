@@ -430,7 +430,15 @@ pub fn steps() -> Vec<Step> {
         optional("/bin/ls -laR /Library/GPUBundles".into(), 20),
         // Repair the Data volume after the host-side crash: replay its
         // journal and fix any metadata the interrupted guest writes left.
-        optional("/sbin/fsck_apfs -y /dev/disk3s5".into(), 300),
+        // Resolve the mounted Data volume's device at run time: macOS's disk
+        // and container identifiers depend on the attached devices, and a
+        // fixed name could name another volume (or none) on this boot.
+        optional(
+            "/sbin/fsck_apfs -y \"$(/sbin/mount | /usr/bin/awk \
+             '$3 == \"/System/Volumes/Data\" { print $1; exit }')\""
+                .into(),
+            300,
+        ),
         optional("/bin/echo STELA-FSCK-DONE".into(), 5),
         optional("/bin/echo STELA-DIAG-END".into(), 5),
         // The Data volume, as the single-user banner says for a machine

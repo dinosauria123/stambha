@@ -35,14 +35,16 @@ The stock EFI stopped at `no driver here runs Stambha's Metal device on this Int
 - New Linux patch `0234-a-haswell-panel-left-on.patch`: skip PPS `PP_READY` waits when the panel
   was left on (keep eDP registered — dropping it caused `dotclock = 0`), plus `0235-debug-i915-init.patch`
   early-return in `__engines_record_defaults`.
-- SEP credentials: environment slots 69/75 changed from `PROVIDER` to plain data — removes
-  `performCommand err=-536870201` / `environment variable 75 needs its data provider`.
+- SEP credentials: environment slots 69/75 keep their `PROVIDER` hook (the data
+  provider), so an unstored read is still refused as unmodeled; the temporary
+  plain-data behavior is not used.
 - New boot flags `--no-guest-hid` and `--no-guest-gpu-kext` (current config uses the former) to
   avoid IOUSBHostInterface busy matching and an IORegistry root busy chain.
 
 ## 4. Guest Metal plugin (`guest/stela-gpu/`)
-- `supportsFamily:` answers Apple8/9/10 and the negative "Common" families from the Apple7
-  capability table (macOS 27 QuartzCore/MPSCore ask for them).
+- `supportsFamily:` answers Apple8/9 and the negative "Common" families from the Apple7
+  capability table (macOS 27 QuartzCore/MPSCore ask for them); Apple10 stays NO until its
+  sampler features are modeled.
 - `newBufferWithBytesNoCopy:` returns `nil` when the guest's pages cannot be wired:
   it reports the failure instead of falling back to a private allocation plus copy,
   which would break sharing (later caller writes and GPU writes would miss it).

@@ -173,7 +173,10 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
             self.reconnect_polls = self.reconnect_polls.saturating_add(1);
         }
         let result = self.step(ports, read_ahead_only);
-        if self.control.is_some() {
+        // A handle alone is only a connecting stream: keep the reconnect
+        // deadline until the control session answers (the handshake leaves
+        // QueryType), so an unanswered SYN still reaches its bound.
+        if self.control.is_some() && !matches!(self.handshake, Handshake::Type) {
             self.reconnect_deadline = None;
             self.reconnect_polls = 0;
         }
