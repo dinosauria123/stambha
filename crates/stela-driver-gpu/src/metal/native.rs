@@ -1366,7 +1366,15 @@ impl NativeBackend {
     fn plain_linear(&self, info: &ImageInfo) -> ImageInfo {
         let mut info = info.clone();
         if !self.snapshot.features.image_drm_format_modifier {
+            // No modifier chain to carry the explicit pitch: create plain
+            // linear instead of DRM tiling without its modifier struct.
+            // (Placed binding through this path is only taken where the
+            // device layer verified the layout fits; see the aligned-copy
+            // gate in `plane_image`.)
             info.linear = None;
+            if info.tiling == super::vulkan::ImageTiling::DrmFormatModifier {
+                info.tiling = super::vulkan::ImageTiling::Linear;
+            }
         }
         info
     }
@@ -3678,6 +3686,10 @@ impl Backend for NativeBackend {
 
     fn null_sampler(&self) -> Sampler {
         Sampler(raw(self.null_sampler))
+    }
+
+    fn descriptor_write_blocked(&self) -> bool {
+        !self.heap_updates_after_bind() && matches!(self.reach_submitted(0), Ok(false))
     }
 
     fn maps_words(&self) -> bool {

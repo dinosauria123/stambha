@@ -65,9 +65,13 @@ pub(in crate::engine) struct GpuScanout {
     /// The last composition was one untransformed full-frame layer: only
     /// then may a read-back's rows replace the composed frame as-is.
     simple_offer: bool,
-    /// Monotonic counter of compositions offered: a read captures the
-    /// offer it started under, and stages only while it is still current.
+    /// Identity of the current offer (surfaces + simplicity), counted when
+    /// it changes: a read captures the counter at its start and stages
+    /// only while it is still current, so continuous swaps of the same
+    /// surface keep GPU presentation eligible while a changed offer
+    /// invalidates the read.
     offer_counter: u64,
+    offer_key: (Vec<u32>, bool),
     /// Stalled reads released while still outstanding on `stalled_generation`:
     /// their staging buffers stay allocated until the device frees them,
     /// so reissues are capped per generation ([`Self::start_probe`]).
@@ -277,6 +281,9 @@ impl GpuScanout {
                         generation,
                         offer: self.offer_counter,
                     });
+                    // This turn drained the spent read-backs it freed:
+                    // their staging capacity is returned.
+                    self.stalled.1 = 0;
                     self.pending_age = 0;
                     return Ok(());
                 }
@@ -309,6 +316,7 @@ impl GpuScanout {
                             generation,
                             offer: self.offer_counter,
                         });
+                        self.stalled.1 = 0;
                         self.pending_age = 0;
                         return Ok(());
                     }
@@ -389,6 +397,7 @@ pub(in crate::engine) fn compose_framebuffer(
             next_textures: Vec::new(),
             simple_offer: false,
             offer_counter: 0,
+            offer_key: (Vec::new(), false),
             stalled: (0, 0),
             start_after: 0,
             pending_age: 0,
@@ -400,7 +409,11 @@ pub(in crate::engine) fn compose_framebuffer(
         && layers[0].source == layers[0].destination
         && layers[0].source[0] == 0
         && layers[0].source[1] == 0;
-    gpu.offer_counter = gpu.offer_counter.wrapping_add(1);
+    let key = (gpu.surfaces.clone(), gpu.simple_offer);
+    if gpu.offer_key != key {
+        gpu.offer_key = key;
+        gpu.offer_counter = gpu.offer_counter.wrapping_add(1);
+    }
     match start {
         true => gpu.start_probe(present),
         false => Ok(()),

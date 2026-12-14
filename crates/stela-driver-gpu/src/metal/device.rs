@@ -648,6 +648,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// order, keeping the rest queued. A failed write keeps its run
     /// queued and fails the retirement.
     fn flush_pending_nulls(&mut self) -> Result<()> {
+        // A backend that would have to wait for unrelated pending work
+        // keeps every null queued for a later poll instead of blocking
+        // completion reporting behind that wait (or failing it).
+        if self.backend.descriptor_write_blocked() {
+            return Ok(());
+        }
         let mut kept = VecDeque::new();
         let mut outcome = Ok(());
         for (release, array, first, length) in core::mem::take(&mut self.pending_nulls) {

@@ -337,19 +337,6 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     pub fn new_buffer(&mut self, length: u64, options: ResourceOptions) -> Result<BufferId> {
         let plan = resource::buffer(&self.capabilities, length, options)?;
         let allocation = self.make_buffer(&plan.info, plan.memory)?;
-        // A device-address buffer that got no address (the feature is
-        // absent) must not succeed carrying gpu_address 0: refuse it and
-        // give the allocation back uncharged, as it was never owned.
-        if allocation.address == 0
-            && plan.info.usage.contains(BufferUsage::SHADER_DEVICE_ADDRESS)
-            && !self.backend.physical_device().features.buffer_device_address
-        {
-            self.defer(Object::Buffer(allocation.buffer));
-            self.release_memory(allocation.memory, 0);
-            return Err(Error::Unsupported(
-                "a buffer address on a device without bufferDeviceAddress",
-            ));
-        }
         Ok(self.own_buffer(allocation, length, options))
     }
 
@@ -469,15 +456,6 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         ensure(length <= bytes, "the buffer is longer than its memory")?;
         let plan = resource::buffer(&self.capabilities, length, options)?;
         let (buffer, address) = self.backend.create_placed_buffer(&plan.info, memory, 0)?;
-        if address == 0
-            && plan.info.usage.contains(BufferUsage::SHADER_DEVICE_ADDRESS)
-            && !self.backend.physical_device().features.buffer_device_address
-        {
-            self.defer(Object::Buffer(buffer));
-            return Err(Error::Unsupported(
-                "a buffer address on a device without bufferDeviceAddress",
-            ));
-        }
         self.resources.imports.remove(id.0)?;
         self.allocated -= bytes;
         let buffer = self.own_buffer(
@@ -541,15 +519,6 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let (buffer, base) = self
             .backend
             .create_placed_buffer(&info, memory, offset - start)?;
-        if base == 0
-            && info.usage.contains(BufferUsage::SHADER_DEVICE_ADDRESS)
-            && !self.backend.physical_device().features.buffer_device_address
-        {
-            self.defer(Object::Buffer(buffer));
-            return Err(Error::Unsupported(
-                "a buffer address on a device without bufferDeviceAddress",
-            ));
-        }
         // The import's bytes, counted when it was made, are the buffer's.
         self.resources.imports.remove(id.0)?;
         self.book_memory(memory, bytes, || {
@@ -2652,6 +2621,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 let integer = match self.backend.create_sampler(&info) {
                     Ok(sampler) => sampler,
                     Err(error) => {
+                        // Restore the live null sampler in the written slot
+                        // before destroying the float sampler it names.
+                        let _ = self.null_descriptor(HeapArray::Samplers, float_index);
                         self.release_descriptor(HeapArray::Samplers, float_index);
                         self.backend.destroy(Object::Sampler(float));
                         return Err(error);
@@ -2661,6 +2633,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 match self.descriptor(Descriptor::Sampler(integer)) {
                     Ok(index) => index,
                     Err(error) => {
+                        let _ = self.null_descriptor(HeapArray::Samplers, float_index);
                         self.release_descriptor(HeapArray::Samplers, float_index);
                         for sampler in samplers {
                             self.backend.destroy(Object::Sampler(sampler));
@@ -2980,16 +2953,6 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 return Err(error);
             }
         };
-        if address == 0
-            && plan.info.usage.contains(BufferUsage::SHADER_DEVICE_ADDRESS)
-            && !self.backend.physical_device().features.buffer_device_address
-        {
-            self.defer(Object::Buffer(buffer));
-            self.unwind_backing(backing, Some(memory))?;
-            return Err(Error::Unsupported(
-                "a buffer address on a device without bufferDeviceAddress",
-            ));
-        }
         if address != 0 && address >= memory_offset {
             self.book.learn_address(memory, address - memory_offset);
         }

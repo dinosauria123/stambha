@@ -205,7 +205,17 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .checked_add(layout.offset)
             .ok_or(Error::Invalid("the rows lie past the memory"))?;
         let fits = resource::linear_layout_fits(&self.capabilities, place, layout.bytes_per_row);
-        if fits && !sampled {
+        // In-place placement needs the explicit modifier pitch the guest
+        // rows have: without the extension the backend cannot express it
+        // (plain linear pitch may differ), so take the aligned copy.
+        if fits
+            && !sampled
+            && self
+                .backend
+                .physical_device()
+                .features
+                .image_drm_format_modifier
+        {
             let image = self
                 .backend
                 .create_placed_image(&plan.image, memory, place)?;

@@ -695,16 +695,10 @@ impl Scanout for GopScanout {
     fn present(&mut self, rows: &[u8]) -> Result<()> {
         // Stela: the GPU read-back's working image is the frame; the CPU's
         // frames composed from the guest's planes are stale on this device.
-        // Only a pending GPU read supplants them: a scanout that exists but
-        // could not start a read (busy service) keeps CPU presentation.
-        #[cfg(feature = "nvk")]
-        if self
-            .gpu
-            .as_ref()
-            .is_some_and(|gpu| gpu.pending().is_some())
-        {
-            return Ok(());
-        }
+        // CPU rows still stage underneath: a pending read may never supply
+        // this batch, and acknowledging it unstaged would lose the damage.
+        // A completed GPU read replaces these rows in `flush` when its
+        // offer is still current.
         let frame = self.mode.width as usize * 4 * self.mode.height as usize;
         if rows.len() < frame {
             return Err(refuse!("presented frame is smaller than the scanout mode"));
@@ -1041,16 +1035,9 @@ impl Scanout for GopScanout {
     ) -> Result<bool> {
         // Stela: the working image the GPU read-back presents is the frame;
         // the CPU's composition from the guest's planes is stale on this
-        // device, so it does not replace it while a GPU read is pending.
-        // With none pending (none could start), CPU rows still stage.
-        #[cfg(feature = "nvk")]
-        if self
-            .gpu
-            .as_ref()
-            .is_some_and(|gpu| gpu.pending().is_some())
-        {
-            return Ok(true);
-        }
+        // device. CPU rows still stage underneath (see `present`): acking
+        // a swap while a read is pending would drop its damage if the
+        // read never supplies this batch.
         // Stela: the panel showed only the cursor while the guest presented
         // thousands of frames. The DCP hands its rows over here, not through
         // `present`: tell the first calls and one every ten seconds whether
