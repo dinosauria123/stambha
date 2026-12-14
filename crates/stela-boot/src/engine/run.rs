@@ -1177,6 +1177,9 @@ pub(super) fn run<H: Host>(
                         && super::first_crash_halt()
                 })
             });
+            // The drained backtrace may name a native Wi-Fi driver after
+            // the last poll: take that report before the halt returns.
+            super::record_pending_wifi();
             service.report(tsc_hz);
             // The interval before the stop, which no beat reports: whether a
             // PE was kept from guest code, and whether the count held for it.

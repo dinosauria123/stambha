@@ -195,6 +195,21 @@ impl GpuScanout {
         self.simple_premultiplied
     }
 
+    /// A CPU frame is staging rows now: a pending read of an earlier offer
+    /// must not stage over it. The offer identity advances as a
+    /// surface-less frame would, so the read completes and is released
+    /// unstaged; the staged CPU rows stay.
+    pub(in crate::engine) fn supersede_offer(&mut self) {
+        self.surfaces.clear();
+        self.simple_offer = false;
+        self.simple_premultiplied = false;
+        let key = (self.surfaces.clone(), self.simple_offer);
+        if self.offer_key != key {
+            self.offer_key = key;
+            self.offer_counter = self.offer_counter.wrapping_add(1);
+        }
+    }
+
     /// The current offer counter, stamped onto reads at their start.
     pub(in crate::engine) fn current_offer(&self) -> u64 {
         self.offer_counter
@@ -709,6 +724,15 @@ impl Scanout for KmsScanout {
                 self.retime_pending = false;
             }
             let flushed = display.flush();
+            // The wrapper recorded the requested rate before the mode set
+            // applied. Reconcile with the display's actual rate if it was
+            // refused; a page-flip failure after a successful set keeps it.
+            if deferred_applied {
+                let actual = display.refresh_millihertz();
+                if actual != self.refresh_millihertz {
+                    self.refresh_millihertz = actual;
+                }
+            }
             let presented = finish_present(display, flushed);
             // The mode set applied above even if the flip failed: relight
             // for it regardless, then report the flip's failure.

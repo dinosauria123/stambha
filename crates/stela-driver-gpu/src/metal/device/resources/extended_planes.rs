@@ -740,7 +740,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.resources
             .extended_planes
             .iter()
-            .filter(|(_, state)| state.surface.is_some_and(|(id, _)| id == surface))
+            .filter(|(_, state)| {
+                // The working image holds the surface's current generation
+                // only while its texture's last pass stored it: a later
+                // clearing pass leaves the writer ID but not the pixels.
+                state.synced.is_some()
+                    && state.surface.is_some_and(|(id, _)| id == surface)
+            })
             .find_map(|(&id, _state)| {
                 let texture = self.resources.textures.get(id).ok()?;
                 if let Some(encoded) = self.encoded_writer(surface)

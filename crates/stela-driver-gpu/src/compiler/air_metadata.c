@@ -43,6 +43,11 @@ stela_air_md_string(LLVMValueRef value, const char *expected)
  * stage walk at a time. */
 static bool reflect_lazy;
 
+/* Set when an argument-use walk stopped at its depth bound: the answer is
+ * then inconclusive (a deep helper may still ignore the argument), so the
+ * air.arg_unused validation must not reject the entry on it. */
+static bool argument_inconclusive;
+
 /* Results of one argument-use walk, by parameter and remaining depth: a
  * chain of helpers passing the same parameter around would otherwise be
  * rescanned combinatorially on a huge module. */
@@ -115,8 +120,12 @@ argument_read(LLVMValueRef param, unsigned depth, struct argument_walk *walk)
       last = user;
       LLVMValueRef callee = LLVMGetCalledValue(user);
       if (!callee || LLVMGetValueKind(callee) != LLVMFunctionValueKind ||
-          LLVMIsDeclaration(callee) || depth >= 8)
+          LLVMIsDeclaration(callee))
          goto found;
+      if (depth >= 8) {
+         argument_inconclusive = true;
+         goto found;
+      }
       unsigned count = LLVMGetNumArgOperands(user);
       for (unsigned i = 0; i < count; i++) {
          if (LLVMGetOperand(user, i) != param)
@@ -142,6 +151,7 @@ argument_used(LLVMValueRef param)
 {
    if (!reflect_lazy)
       return LLVMGetFirstUse(param) != NULL;
+   argument_inconclusive = false;
    struct argument_walk walk = {0};
    return argument_read(param, 0, &walk);
 }
@@ -829,21 +839,48 @@ used_in(LLVMValueRef value, LLVMValueRef fn, unsigned depth)
    return false;
 }
 
-/* Whether fn uses a threadgroup global. */
-static bool
-uses_threadgroup(struct stela_air_metadata *m, LLVMValueRef fn)
+/* Open-addressed set of function pointers for [`entry_facts`]'s walk; an
+ * empty slot is NULL. */
+static LLVMValueRef *
+pointer_set_slot(LLVMValueRef *set, size_t capacity, LLVMValueRef value)
 {
-   LLVMValueRef constructors = stela_air_metadata_constructors(m->module);
-   for (LLVMValueRef global = LLVMGetFirstGlobal(m->module); global;
-        global = LLVMGetNextGlobal(global)) {
-      struct stela_air_global info;
-      if (global == constructors || retention_list(global) || dyld_table(global) ||
-          stela_air_metadata_is_function_constant(m, global) || stela_air_log_only(global))
-         continue;
-      if (stela_air_metadata_global(m, global, &info) && !info.constant && used_in(global, fn, 0))
-         return true;
+   size_t mask = capacity - 1;
+   size_t at = ((size_t)value >> 3) & mask;
+   while (set[at] && set[at] != value)
+      at = (at + 1) & mask;
+   return &set[at];
+}
+
+/* Adds `value`, growing the set when it fills; false when allocation fails
+ * (the caller propagates incomplete facts instead of walking on). */
+static bool
+pointer_set_insert(LLVMValueRef **set, size_t *capacity, size_t *count, LLVMValueRef value)
+{
+   if (!*capacity || (*count + 1) * 10 >= *capacity * 7) {
+      size_t grown = *capacity ? *capacity * 2 : 64;
+      LLVMValueRef *next = calloc(grown, sizeof(*next));
+      if (!next)
+         return false;
+      for (size_t i = 0; i < *capacity; i++) {
+         if ((*set)[i])
+            *pointer_set_slot(next, grown, (*set)[i]) = (*set)[i];
+      }
+      free(*set);
+      *set = next;
+      *capacity = grown;
    }
-   return false;
+   LLVMValueRef *slot = pointer_set_slot(*set, *capacity, value);
+   if (!*slot) {
+      *slot = value;
+      (*count)++;
+   }
+   return true;
+}
+
+static bool
+pointer_set_contains(LLVMValueRef *set, size_t capacity, LLVMValueRef value)
+{
+   return capacity != 0 && *pointer_set_slot(set, capacity, value) == value;
 }
 
 /* The bytes of the threadgroup globals fn uses, in module order at their
@@ -867,6 +904,8 @@ entry_facts(const struct stela_air_metadata *m, LLVMValueRef fn, uint64_t *threa
    size_t seen_count = 0, seen_capacity = 0;
    LLVMValueRef *work = NULL;
    size_t work_count = 0, work_capacity = 0;
+   LLVMValueRef *set = NULL;
+   size_t set_capacity = 0, set_count = 0;
    bool collected = true;
    #define PUSH(list, count, capacity, value)                                                     \
       do {                                                                                       \
@@ -885,11 +924,12 @@ entry_facts(const struct stela_air_metadata *m, LLVMValueRef fn, uint64_t *threa
    PUSH(work, work_count, work_capacity, fn);
    while (collected && work_count) {
       LLVMValueRef current = work[--work_count];
-      bool known = false;
-      for (size_t i = 0; i < seen_count; i++)
-         known |= seen[i] == current;
-      if (known)
+      if (pointer_set_contains(set, set_capacity, current))
          continue;
+      if (!pointer_set_insert(&set, &set_capacity, &set_count, current)) {
+         collected = false;
+         break;
+      }
       PUSH(seen, seen_count, seen_capacity, current);
       if (!collected)
          break;
@@ -918,6 +958,7 @@ entry_facts(const struct stela_air_metadata *m, LLVMValueRef fn, uint64_t *threa
        * publishing entry-only facts as complete. */
       free(seen);
       free(work);
+      free(set);
       return false;
    }
    for (LLVMValueRef global = LLVMGetFirstGlobal(m->module); global;
@@ -939,6 +980,7 @@ entry_facts(const struct stela_air_metadata *m, LLVMValueRef fn, uint64_t *threa
    }
    free(seen);
    free(work);
+   free(set);
    return true;
 }
 
@@ -2659,7 +2701,7 @@ metadata_arguments(struct stela_air_metadata *t, LLVMValueRef fn, LLVMValueRef a
          io->absent = absent;
          io->conditional = conditional;
          io->layout = (const struct stela_air_layout *)struct_info;
-         if (unused && io->used)
+         if (unused && io->used && !(reflect_lazy && argument_inconclusive))
             return fail(t, STELA_AIR_METADATA, "used stage argument marked unused");
       }
       kernel->arguments[a] = (struct stela_air_argument) {
@@ -2808,9 +2850,6 @@ stela_air_metadata_stage(struct stela_air_metadata *m, LLVMValueRef fn,
    bool threadgroup;
    if (!stela_air_metadata_globals(m, &threadgroup))
       return false;
-   /* A kernel of the same module may have threadgroup memory. */
-   if (threadgroup && !compute && uses_threadgroup(m, fn))
-      return fail(m, STELA_AIR_TARGET, "render functions have no threadgroup memory");
    *r = (struct stela_air_render){0};
    r->entry.stage = stage;
    r->entry.framebuffer_fetch_present = m->framebuffer_fetch_present;
@@ -2853,6 +2892,11 @@ stela_air_metadata_stage(struct stela_air_metadata *m, LLVMValueRef fn,
    r->entry.inputs = r->inputs; r->entry.outputs = r->outputs;
    if (!entry_facts(m, fn, &r->entry.threadgroup_bytes, &r->entry.discards))
       return fail(m, STELA_AIR_ALLOCATION, "entry facts allocation failed");
+   // The facts are transitive: a lazy reflection that skipped inlining
+   // still sees a helper's threadgroup load, so the stage restriction holds
+   // for both inspections.
+   if (threadgroup && !compute && r->entry.threadgroup_bytes != 0)
+      return fail(m, STELA_AIR_TARGET, "render functions have no threadgroup memory");
    for (unsigned i = 0; i < r->entry.input_count; i++) {
       struct stela_air_stage_io *io = &r->inputs[i];
       /* Control points name their members instead. */

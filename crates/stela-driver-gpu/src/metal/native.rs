@@ -3665,6 +3665,14 @@ impl Backend for NativeBackend {
     }
 
     fn write_descriptor(&mut self, index: u32, descriptor: Descriptor) -> Result<()> {
+        // A refused submission's buffers may still be reading the set until
+        // a later signal covers them; no completion source exists for them
+        // alone, so a write must not proceed (retirement defers instead).
+        if !self.unsignaled.is_empty() {
+            return Err(Error::Unsupported(
+                "descriptor writes while a refused submission's buffers may still read the set",
+            ));
+        }
         // Without update-after-bind the heap set must not be rewritten
         // while a submission that reads it is pending: wait for the
         // submissions in flight (already-complete ones cost one poll).
@@ -3690,6 +3698,11 @@ impl Backend for NativeBackend {
     fn descriptor_write_blocked(&self) -> Result<bool> {
         if self.heap_updates_after_bind() {
             return Ok(false);
+        }
+        // A refused submission's buffers may still be reading the set until
+        // a later submission's signal covers them.
+        if !self.unsignaled.is_empty() {
+            return Ok(true);
         }
         Ok(!self.reach_submitted(0)?)
     }

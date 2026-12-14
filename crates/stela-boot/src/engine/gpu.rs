@@ -5666,7 +5666,19 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
     // processor (`gate::relax`). Kept, every pump found the turn taken
     // until the call was withdrawn. Work raised while it was held called
     // no core ([`call_for_work`]), so one is called for it now.
-    if turn.release(|| gpu.events.pending.load(Ordering::Acquire)) {
+    if turn.release(|| {
+        gpu.events.pending.load(Ordering::Acquire)
+            || {
+                #[cfg(feature = "nvk")]
+                {
+                    display::relight_pending()
+                }
+                #[cfg(not(feature = "nvk"))]
+                {
+                    false
+                }
+            }
+    }) {
         call_for_work();
     }
     #[cfg(feature = "nvk")]

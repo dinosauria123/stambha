@@ -2137,6 +2137,12 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         }
         self.publish_marker();
         let reached = self.reached.load(Ordering::Acquire);
+        // The device may reopen between the check above and this sample, and
+        // its replacement can complete the same serial: the fast answers are
+        // valid only for the epoch that made the read.
+        if generation.current() != epoch {
+            return None;
+        }
         if reached != POLL_UNAVAILABLE && reached >= serial {
             return Some(true);
         }

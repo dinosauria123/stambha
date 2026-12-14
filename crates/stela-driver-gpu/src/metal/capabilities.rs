@@ -942,6 +942,10 @@ impl Derivation<'_> {
             // the static path and explicit line/clamp requests are refused.
             && requirement.name != "triangle line fill"
             && requirement.name != "depth clamping"
+            // A view minLOD without the native feature would chain
+            // VkImageViewMinLodCreateInfoEXT unsupported: keep the runtime
+            // capability on the real feature check.
+            && requirement.name != "texture view minimum LODs"
         {
             return None;
         }

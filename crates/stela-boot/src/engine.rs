@@ -1145,6 +1145,23 @@ fn record_native_wifi(driver: stela_boot_core::wifi_native::Driver) {
     output::store_soon();
 }
 
+/// Polls the guest watch once for a native Wi-Fi report a drained panic
+/// backtrace named, and writes the recovery record: a halt returned before
+/// the watch's next poll would otherwise lose it.
+pub(super) fn record_pending_wifi() {
+    use guest_watch::Event;
+    if !NATIVE_WIFI.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = watch_millis();
+    if let Some(Event::NativeWifi(driver)) = GUEST_WATCH
+        .try_with(|watch| watch.poll(now, display::guest_shown()))
+        .flatten()
+    {
+        record_native_wifi(driver);
+    }
+}
+
 pub(super) fn watch_guest() -> Option<Stop> {
     use guest_watch::Event;
     FIRST_CRASH_HALT.store(false, Ordering::Relaxed);

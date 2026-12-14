@@ -689,17 +689,23 @@ impl Scanout for GopScanout {
     /// PWM may have been left off, so light it again.
     fn set_power(&mut self, on: bool) -> Result<()> {
         self.lit = on;
-        if on {
-            #[cfg(feature = "nvk")]
-            crate::engine::gpu::display::request_relight();
-            Ok(())
-        } else {
-            #[cfg(feature = "nvk")]
-            crate::engine::gpu::display::cancel_relight();
-            // The firmware framebuffer has no power control: report the
-            // refusal (as the default sink does) instead of a success
-            // that leaves the monitor lit, keeping the cancellation.
-            Err(refuse!("the firmware framebuffer cannot be turned off"))
+        #[cfg(feature = "nvk")]
+        {
+            if on {
+                crate::engine::gpu::display::request_relight();
+                Ok(())
+            } else {
+                crate::engine::gpu::display::cancel_relight();
+                Err(refuse!("the firmware framebuffer cannot be turned off"))
+            }
+        }
+        // The firmware framebuffer has no power control: without a relight
+        // backend a power-on does nothing, so report the refusal (as the
+        // default sink does) instead of a success that changed no output.
+        #[cfg(not(feature = "nvk"))]
+        {
+            let _ = on;
+            Err(refuse!("the firmware framebuffer cannot change its power state"))
         }
     }
 
@@ -749,10 +755,15 @@ impl Scanout for GopScanout {
             Some(staged) => {
                 staged.frame.store(rows);
                 // The frame is the CPU's composition again: a later partial
-                // composition replaces its bottom layer from the planes.
+                // composition replaces its bottom layer from the planes, and
+                // a pending GPU read of an earlier offer must not stage over
+                // it.
                 #[cfg(feature = "nvk")]
                 {
                     self.read_back = false;
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        gpu.supersede_offer();
+                    }
                 }
                 PRESENTS.fetch_add(1, Ordering::Relaxed);
                 Ok(())
@@ -1130,12 +1141,20 @@ impl Scanout for GopScanout {
             Some(staged) => {
                 PRESENTS.fetch_add(1, Ordering::Relaxed);
                 let filled = staged.frame.fill(damage, &mut wrapped);
-                if filled.is_ok() && full {
-                    // Every row came from the planes again: the kept frame is
-                    // the CPU's composition, not a GPU read-back.
+                if filled.is_ok() {
+                    // CPU rows staged for this batch: a pending read of an
+                    // earlier offer must not stage over them.
                     #[cfg(feature = "nvk")]
-                    {
-                        self.read_back = false;
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        gpu.supersede_offer();
+                    }
+                    if full {
+                        // Every row came from the planes again: the kept
+                        // frame is the CPU's composition, not a GPU read-back.
+                        #[cfg(feature = "nvk")]
+                        {
+                            self.read_back = false;
+                        }
                     }
                 }
                 if log {

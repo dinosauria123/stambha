@@ -113,6 +113,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             Encoding::Exact => rows.packed_bytes,
             _ => stored_len(description, rows.packed_bytes),
         };
+        if stored == 0 {
+            // A zero-sized region packs no texels; Vulkan refuses a
+            // zero-sized buffer, and the read would copy nothing.
+            return Err(Error::Invalid("an image read of an empty region"));
+        }
         let info = BufferInfo {
             size: stored as u64,
             usage: BufferUsage::TRANSFER_DST,
