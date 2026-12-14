@@ -946,6 +946,9 @@ impl Derivation<'_> {
             // VkImageViewMinLodCreateInfoEXT unsupported: keep the runtime
             // capability on the real feature check.
             && requirement.name != "texture view minimum LODs"
+            // Pinned hasvk reports rectangularLines=false; a rectangular
+            // mode must not be claimed or chained without the feature.
+            && requirement.name != "line rasterization modes"
         {
             return None;
         }

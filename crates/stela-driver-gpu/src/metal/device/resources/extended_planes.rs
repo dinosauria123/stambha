@@ -749,9 +749,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             })
             .find_map(|(&id, _state)| {
                 let texture = self.resources.textures.get(id).ok()?;
-                if let Some(encoded) = self.encoded_writer(surface)
-                    && id != encoded
-                {
+                // The image is the surface's frame only after a completed
+                // encode published this texture as its writer: before the
+                // first store runs, the CPU frame stands.
+                if self.encoded_writer(surface) != Some(id) {
                     return None;
                 }
                 if !self.device_copy_holds_rows(TextureId(id)) {
@@ -1765,6 +1766,9 @@ mod tests {
         commands.end_encoding(&mut device.resolver()).unwrap();
         commands.surfaces.push(note(texture));
         device.commit(commands).unwrap();
+        // The first store's writer publishes when the submission completes;
+        // the display takes the image only from a completed writer.
+        device.publish_encoded(alloc::vec![(7, texture.0)], 1);
         let image = device
             .resources
             .textures

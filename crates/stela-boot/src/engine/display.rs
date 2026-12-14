@@ -692,8 +692,18 @@ impl Scanout for GopScanout {
         #[cfg(feature = "nvk")]
         {
             if on {
-                crate::engine::gpu::display::request_relight();
-                Ok(())
+                if crate::engine::gpu::display::has_drm_backlight() {
+                    crate::engine::gpu::display::request_relight();
+                    Ok(())
+                } else {
+                    // No BACKLIGHT_RAW device: the pump's relight would only
+                    // report -ENODEV, so refuse the wake instead of accepting
+                    // a request that does nothing.
+                    crate::engine::gpu::display::cancel_relight();
+                    Err(refuse!(
+                        "the firmware framebuffer has no backlight to relight"
+                    ))
+                }
             } else {
                 crate::engine::gpu::display::cancel_relight();
                 Err(refuse!("the firmware framebuffer cannot be turned off"))
@@ -1140,20 +1150,14 @@ impl Scanout for GopScanout {
             Some(staged) => {
                 PRESENTS.fetch_add(1, Ordering::Relaxed);
                 let filled = staged.frame.fill(damage, &mut wrapped);
-                if filled.is_ok() {
-                    // CPU rows staged for this batch: a pending read of an
-                    // earlier offer must not stage over them.
+                if filled.is_ok() && full {
+                    // Every row came from the planes again: the kept frame is
+                    // the CPU's composition, not a GPU read-back. The offer
+                    // stays: these rows are the same frame's fallback, and a
+                    // pending read may still replace them.
                     #[cfg(feature = "nvk")]
-                    if let Some(gpu) = self.gpu.as_mut() {
-                        gpu.supersede_offer();
-                    }
-                    if full {
-                        // Every row came from the planes again: the kept
-                        // frame is the CPU's composition, not a GPU read-back.
-                        #[cfg(feature = "nvk")]
-                        {
-                            self.read_back = false;
-                        }
+                    {
+                        self.read_back = false;
                     }
                 }
                 if log {

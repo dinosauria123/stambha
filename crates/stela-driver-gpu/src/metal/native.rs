@@ -4017,8 +4017,18 @@ impl Backend for NativeBackend {
                     record::segment(self, buffer, adopt, zero, segment)
                 });
         let recorded_at = (self.ticks)();
-        let submitted = recorded.and_then(|()| self.queue_segments(segments, handles));
         self.time_split([started, reclaimed, recorded_at, (self.ticks)()]);
+        if let Err(error) = recorded {
+            // Recording failed before any submission: the command buffers
+            // never reached the queue and are free now, unlike a submission
+            // failure whose prefix may still run.
+            // SAFETY: nothing submitted these buffers.
+            unsafe { self.device.free_command_buffers(self.command_pool, handles) };
+            self.new_images = new_images;
+            self.zeroing.pending = pending;
+            return Err(error);
+        }
+        let submitted = self.queue_segments(segments, handles);
         if let Err(error) = submitted {
             // Some segments may have reached the queue: their buffers go with
             // the next submission that signals, whose signal follows them, or

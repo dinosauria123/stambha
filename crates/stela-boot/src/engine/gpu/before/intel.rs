@@ -50,6 +50,12 @@ pub(super) static INTEL: Before = Before {
             .read32(0)
             .map_err(ServiceError::Mapping)?;
         let drivers = Drivers::of(adapter);
+        // Claiming the adapter commits the Haswell display workaround too:
+        // record the node as unable to attach a display later, whichever
+        // path supplied the command line.
+        if drivers.haswell_i915() {
+            super::super::display::disable_late_display(adapter.address);
+        }
         // The name people know the platform by, or i915's for the older
         // platforms.
         let chip = recipes::intel_gpu_platform(adapter.device)
