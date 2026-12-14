@@ -1115,11 +1115,22 @@ fn keep_running_on_panic(keep: bool) {
 /// shown; [`guest_watch::PANIC_HOLD_MILLIS`] later, with no reset, the
 /// run stops as a halt with [`PANIC_STOP`]. A console quiet before the
 /// guest's first frame is named once a stretch.
+/// Whether `watch_guest` last returned a first-crash halt (`--stop-on-crash`),
+/// as distinct from a timed panic-hold expiry: only the former outranks a
+/// same-slice guest reset in the run loop.
+static FIRST_CRASH_HALT: AtomicBool = AtomicBool::new(false);
+
+fn first_crash_halt() -> bool {
+    FIRST_CRASH_HALT.load(Ordering::Relaxed)
+}
+
 pub(super) fn watch_guest() -> Option<Stop> {
     use guest_watch::Event;
+    FIRST_CRASH_HALT.store(false, Ordering::Relaxed);
     // A dev boot that stops at the first crash (`--stop-on-crash`) does so
     // before the guest or the GPU work that follows it hides the reason.
     if session::crashed() {
+        FIRST_CRASH_HALT.store(true, Ordering::Relaxed);
         output::arguments(format_args!("STOP first crash (--stop-on-crash)\n"));
         return Some(Stop::Reset(Reset {
             transition: Transition::Halt,
@@ -1134,6 +1145,7 @@ pub(super) fn watch_guest() -> Option<Stop> {
             // A dev boot stops at the panic's first line (`--stop-on-crash`),
             // before the 30 s hold or macOS's own reset hides the state.
             if !keep_running && session::stops_on_crash() {
+                FIRST_CRASH_HALT.store(true, Ordering::Relaxed);
                 output::arguments(format_args!(
                     "GUEST PANIC seen: {line}; --stop-on-crash: the run stops now\n"
                 ));
