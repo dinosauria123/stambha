@@ -3335,7 +3335,7 @@ shade_per_sample(nir_shader *shader)
 static bool
 shared_memory_access(const nir_instr *instr)
 {
-   if (instr->type == nir_instr_type_texture) {
+   if (instr->type == nir_instr_type_tex) {
       /* A read-write texture read is a texel fetch through its sampled
        * view now, not an image intrinsic: inside a raster-ordered section
        * it is still a shared-memory access the interlock must cover. */

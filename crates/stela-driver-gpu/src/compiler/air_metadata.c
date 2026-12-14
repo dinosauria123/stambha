@@ -762,7 +762,7 @@ entry_facts(const struct stela_air_metadata *m, LLVMValueRef fn, uint64_t *threa
       do {                                                                                       \
          if ((count) == (capacity)) {                                                            \
             size_t grown = (capacity) ? (capacity) * 2 : 16;                                     \
-            void *next = realloc((list), grown * sizeof(**(list)));                              \
+            void *next = realloc((list), grown * sizeof(LLVMValueRef));                              \
             if (!next) {                                                                         \
                collected = false;                                                                \
                break;                                                                            \
