@@ -743,8 +743,17 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .filter(|(_, state)| {
                 // The working image holds the surface's current generation
                 // only while its texture's last pass stored it: a later
-                // clearing pass leaves the writer ID but not the pixels.
-                state.synced.is_some()
+                // clearing pass leaves the writer ID but not the pixels,
+                // and an intervening store through another texture (or an
+                // unreported one) advances the generation without touching
+                // this state's `synced` value.
+                let generation = self
+                    .resources
+                    .extended_generations
+                    .get(&surface)
+                    .copied()
+                    .unwrap_or_default();
+                state.synced == Some(generation)
                     && state.surface.is_some_and(|(id, _)| id == surface)
             })
             .find_map(|(&id, _state)| {

@@ -617,6 +617,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let mut commands = CommandBuffer::new(DynamicFeatures::new(&self.capabilities));
         commands.unused_attachments =
             self.backend.physical_device().features.dynamic_rendering_unused_attachments;
+        commands.buffer_addresses =
+            self.backend.physical_device().features.buffer_device_address;
         commands.set_require_bound(self.capabilities.architecture == "HASWELL");
         commands
     }

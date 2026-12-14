@@ -443,11 +443,33 @@ impl Bindings {
     /// requires a draw to bind every buffer its functions reference; one
     /// left unbound would be read at address zero, which faults the device
     /// for every process.
-    fn require_buffers(&self, interfaces: &[Interface]) -> Result<()> {
+    fn require_buffers(&self, interfaces: &[Interface], buffer_addresses: bool) -> Result<()> {
         interfaces.iter().try_for_each(|interface| {
+            self.require_table_address(interface, buffer_addresses)?;
             self.require_buffers_of(interface.stage.into(), interface)?;
             self.require_resources_of(interface.stage.into(), interface)
         })
+    }
+
+    /// Refuses a draw whose function reads a stage table when the device
+    /// cannot give the table a buffer device address: each descriptor load
+    /// would use address zero or a bare offset. A function that reads no
+    /// table (a solid-color fragment shader) still runs.
+    fn require_table_address(&self, interface: &Interface, buffer_addresses: bool) -> Result<()> {
+        if buffer_addresses {
+            return Ok(());
+        }
+        let reads = interface.buffer_reads != 0
+            || !interface.textures.is_empty()
+            || !interface.samplers.is_empty()
+            || interface.attachment_reads != 0
+            || interface.storage_attachments != 0;
+        if reads {
+            return Err(Error::Unsupported(
+                "a stage table needs a buffer device address",
+            ));
+        }
+        Ok(())
     }
 
     /// Refuses a draw whose function reads a texture or sampler that was
@@ -842,6 +864,10 @@ pub struct CommandBuffer {
     /// set from the device's features by [`Device::new_command_buffer`],
     /// permissive for command buffers built without a device.
     pub(crate) unused_attachments: bool,
+    /// Whether the device can give a stage table a buffer device address:
+    /// set from the device's features by [`Device::new_command_buffer`],
+    /// permissive for command buffers built without a device.
+    pub(crate) buffer_addresses: bool,
 }
 
 impl CommandBuffer {
@@ -859,6 +885,7 @@ impl CommandBuffer {
             surfaces: Vec::new(),
             seeds: Vec::new(),
             unused_attachments: true,
+            buffer_addresses: true,
         }
     }
 

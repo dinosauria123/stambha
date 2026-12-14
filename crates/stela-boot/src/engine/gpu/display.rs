@@ -1154,13 +1154,18 @@ pub(in crate::engine) fn request_brightness(event: u32) {
 /// mode or power change. A KMS mode set can leave the panel's PWM off even
 /// though the connector still shows the picture; before any brightness key
 /// the boot's maximum stands, as before.
-pub(crate) fn relight_panel() {
+pub(crate) fn relight_panel(cancels: u64) {
     // Route the power request through the guest/client operation, as the
     // brightness already is: its handler runs in a Linux task, where
     // stela_linux_current() is valid. Calling the host driver directly from
     // the GPU pump hits stela_linux_current()'s ud2.
     match client::backlight_info() {
         Ok((_, max)) => {
+            // A display-off that arrived while the query waited must stop
+            // this request: the panel is meant to be dark.
+            if RELIGHT_CANCELS.load(Ordering::Acquire) != cancels {
+                return;
+            }
             if let Err(error) = client::backlight_power(true) {
                 output::arguments(format_args!(
                     "GPU panel backlight: power on refused ({error})\n"
@@ -1175,6 +1180,11 @@ pub(crate) fn relight_panel() {
             } else {
                 selected.min(max)
             };
+            // Display-off may also land after the power-on: do not restore
+            // a level for a panel the guest turned off.
+            if RELIGHT_CANCELS.load(Ordering::Acquire) != cancels {
+                return;
+            }
             match client::backlight_set(level) {
                 Ok(()) => output::arguments(format_args!(
                     "GPU panel backlight: re-applied {level} of {max}\n"
@@ -1191,6 +1201,10 @@ pub(crate) fn relight_panel() {
 }
 
 static RELIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Counts display-off requests: a relight in flight when one arrives must
+/// not power the panel back on or restore its level.
+static RELIGHT_CANCELS: AtomicU64 = AtomicU64::new(0);
 
 /// The level [`follow_brightness`](KmsScanout::follow_brightness) last set,
 /// or 0 before any key changes it: a relight restores it, else the maximum.
@@ -1212,15 +1226,17 @@ pub(crate) fn request_relight() {
 }
 
 /// Cancel a queued relight: the display is off, and the request must not
-/// power the panel back on.
+/// power the panel back on. A relight already applying sees the new count
+/// and stops before its power and level calls.
 pub(crate) fn cancel_relight() {
     RELIGHT.store(false, Ordering::Release);
+    RELIGHT_CANCELS.fetch_add(1, Ordering::AcqRel);
 }
 
 /// Apply a requested backlight re-apply on the GPU pump.
 pub(crate) fn apply_relight() {
     if RELIGHT.swap(false, Ordering::AcqRel) {
-        relight_panel();
+        relight_panel(RELIGHT_CANCELS.load(Ordering::Acquire));
     }
 }
 

@@ -2390,7 +2390,8 @@ impl CommandBuffer {
             class == PrimitiveTopologyClass::Unspecified || class == primitive.class(),
             "the primitive type is outside the pipeline's topology class",
         )?;
-        self.bindings.require_buffers(&pipeline.interfaces)?;
+        self.bindings
+            .require_buffers(&pipeline.interfaces, self.buffer_addresses)?;
         // A pipeline that draws triangles alone takes a variant for points
         // and lines.
         let variant = match primitive.class() {
@@ -2512,7 +2513,8 @@ impl CommandBuffer {
         let tessellation = pipeline.plan.tessellation.as_ref().ok_or(Error::Invalid(
             "patch draws need a post-tessellation vertex function",
         ))?;
-        self.bindings.require_buffers(&pipeline.interfaces)?;
+        self.bindings
+            .require_buffers(&pipeline.interfaces, self.buffer_addresses)?;
         // Each patch draws as one point the stage fetches its control points
         // for: a function that reads none takes patches of none.
         let reads_control_points = pipeline.interfaces.first().is_some_and(|interface| {
@@ -2671,7 +2673,8 @@ impl CommandBuffer {
             state.plan.mesh.is_some(),
             "vertex pipelines draw with drawPrimitives",
         )?;
-        self.bindings.require_buffers(&state.interfaces)?;
+        self.bindings
+            .require_buffers(&state.interfaces, self.buffer_addresses)?;
         ensure(
             !mesh_threads.contains(&0),
             "mesh threadgroups have at least one thread",

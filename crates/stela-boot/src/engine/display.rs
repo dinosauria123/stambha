@@ -964,6 +964,12 @@ impl Scanout for GopScanout {
                 if !gpu.offers(surface)
                     || !gpu.simple_offer()
                     || read.offer != gpu.current_offer()
+                    // The read must cover the screen. Fewer rows, or a
+                    // color-only row narrower than the screen, would replace
+                    // only part of the frame while marking all of it as the
+                    // GPU's read-back.
+                    || rows < height
+                    || (codes && bpr < row_bytes)
                     // A color-only packed read carries no alpha: it may
                     // stand for a premultiplied layer alone. A straight
                     // layer keeps the CPU composition, which weights color
@@ -1145,7 +1151,9 @@ impl Scanout for GopScanout {
         let mut kept_sampled = 0u64;
         let mut kept_nonblack = 0u64;
         let mut kept_first = None;
-        let full = damage.is_none();
+        let full = damage
+            .as_ref()
+            .map_or(true, |rows| rows.start == 0 && rows.end >= height);
         let result = with_staged(|staged| match staged {
             Some(staged) => {
                 PRESENTS.fetch_add(1, Ordering::Relaxed);

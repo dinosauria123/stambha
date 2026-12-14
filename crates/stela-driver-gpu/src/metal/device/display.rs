@@ -307,9 +307,6 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let (source, color_offset, bytes_per_row, height, texture) = self
             .display_copy(layer.surface)
             .ok_or(Error::Unsupported("the surface keeps no device copy"))?;
-        // Pin the source texture for this key-0 copy, as the working-image
-        // read-back does: its connection-scoped release must wait for it.
-        self.add_readers(super::resources::Readers::Texture, texture);
         let color_bytes = u64::from(bytes_per_row) * u64::from(height);
         ensure(
             color_bytes <= scanout.bytes,
@@ -329,6 +326,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         match recorded {
             Ok(()) => {
                 let serial = self.commit_on(0, DISPLAY_QUEUE, commands)?;
+                // Pin the source texture for this key-0 copy only now that
+                // the copy is committed: its connection-scoped release must
+                // wait for it. A failed prepare submitted nothing.
+                self.add_readers(super::resources::Readers::Texture, texture);
                 Ok((serial, bytes_per_row as u32, height))
             }
             Err(error) => {
@@ -418,11 +419,6 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         extent: [u32; 2],
     ) -> Result<(ReadBack, u32, u32, u32, u32)> {
         self.ensure_admission()?;
-        // Register this read's reader on the source texture: the copy
-        // commits under key 0, which the texture's connection-scoped
-        // release would not otherwise see, and could destroy the working
-        // image while the copy still reads it.
-        self.add_readers(super::resources::Readers::Texture, texture);
         let [width, height] = extent;
         // The working image holds its texels in the format it was made with,
         // in `layers + 2` array layers.
@@ -453,6 +449,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .map_err(|_| Error::Unsupported("a working image larger than the address space"))?;
         let read_back =
             self.begin_image_read_back(key, image, &descriptor, &region, strides, length)?;
+        // Register this read's reader only now that its copy is committed:
+        // the copy runs under key 0, which the texture's connection-scoped
+        // release would not otherwise see, so that release must wait for
+        // it. A failed start submitted nothing and pins nothing.
+        self.add_readers(super::resources::Readers::Texture, texture);
         Ok((
             read_back,
             bytes_per_row as u32,
@@ -475,8 +476,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let (source, offset, bytes_per_row, height, texture) = self
             .display_copy(surface)
             .ok_or(Error::Unsupported("the surface keeps no device copy"))?;
-        self.add_readers(super::resources::Readers::Texture, texture);
         let read = self.begin_buffer_read_back(key, source, offset, bytes_per_row, height)?;
+        // The copy is committed: its connection-scoped release must wait
+        // for it.
+        self.add_readers(super::resources::Readers::Texture, texture);
         Ok((read, bytes_per_row, height))
     }
 

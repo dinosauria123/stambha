@@ -28,6 +28,7 @@ pub(super) static INTEL: Before = Before {
     // reads; without it the drivers read the table from the OpRegion.
     ahead: |adapter| {
         let drivers = Drivers::of(adapter);
+        #[cfg(feature = "nvk")]
         if drivers.haswell_i915() {
             super::super::display::disable_late_display(adapter.address);
         }
@@ -52,7 +53,10 @@ pub(super) static INTEL: Before = Before {
         let drivers = Drivers::of(adapter);
         // Claiming the adapter commits the Haswell display workaround too:
         // record the node as unable to attach a display later, whichever
-        // path supplied the command line.
+        // path supplied the command line. The display module exists only in
+        // an image with the Metal device; an Intel-only build still sets the
+        // command-line workaround below.
+        #[cfg(feature = "nvk")]
         if drivers.haswell_i915() {
             super::super::display::disable_late_display(adapter.address);
         }
