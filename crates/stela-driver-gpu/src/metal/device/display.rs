@@ -299,12 +299,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.ensure_admission()?;
         let layer = frame
             .layers
-            .iter()
-            .find(|layer| {
-                matches!(layer.format, ComposeFormat::Xr10A8) && layer.surface != 0
-            })
+            .first()
+            .filter(|layer| matches!(layer.format, ComposeFormat::Xr10A8) && layer.surface != 0)
             .ok_or(Error::Unsupported(
-                "a display frame without a two-plane surface",
+                "the display's bottom layer is not a two-plane surface",
             ))?;
         let (source, color_offset, bytes_per_row, height, texture) = self
             .display_copy(layer.surface)

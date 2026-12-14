@@ -388,8 +388,10 @@ pub trait Backend {
     /// Whether a descriptor write would have to wait for pending work
     /// before it may rewrite the heap set: retirement nulling defers
     /// instead of blocking completion polling on unrelated submissions.
-    fn descriptor_write_blocked(&self) -> bool {
-        false
+    /// A lost device's failed readiness check propagates instead of
+    /// reading as a ready heap.
+    fn descriptor_write_blocked(&self) -> Result<bool> {
+        Ok(false)
     }
 
     /// Whether [`Self::host_word`] gives the host's view of mapped memory,

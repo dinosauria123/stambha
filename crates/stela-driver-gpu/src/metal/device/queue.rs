@@ -142,10 +142,11 @@ struct InFlight {
     workload: Workload,
     /// The platform's ticks when it was committed.
     committed: u64,
-    /// The device-wide order this work reached the queue, assigned at each
-    /// submission: a later commit held for an event runs behind an earlier
-    /// one, so the surface's newest writer is its last encode in this order,
-    /// not its highest commit serial. Zero until submitted.
+    /// The device-wide order of this work's first submission: a later commit
+    /// held for an event runs behind an earlier one, so the surface's newest
+    /// writer is its last encode in this order. A held suffix inherits the
+    /// order rather than overwriting it: the encode work rode with what
+    /// already ran, and the suffix may encode nothing.
     submitted_order: u64,
     /// `vkQueueSubmit2` calls its work took, and the Vulkan command
     /// buffers they submitted.
@@ -1882,7 +1883,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // The order the work reaches the device, not the order command
         // buffers were committed: a later commit held for an event runs
         // behind an earlier one, and the surface's newest writer is its last
-        // encode in this order.
+        // encode in this order. A flight keeps its first submission's order:
+        // the encode work rides with the segment that executes it, and a
+        // later held suffix that encodes nothing must not give it a newer
+        // order than work that ran in between.
         self.queue.submission_order += 1;
         let submitted_order = self.queue.submission_order;
         if let Some(flight) = self
@@ -1890,6 +1894,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .in_flight
             .iter_mut()
             .find(|flight| flight.serial == held.serial)
+            && flight.submitted_order == 0
         {
             flight.submitted_order = submitted_order;
         }
@@ -2628,7 +2633,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         for (release, object, allocated) in core::mem::take(&mut self.deferred) {
             let frees = self.frees_object(&release, object);
             let spent = budget != 0 && self.timing.now().wrapping_sub(began) >= budget;
-            if frees && !spent {
+            // A descriptor released in this flight still names this
+            // resource until its null write lands: retirement keeps the
+            // resource alive while that release has a queued null.
+            let null_pending = self.pending_nulls.iter().any(|(held, ..)| held == &release);
+            if frees && !spent && !null_pending {
                 self.destroy_now(object);
                 self.allocated -= allocated;
                 continue;

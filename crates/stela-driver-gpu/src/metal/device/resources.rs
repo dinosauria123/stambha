@@ -2476,6 +2476,16 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             (texture.id, resource::sampled_descriptors(view_type))
         };
         self.release_id(id, arrays, low_length);
+        for &(_, _, descriptor) in &texture.attachment_storage {
+            self.release_descriptor(HeapArray::StorageImages, descriptor);
+        }
+        for copy in &texture.tested_copies {
+            self.release_descriptor(HeapArray::StorageImages, copy.descriptor);
+        }
+        // Restore the freed descriptor runs now where the backend can (no
+        // pending readers, no blocked heap): only a null that cannot land
+        // yet keeps the views and images below alive with it.
+        let _ = self.flush_pending_nulls();
         for view in texture
             .views
             .iter()
@@ -2484,12 +2494,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         {
             self.defer(Object::ImageView(*view));
         }
-        for &(_, _, descriptor) in &texture.attachment_storage {
-            self.release_descriptor(HeapArray::StorageImages, descriptor);
-        }
         for copy in texture.tested_copies {
             self.defer(Object::ImageView(copy.image_view));
-            self.release_descriptor(HeapArray::StorageImages, copy.descriptor);
             self.defer(Object::Image(copy.copy.image));
             self.release_memory(copy.memory, copy.bytes);
         }
@@ -2742,13 +2748,19 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 );
             }
         }
-        // The bindings are nulled at retirement; the sampler objects stay
-        // alive until those writes land, so a shared sampler binding on a
-        // device without `PARTIALLY_BOUND` never names a destroyed sampler
-        // — even while a later poll is blocked by another connection.
+        // Restore the freed sampler slots now where the backend can: the
+        // sampler objects are destroyed at once then, and only a null that
+        // cannot land yet keeps them alive.
+        let _ = self.flush_pending_nulls();
         if !sampler.samplers.is_empty() {
-            self.deferred_samplers
-                .push_back((self.release_now(), sampler.samplers));
+            let release = self.release_now();
+            if self.pending_nulls.iter().any(|(held, ..)| held == &release) {
+                self.deferred_samplers.push_back((release, sampler.samplers));
+            } else {
+                for sampler in sampler.samplers {
+                    self.destroy_now(Object::Sampler(sampler));
+                }
+            }
         }
     }
 

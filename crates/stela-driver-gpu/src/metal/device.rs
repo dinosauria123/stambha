@@ -603,7 +603,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             self.book.release(memory, self.submitted);
         }
         let release = self.release_now();
-        if !self.lost && self.frees_object(&release, object) {
+        // A descriptor released in this turn still names this resource
+        // until its null write lands: the resource stays alive with it.
+        let null_pending = self.pending_nulls.iter().any(|(held, ..)| held == &release);
+        if !self.lost && !null_pending && self.frees_object(&release, object) {
             self.destroy_now(object);
             self.allocated -= allocated;
         } else {
@@ -655,7 +658,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // A backend that would have to wait for unrelated pending work
         // keeps every null queued for a later poll instead of blocking
         // completion reporting behind that wait (or failing it).
-        if self.backend.descriptor_write_blocked() {
+        if self.backend.descriptor_write_blocked()? {
             return Ok(());
         }
         let mut kept = VecDeque::new();
