@@ -1360,6 +1360,17 @@ impl NativeBackend {
             && features.descriptor_binding_update_unused_while_pending
     }
 
+    /// `info` with its DRM format modifier list dropped when the device
+    /// has no `VK_EXT_image_drm_format_modifier` to receive it: plain
+    /// linear tiling creation instead of an invalid modifier chain.
+    fn plain_linear(&self, info: &ImageInfo) -> ImageInfo {
+        let mut info = info.clone();
+        if !self.snapshot.features.image_drm_format_modifier {
+            info.linear = None;
+        }
+        info
+    }
+
     /// The heap's set layout, pool and set with its null descriptors, the
     /// pipeline layout and the command pool.
     fn create_layout(&mut self, family: u32) -> Result<()> {
@@ -3045,9 +3056,9 @@ impl Backend for NativeBackend {
     }
 
     fn image_requirements(&mut self, info: &ImageInfo) -> Result<Requirements> {
+        let info = self.plain_linear(info);
         objects::image(
-            info,
-            self.snapshot.features.image_drm_format_modifier,
+            &info,
             |create| {
             let info = vk::DeviceImageMemoryRequirements::default().create_info(create);
             let mut requirements = vk::MemoryRequirements2::default();
@@ -3217,9 +3228,9 @@ impl Backend for NativeBackend {
         if let Some(made) = self.premade.take(&key) {
             return self.premade_image(made, info, started);
         }
+        let info = self.plain_linear(info);
         let image = objects::image(
-            info,
-            self.snapshot.features.image_drm_format_modifier,
+            &info,
             |create| {
             // SAFETY: the create info and its chain outlive the call.
             unsafe { self.device.create_image(create, None) }.map_err(failure)
@@ -3234,7 +3245,7 @@ impl Backend for NativeBackend {
             alignment: 1,
             own,
         };
-        if self.defer_image_memory(key, info, request, needs, resource) {
+        if self.defer_image_memory(key, &info, request, needs, resource) {
             // SAFETY: nothing uses the new image; the job makes its own.
             unsafe { self.device.destroy_image(image, None) };
             return Err(super::compiler::DEFERRED);
@@ -3262,7 +3273,7 @@ impl Backend for NativeBackend {
         // for this image's requirements.
         let bound =
             unsafe { self.device.bind_image_memory(image, device_memory, offset) }.map_err(failure);
-        let adopted = bound.and_then(|()| self.adopt_image(image, info));
+        let adopted = bound.and_then(|()| self.adopt_image(image, &info));
         self.time_split([started, created, allocated, (self.ticks)()]);
         self.or_destroy(
             adopted,
@@ -3273,7 +3284,7 @@ impl Backend for NativeBackend {
         self.zeroing
             .pending
             .images
-            .insert(raw(image), zero::Unzeroed::new(info));
+            .insert(raw(image), zero::Unzeroed::new(&info));
         Ok((Image(raw(image)), memory, needs.size))
     }
 
@@ -3283,9 +3294,9 @@ impl Backend for NativeBackend {
         memory: Memory,
         offset: u64,
     ) -> Result<Image> {
+        let info = self.plain_linear(info);
         let image = objects::image(
-            info,
-            self.snapshot.features.image_drm_format_modifier,
+            &info,
             |create| {
             // SAFETY: the create info and its chain outlive the call.
             unsafe { self.device.create_image(create, None) }.map_err(failure)
@@ -3300,7 +3311,7 @@ impl Backend for NativeBackend {
             }
             .map_err(failure)
         });
-        let adopted = bound.and_then(|()| self.adopt_image(image, info));
+        let adopted = bound.and_then(|()| self.adopt_image(image, &info));
         self.or_destroy(adopted, &[Object::Image(Image(raw(image)))])?;
         Ok(Image(raw(image)))
     }
@@ -3316,9 +3327,9 @@ impl Backend for NativeBackend {
         &mut self,
         info: &ImageInfo,
     ) -> Result<(Image, SparseImageRequirements)> {
+        let info = self.plain_linear(info);
         let image = objects::image(
-            info,
-            self.snapshot.features.image_drm_format_modifier,
+            &info,
             |create| {
             // SAFETY: the create info and its chain outlive the call.
             unsafe { self.device.create_image(create, None) }.map_err(failure)

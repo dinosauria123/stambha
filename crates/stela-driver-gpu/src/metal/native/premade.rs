@@ -236,7 +236,7 @@ fn make_image(
     memory_types: &[u32],
     mapped: bool,
 ) -> Option<Image> {
-    let image = objects::image(info, false, |create| {
+    let image = objects::image(info, |create| {
         // SAFETY: the create info and its chain outlive the call.
         unsafe { device.create_image(create, None) }.map_err(super::failure)
     })
