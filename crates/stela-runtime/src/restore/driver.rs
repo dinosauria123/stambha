@@ -155,6 +155,14 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
         if self.complete {
             return Poll::Ready(Ok(()));
         }
+        // A reply accepted in the previous poll's `work` leaves the
+        // handshake at Hardware/Started after `poll_inner` returned: the
+        // reconnect wait ended then, even if the clock crossed the deadline
+        // before this poll.
+        if self.control.is_some() && !matches!(self.handshake, Handshake::Type) {
+            self.reconnect_deadline = None;
+            self.reconnect_polls = 0;
+        }
         // A guest that does not come back after the restore's USB reset must
         // not leave the restore pending forever: after the restart, bound the
         // wait with the host's wall clock (or, without one, a poll count).

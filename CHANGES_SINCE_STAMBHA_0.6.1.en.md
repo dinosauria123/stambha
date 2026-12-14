@@ -68,9 +68,12 @@ The stock EFI stopped at `no driver here runs Stambha's Metal device on this Int
   SEP ACM loop fixed, UART→framebuffer mirroring works, boot log is a 16 MiB ring.
 - Still unsupported (non-fatal): Wi-Fi `8086:08b1`, HD Audio.
 - Build: Rust 1.99.1, `/usr/bin/clang-22`, `STELA_VULKAN_SWRAST=1`,
-  `BISON_PKGDATADIR`/`M4` from `/tmp/opencode/tools-root`. The GPU archives must be
-  built first (`cargo xtask boot build` or `cargo xtask gpu nvk`): on a clean tree
-  `stela-mesa`'s `build.rs` requires them. Release EFI is then built with
+  `BISON_PKGDATADIR`/`M4` from `/tmp/opencode/tools-root`. Every command below needs the full
+  split series merged (#129 patch series, #130 driver+boot, #131 this PR): a split branch alone
+  has no software Metal device (lavapipe's driver ID is excluded and physical-device selection
+  still requires a PCI identity). The GPU archives must also be built first (`cargo xtask boot
+  build` or `cargo xtask gpu nvk`): on a clean tree `stela-mesa`'s `build.rs` requires them.
+  Release EFI is then built with
   `cargo build --locked --manifest-path crates/stela-boot/Cargo.toml --target x86_64-unknown-uefi
   --target-dir target/boot --release --features nvk,amdgpu,intel`, stripped with `llvm-objcopy`,
   then copied to the ESP as `EFI/BOOT/BOOTX64.EFI`.

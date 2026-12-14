@@ -78,8 +78,9 @@ pub fn test(jobs: u16) -> Result<()> {
             bail!(
                 "the image's Mesa was built without Vulkan driver {driver}: build it with the \
                  host tools RADV and ANV need (`env -u STELA_VULKAN_INTEL_HASVK \
-                 STELA_VULKAN_INTEL=1 STELA_VULKAN_AMD=1 cargo \
-                 xtask gpu nvk`)"
+                 -u STELA_VULKAN_SWRAST STELA_VULKAN_INTEL=1 STELA_VULKAN_AMD=1 cargo \
+                 xtask gpu nvk`); lavapipe and RADV cannot be built together, so the recovery \
+                 command drops lavapipe"
             );
         }
     }

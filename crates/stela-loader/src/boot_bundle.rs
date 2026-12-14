@@ -533,11 +533,14 @@ impl LoadedImage {
                 ["_gIOKitDebug", "_Z11gIOKitDebug", "gIOKitDebug"]
                     .into_iter()
                     .find_map(|symbol| {
-                        collection
+                        let va = collection
                             .symbol_value(&bytes, "com.apple.kernel", symbol)
                             .ok()
-                            .flatten()
-                            .map(|va| (va - collection.vm_base) as usize)
+                            .flatten()?;
+                        // A malformed table may name 0 or an address below
+                        // the collection: skip it rather than underflow.
+                        let offset = va.checked_sub(collection.vm_base)?;
+                        usize::try_from(offset).ok()
                     })
             })
             .flatten();
@@ -550,9 +553,14 @@ impl LoadedImage {
                     // check below still guards the write, so a different
                     // layout simply leaves the kernel alone. Scoped to
                     // BootKC only: AuxKC/SPTM/TXM must stay untouched.
-                    collection
-                        .segment("__DATA")
-                        .map(|data| (data.vm_address - collection.vm_base + 0xa0518) as usize)
+                    collection.segment("__DATA").and_then(|data| {
+                        usize::try_from(
+                            data.vm_address
+                                .checked_sub(collection.vm_base)?
+                                .checked_add(0xa0518)?,
+                        )
+                        .ok()
+                    })
                 })
                 .flatten()
         });

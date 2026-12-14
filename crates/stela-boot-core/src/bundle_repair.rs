@@ -430,12 +430,14 @@ pub fn steps() -> Vec<Step> {
         optional("/bin/ls -laR /Library/GPUBundles".into(), 20),
         // Repair the Data volume after the host-side crash: replay its
         // journal and fix any metadata the interrupted guest writes left.
-        // Resolve the mounted Data volume's device at run time: macOS's disk
-        // and container identifiers depend on the attached devices, and a
-        // fixed name could name another volume (or none) on this boot.
+        // `fsck_apfs` refuses a container mounted read-write, so run it only
+        // for a read-only mount, resolved at run time (disk identifiers vary
+        // with the attached devices); otherwise say why it was skipped.
         optional(
-            "/sbin/fsck_apfs -y \"$(/sbin/mount | /usr/bin/awk \
-             '$3 == \"/System/Volumes/Data\" { print $1; exit }')\""
+            "/bin/sh -c 'line=$(/sbin/mount | /usr/bin/grep \" on /System/Volumes/Data \" \
+             || true); case \"$line\" in *read-only*) /sbin/fsck_apfs -y \"${line%% *}\" ;; \
+             \"\") /bin/echo STELA-FSCK-NOT-MOUNTED ;; \
+             *) /bin/echo STELA-FSCK-MOUNTED-WRITE ;; esac'"
                 .into(),
             300,
         ),

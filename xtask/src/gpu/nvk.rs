@@ -1498,15 +1498,20 @@ pub fn build(jobs: u16) -> Result<()> {
     }
     let archive = directory.join("libstela-nvk.a");
     for (name, members) in [("libstela-vulkan.a", &whole), ("libstela-nvk.a", &lazy)] {
-        let archive = directory.join(name);
-        if archive.is_file() {
-            fs::remove_file(&archive)?;
+        // Build the replacement beside the old archive: a failed build must
+        // not leave a record naming a driver whose archive was removed.
+        let staged = directory.join(format!("{name}.tmp"));
+        if staged.is_file() {
+            fs::remove_file(&staged)?;
         }
         super::support::archive(
             &toolchain.archiver,
-            &archive,
+            &staged,
             members.iter().map(|unit| &unit.output),
         )?;
+    }
+    for name in ["libstela-vulkan.a", "libstela-nvk.a"] {
+        fs::rename(directory.join(format!("{name}.tmp")), directory.join(name))?;
     }
     if changed {
         fs::write(&linked, list)?;
@@ -1621,7 +1626,13 @@ mod tests {
     /// and whose libraries Meson links whole are linked whole.
     #[test]
     fn the_drivers_follow_the_host_tools() {
-        let without = Choice::new(Err("no glslangValidator on PATH".to_owned()), false).unwrap();
+        let without = Choice::of_with(
+            &DRIVERS,
+            Err("no glslangValidator on PATH".to_owned()),
+            false,
+            |_| false,
+        )
+        .unwrap();
         assert_eq!(without.drivers.len(), 1);
         assert_eq!(without.drivers[0].name, "nouveau");
         assert!(
