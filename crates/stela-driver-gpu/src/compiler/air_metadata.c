@@ -826,19 +826,6 @@ array_type(const char **name, unsigned *bytes, unsigned length)
    return value == length && *bytes;
 }
 
-/* Whether value is used, directly or through constant expressions, in fn. */
-static bool
-used_in(LLVMValueRef value, LLVMValueRef fn, unsigned depth)
-{
-   for (LLVMUseRef use = LLVMGetFirstUse(value); use; use = LLVMGetNextUse(use)) {
-      LLVMValueRef user = LLVMGetUser(use);
-      if (LLVMIsAInstruction(user) ? LLVMGetBasicBlockParent(LLVMGetInstructionParent(user)) == fn :
-          LLVMIsAConstantExpr(user) && depth < 8 && used_in(user, fn, depth + 1))
-         return true;
-   }
-   return false;
-}
-
 /* Open-addressed set of function pointers for [`entry_facts`]'s walk; an
  * empty slot is NULL. */
 static LLVMValueRef *
@@ -881,6 +868,26 @@ static bool
 pointer_set_contains(LLVMValueRef *set, size_t capacity, LLVMValueRef value)
 {
    return capacity != 0 && *pointer_set_slot(set, capacity, value) == value;
+}
+
+/* Whether `use`'s instruction is in `set`'s functions, through constant
+ * expressions (bounded). */
+static bool
+owner_in_set(LLVMUseRef use, LLVMValueRef *set, size_t capacity, unsigned depth)
+{
+   LLVMValueRef user = LLVMGetUser(use);
+   if (!user)
+      return false;
+   if (LLVMGetValueKind(user) == LLVMInstructionValueKind) {
+      LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInstructionParent(user));
+      return pointer_set_contains(set, capacity, fn);
+   }
+   if (LLVMIsAConstantExpr(user) && depth < 8) {
+      for (LLVMUseRef inner = LLVMGetFirstUse(user); inner; inner = LLVMGetNextUse(inner))
+         if (owner_in_set(inner, set, capacity, depth + 1))
+            return true;
+   }
+   return false;
 }
 
 /* The bytes of the threadgroup globals fn uses, in module order at their
@@ -968,8 +975,8 @@ entry_facts(const struct stela_air_metadata *m, LLVMValueRef fn, uint64_t *threa
       if (!stela_air_metadata_global(&observed, global, &info))
          continue;
       if (!info.constant) {
-         for (size_t i = 0; i < seen_count; i++) {
-            if (used_in(global, seen[i], 0)) {
+         for (LLVMUseRef use = LLVMGetFirstUse(global); use; use = LLVMGetNextUse(use)) {
+            if (owner_in_set(use, set, set_capacity, 0)) {
                *threadgroup_bytes = (*threadgroup_bytes + info.alignment - 1) / info.alignment *
                                         info.alignment +
                                     info.size;
@@ -3354,6 +3361,8 @@ inspect(const void *bitcode, size_t size, const struct stela_air_constants *cons
       const char *name;
       size_t name_bytes;
       struct stela_air_kernel kernel;
+      uint64_t threadgroup_bytes;
+      bool discards;
    } *entries = NULL;
    struct stela_air_list kernels = {0};
    if (!parsed || error->kind != STELA_AIR_OK) {
@@ -3472,6 +3481,15 @@ inspect(const void *bitcode, size_t size, const struct stela_air_constants *cons
       if (!stela_air_metadata_kernel(&m, entries[i].fn, &entries[i].kernel))
          goto done;
    }
+   /* Every entry's transitive facts are collected before the first callback:
+    * an allocation failure in a later entry must not publish earlier ones. */
+   for (unsigned i = 0; i < count; i++) {
+      if (!entry_facts(&m, entries[i].fn, &entries[i].threadgroup_bytes,
+                       &entries[i].discards)) {
+         fail(&m, STELA_AIR_ALLOCATION, "entry facts allocation failed");
+         goto done;
+      }
+   }
    for (unsigned i = 0; i < count; i++) {
       struct stela_air_argument_info args[AIR_MAX_ARGUMENTS];
       for (unsigned a = 0; a < entries[i].kernel.count; a++) {
@@ -3500,12 +3518,8 @@ inspect(const void *bitcode, size_t size, const struct stela_air_constants *cons
          .reflection_complete = complete_reflection(&m, entries[i].fn, &entries[i].kernel),
          .max_threads = entries[i].kernel.max_threads,
          .imageblock_bytes = entries[i].kernel.imageblock_size,
+         .threadgroup_bytes = entries[i].threadgroup_bytes,
       };
-      bool discards;
-      if (!entry_facts(&m, entries[i].fn, &entry.threadgroup_bytes, &discards)) {
-         fail(&m, STELA_AIR_ALLOCATION, "entry facts allocation failed");
-         goto done;
-      }
       if (!visit(&info, &entry, data)) {
          fail(&m, STELA_AIR_LIMIT, "AIR manifest receiver refused entry");
          goto done;

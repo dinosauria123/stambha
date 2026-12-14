@@ -689,11 +689,10 @@ pub fn requirements(features: &Features, emulations: Emulations) -> [Requirement
                 && features.descriptor_binding_update_unused_while_pending,
             Emulations::DESCRIPTORS,
         ),
-        substituted(
+        requirement(
             "shaderImageArrayNonUniformIndexing",
             features.shader_sampled_image_array_non_uniform_indexing
                 && features.shader_storage_image_array_non_uniform_indexing,
-            Emulations::UNIFORM_IMAGE_INDEXING,
         ),
         requirement(
             "extendedDynamicState",

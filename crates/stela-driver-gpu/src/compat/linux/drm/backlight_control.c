@@ -110,6 +110,11 @@ int stela_linux_backlight_power(int on)
 		error = backlight_update_status(bd);
 		if (error)
 			bd->props.power = old_power;
+		else if (on && bd->props.power != FB_BLANK_UNBLANK)
+			/* The driver accepted the call but left the panel off (a
+			 * disabled panel writes its off state back): a caller must not
+			 * treat this as powered on. */
+			error = -EIO;
 	}
 	mutex_unlock(&bd->ops_lock);
 	return error;

@@ -1145,20 +1145,29 @@ fn record_native_wifi(driver: stela_boot_core::wifi_native::Driver) {
     output::store_soon();
 }
 
-/// Polls the guest watch once for a native Wi-Fi report a drained panic
-/// backtrace named, and writes the recovery record: a halt returned before
-/// the watch's next poll would otherwise lose it.
+/// Polls the guest watch for a native Wi-Fi report a drained panic backtrace
+/// named, and writes the recovery record: a halt returned before the watch's
+/// next poll would otherwise lose it. The watch emits `Panicked` before
+/// `NativeWifi`, so a few polls may be needed to reach the report.
 pub(super) fn record_pending_wifi() {
     use guest_watch::Event;
     if !NATIVE_WIFI.load(Ordering::Relaxed) {
         return;
     }
     let now = watch_millis();
-    if let Some(Event::NativeWifi(driver)) = GUEST_WATCH
-        .try_with(|watch| watch.poll(now, display::guest_shown()))
-        .flatten()
-    {
-        record_native_wifi(driver);
+    for _ in 0..4 {
+        let event = GUEST_WATCH
+            .try_with(|watch| watch.poll(now, display::guest_shown()))
+            .flatten();
+        match event {
+            Some(Event::NativeWifi(driver)) => {
+                record_native_wifi(driver);
+                return;
+            }
+            // The panic that named the driver comes first; look again.
+            Some(Event::Panicked { .. }) => continue,
+            _ => return,
+        }
     }
 }
 
@@ -1188,16 +1197,10 @@ pub(super) fn watch_guest() -> Option<Stop> {
                     "GUEST PANIC seen: {line}; --stop-on-crash: the run stops now\n"
                 ));
                 PANIC_SHOWN.store(true, Ordering::Relaxed);
-                // The watch names the Wi-Fi driver on the poll after the
-                // panic's; this halt returns before the caller polls again,
-                // so take that report now and leave the next boot its record.
-                if NATIVE_WIFI.load(Ordering::Relaxed)
-                    && let Some(Event::NativeWifi(driver)) = GUEST_WATCH
-                        .try_with(|watch| watch.poll(now, display::guest_shown()))
-                        .flatten()
-                {
-                    record_native_wifi(driver);
-                }
+                // The watch names the Wi-Fi driver after the panic's report;
+                // this halt returns before the caller polls again, so take it
+                // now (skipping the panic event that precedes it).
+                record_pending_wifi();
                 output::store_soon();
                 return Some(Stop::Reset(Reset {
                     transition: Transition::Halt,

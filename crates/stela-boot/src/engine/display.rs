@@ -1104,8 +1104,7 @@ impl Scanout for GopScanout {
         let mut wrapped = |y: usize, row: &mut [u8]| {
             fill(y, row)?;
             if log && y < 2 {
-                for x in 0..4 {
-                    let pixel = &row[x * 4..x * 4 + 4];
+                for (x, pixel) in row.chunks_exact(4).take(4).enumerate() {
                     crate::output::arguments(format_args!(
                         "SCANOUT PIXEL n={n} x={x} y={y} bgra={pixel:?}\n"
                     ));

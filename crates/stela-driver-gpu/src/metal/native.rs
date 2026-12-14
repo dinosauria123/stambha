@@ -3696,13 +3696,14 @@ impl Backend for NativeBackend {
     }
 
     fn descriptor_write_blocked(&self) -> Result<bool> {
-        if self.heap_updates_after_bind() {
-            return Ok(false);
-        }
         // A refused submission's buffers may still be reading the set until
-        // a later submission's signal covers them.
+        // a later submission's signal covers them; this holds even with
+        // update-after-bind, where `write_descriptor` also refuses.
         if !self.unsignaled.is_empty() {
             return Ok(true);
+        }
+        if self.heap_updates_after_bind() {
+            return Ok(false);
         }
         Ok(!self.reach_submitted(0)?)
     }

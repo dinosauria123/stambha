@@ -948,8 +948,12 @@ pub fn fatal(frame: &Frame) -> ! {
     let place = if frame.vector == 14 { cr2() } else { frame.rip };
     #[cfg(feature = "nvk")]
     let code = super::gpu::code::fault_allocation(place)
-        .map(|(base, end)| alloc::format!("; fault in JIT code [{base:#x},{end:#x})"))
-        .unwrap_or_else(|| alloc::string::String::from("; fault not in JIT code"));
+        .map(|(base, end)| {
+            alloc::format!("; fault in a recent recorded JIT allocation [{base:#x},{end:#x})")
+        })
+        .unwrap_or_else(|| {
+            alloc::string::String::from("; fault not in the recent recorded JIT allocations")
+        });
     #[cfg(not(feature = "nvk"))]
     let code = alloc::string::String::new();
     let heap = super::large_blocks::block_at(place)
