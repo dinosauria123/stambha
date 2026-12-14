@@ -3365,7 +3365,7 @@ impl Backend for NativeBackend {
             })
             .ok_or(Error::Unsupported("sparse residency of this image"));
         let adopted = requirements
-            .and_then(|requirements| self.adopt_image(image, info).map(|()| requirements));
+            .and_then(|requirements| self.adopt_image(image, &info).map(|()| requirements));
         let requirements = self.or_destroy(adopted, &[Object::Image(Image(raw(image)))])?;
         Ok((Image(raw(image)), requirements))
     }
