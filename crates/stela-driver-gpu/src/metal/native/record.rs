@@ -505,7 +505,22 @@ impl Recorder<'_> {
 
     /// Dispatches an internal kernel over `threads` with `arguments` in the
     /// push constants.
-    fn internal(&self, pipeline: vk::Pipeline, arguments: u64, threads: u32, workgroup: u32) {
+    fn internal(
+        &self,
+        pipeline: vk::Pipeline,
+        arguments: u64,
+        threads: u32,
+        workgroup: u32,
+    ) -> Result<()> {
+        // The kernel reaches `arguments` through a buffer device address.
+        // Without the feature no upload has one (it is zero or its offset),
+        // so refuse before the dispatch rather than run it on a bad address.
+        // A zero-thread dispatch runs nothing, so it needs no address.
+        if threads > 0 && !self.backend.snapshot.features.buffer_device_address {
+            return Err(Error::Unsupported(
+                "internal kernels reach their arguments by buffer device address",
+            ));
+        }
         // SAFETY: the internal pipeline uses the device's pipeline layout.
         unsafe {
             self.device()
@@ -518,6 +533,7 @@ impl Recorder<'_> {
         let groups = threads.div_ceil(workgroup);
         // SAFETY: the kernel reads only `arguments` and the addresses in it.
         unsafe { self.device().cmd_dispatch(self.buffer, groups, 1, 1) };
+        Ok(())
     }
 
     fn command(&self, command: &Command) -> Result<()> {
@@ -966,37 +982,37 @@ impl Recorder<'_> {
                     arguments,
                     runs,
                     AccumulateArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::SelectCommands { arguments, count } => self.internal(
                     self.backend.select,
                     arguments,
                     count,
                     SelectArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::ResolveDraws { arguments, count } => self.internal(
                     self.backend.resolve_draws,
                     arguments,
                     count,
                     ResolveArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::ResolveDispatches { arguments, count } => self.internal(
                     self.backend.resolve_dispatches,
                     arguments,
                     count,
                     ResolveArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::StoreTexels { arguments, count } => self.internal(
                     self.backend.store_texels,
                     arguments,
                     count,
                     TexelArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::LoadTexels { arguments, count } => self.internal(
                     self.backend.load_texels,
                     arguments,
                     count,
                     TexelArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::DecodeBlocks {
                     kernel: BlockKernel::Etc,
                     arguments,
@@ -1006,7 +1022,7 @@ impl Recorder<'_> {
                     arguments,
                     count,
                     TexelArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::DecodeBlocks {
                     kernel: BlockKernel::Pvrtc,
                     arguments,
@@ -1016,7 +1032,7 @@ impl Recorder<'_> {
                     arguments,
                     count,
                     TexelArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::DecodeBlocks {
                     kernel: BlockKernel::Astc,
                     arguments,
@@ -1026,25 +1042,25 @@ impl Recorder<'_> {
                     arguments,
                     count,
                     TexelArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::ReorderBlocks { arguments, count } => self.internal(
                     self.backend.reorder_blocks,
                     arguments,
                     count,
                     ReorderArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::Compose { arguments, count } => self.internal(
                     self.backend.compose,
                     arguments,
                     count,
                     ComposeArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::AverageSamples { arguments, count } => self.internal(
                     self.backend.average_samples,
                     arguments,
                     count,
                     AverageArguments::WORKGROUP_SIZE,
-                ),
+                )?,
                 &Command::BeginConditionalRendering {
                     buffer: flags,
                     offset,

@@ -755,9 +755,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 if self.encoded_writer(surface) != Some(id) {
                     return None;
                 }
-                if !self.device_copy_holds_rows(TextureId(id)) {
-                    return None;
-                }
+                // The working image stands on its own: a failed allocation
+                // of the plane copies leaves `device_copy_holds_rows` false
+                // even after this image rendered the frame, and the image
+                // needs none of them. Its presence below and the synced
+                // generation above are what make it readable.
                 let object = texture
                     .tested_copies
                     .iter()

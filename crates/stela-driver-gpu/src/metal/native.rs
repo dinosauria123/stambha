@@ -2758,7 +2758,15 @@ impl NativeOutside {
                             self.import_type.store(index, Ordering::Release);
                             return Ok(memory);
                         }
-                        Err(_) => {}
+                        // The retry is the attempt that reflects the driver's
+                        // state: report its error, not the first attempt's
+                        // flag rejection (`Unsupported` for a lost device or
+                        // exhausted memory).
+                        Err(retry_error) => {
+                            self.exporter.close(*exported);
+                            self.import_type.store(u32::MAX, Ordering::Release);
+                            return Err(failure(retry_error));
+                        }
                     }
                 }
                 self.exporter.close(*exported);
