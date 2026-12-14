@@ -2161,10 +2161,21 @@ impl Methods {
         // Set the scanout even when the rate did not move: the DCP's mode
         // set is also what leaves the firmware panel's backlight off, and the
         // scanout's set_refresh re-applies it.
-        self.scanout
+        let set = self
+            .scanout
             .as_mut()
             .ok_or_else(|| refuse!("the DCP has no scanout to set the refresh of"))?
-            .set_refresh(refresh)?;
+            .set_refresh(refresh);
+        if let Err(reason) = set {
+            // The awaited path advertises the firmware screen's rate before
+            // a connector appears, and a scanout with no display yet may
+            // refuse that same rate: accept the advertised request and keep
+            // the cadence, which attach applies when the display arrives. A
+            // requested rate the scanout will not run is still refused.
+            if ticks != self.refresh_ticks {
+                return Err(reason);
+            }
+        }
         if ticks != self.refresh_ticks {
             self.refresh_ticks = ticks;
             self.publish_property(
