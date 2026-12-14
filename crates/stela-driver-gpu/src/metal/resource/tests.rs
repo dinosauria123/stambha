@@ -603,9 +603,14 @@ fn storage_views_keep_every_level_of_default_usage_textures() {
         assert_eq!(storage.range.level_count, 3, "{usage:?}");
     }
     // Made without shader writes, a texture still views only its base
-    // level for storage (the binding-table workaround).
+    // level for storage on the constrained backend (the binding-table
+    // workaround); elsewhere every level stays.
     textured.usage = TextureUsage::SHADER_READ;
     let plan = texture(&capabilities, &textured).unwrap();
+    assert_eq!(plan.views.storage.unwrap().range.level_count, 4);
+    let mut haswell = capabilities.clone();
+    haswell.architecture = alloc::string::String::from("HASWELL");
+    let plan = texture(&haswell, &textured).unwrap();
     assert_eq!(plan.views.storage.unwrap().range.level_count, 1);
     // An explicitly atomic texture keeps its levels without `SHADER_WRITE`:
     // read-write shaders read the mip count from the descriptor.

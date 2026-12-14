@@ -612,11 +612,13 @@ impl Recorder<'_> {
                             .depth_bias_clamp(clamp)
                             .depth_bias_slope_factor(slope);
                         (bias.fp().cmd_set_depth_bias2_ext)(buffer, &info);
-                    } else {
+                    } else if enable {
                         // Gen7.5 has no VK_EXT_depth_bias_control, and the
                         // core call's floats cannot cross to Mesa on this
                         // target (see the `depth_bias` bridge in native.rs):
-                        // refuse rather than record a wrong bias.
+                        // refuse an enabled bias rather than record a wrong
+                        // one. A disabled bias was recorded above and needs
+                        // no value command (clear-only passes emit this).
                         return Err(Error::Unsupported(
                             "depth bias without VK_EXT_depth_bias_control",
                         ));

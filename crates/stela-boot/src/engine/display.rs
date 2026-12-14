@@ -691,8 +691,14 @@ impl Scanout for GopScanout {
     fn present(&mut self, rows: &[u8]) -> Result<()> {
         // Stela: the GPU read-back's working image is the frame; the CPU's
         // frames composed from the guest's planes are stale on this device.
+        // Only a pending GPU read supplants them: a scanout that exists but
+        // could not start a read (busy service) keeps CPU presentation.
         #[cfg(feature = "nvk")]
-        if self.gpu.is_some() {
+        if self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.pending().is_some())
+        {
             return Ok(());
         }
         let frame = self.mode.width as usize * 4 * self.mode.height as usize;
@@ -975,6 +981,12 @@ impl Scanout for GopScanout {
                 Ok(())
             }
             Some(false) => {
+                // A read that stops completing must not block every later
+                // frame: `start_probe` ages it out and reissues past the
+                // bound, preserving this read's present/probe kind.
+                if let Some(present) = gpu.pending_present() {
+                    let _ = gpu.start_probe(present);
+                }
                 if log {
                     crate::output::arguments(format_args!(
                         "SCANOUT gpu read n={n} serial={serial} pending\n"
@@ -1004,9 +1016,14 @@ impl Scanout for GopScanout {
     ) -> Result<bool> {
         // Stela: the working image the GPU read-back presents is the frame;
         // the CPU's composition from the guest's planes is stale on this
-        // device, so it does not replace it.
+        // device, so it does not replace it while a GPU read is pending.
+        // With none pending (none could start), CPU rows still stage.
         #[cfg(feature = "nvk")]
-        if self.gpu.is_some() {
+        if self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.pending().is_some())
+        {
             return Ok(true);
         }
         // Stela: the panel showed only the cursor while the guest presented

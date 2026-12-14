@@ -1062,12 +1062,17 @@ impl NativeBackend {
         // SAFETY: `physical` came from this instance.
         let exportable = fns.external_semaphore_fd.is_some()
             && unsafe { exportable_timelines(&instance, physical) };
-        let outside = Arc::new(NativeOutside::new(
+        let outside = NativeOutside::new(
             device.clone(),
             exporter.clone(),
             exportable,
             loader.relax,
-        ));
+        );
+        outside.buffer_device_address.store(
+            snapshot.features.buffer_device_address,
+            Ordering::Release,
+        );
+        let outside = Arc::new(outside);
         let mut backend = Self {
             _entry: ManuallyDrop::new(entry),
             instance,
@@ -2623,6 +2628,10 @@ pub(crate) struct NativeOutside {
     import_type: AtomicU32,
     /// Whether semaphores are made exportable, as the backend makes them.
     exportable: bool,
+    /// Whether the device enabled buffer device addresses, as the backend
+    /// snapshot has it: an import retry may drop the DEVICE_ADDRESS flag
+    /// only where no consumer needs addresses.
+    buffer_device_address: AtomicBool,
     users: AtomicU32,
     closed: AtomicBool,
     relax: fn(),
@@ -2670,6 +2679,7 @@ impl NativeOutside {
             exporter,
             import_type: AtomicU32::new(u32::MAX),
             exportable,
+            buffer_device_address: AtomicBool::new(false),
             users: AtomicU32::new(0),
             closed: AtomicBool::new(false),
             relax,
@@ -2709,17 +2719,21 @@ impl NativeOutside {
             Err(error) => {
                 // Some drivers (lavapipe among them) refuse a dma-buf import
                 // that also asks for device addresses. Retry without that
-                // flag before giving up on the whole import.
-                let mut retry = vk::MemoryAllocateInfo::default()
-                    .allocation_size(exported.bytes)
-                    .memory_type_index(index)
-                    .push_next(&mut from_fd);
-                match unsafe { self.device.allocate_memory(&retry, None) } {
-                    Ok(memory) => {
-                        self.import_type.store(index, Ordering::Release);
-                        return Ok(memory);
+                // flag only where no consumer needs device addresses: on a
+                // device with the feature, an unflagged allocation cannot
+                // back an address-requiring buffer, so keep the error.
+                if !self.buffer_device_address.load(Ordering::Acquire) {
+                    let retry = vk::MemoryAllocateInfo::default()
+                        .allocation_size(exported.bytes)
+                        .memory_type_index(index)
+                        .push_next(&mut from_fd);
+                    match unsafe { self.device.allocate_memory(&retry, None) } {
+                        Ok(memory) => {
+                            self.import_type.store(index, Ordering::Release);
+                            return Ok(memory);
+                        }
+                        Err(_) => {}
                     }
-                    Err(_) => {}
                 }
                 self.exporter.close(*exported);
                 self.import_type.store(u32::MAX, Ordering::Release);

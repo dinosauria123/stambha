@@ -149,6 +149,12 @@ impl PlaneChanges {
         self.encoded.push((surface, texture));
     }
 
+    /// Takes the encoded writers so the queue can publish them when the
+    /// submission they ride on completes, not at commit.
+    pub(crate) fn take_encoded(&mut self) -> Vec<(u32, u32)> {
+        core::mem::take(&mut self.encoded)
+    }
+
     /// `surface`'s generation after the passes so far, from `device`'s.
     fn generation(&mut self, surface: u32, device: u64) -> u64 {
         let at = match self
@@ -384,7 +390,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 }
                 self.release_aligned_copies(copies);
                 if let Some((allocation, ..)) = device {
-                    self.allocated -= allocation.allocated;
+                    // `destroy_cpu_copy` debits the allocation at its
+                    // retirement: no manual subtraction here.
                     self.destroy_cpu_copy(allocation);
                 }
                 return Err(error);
@@ -493,6 +500,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let Some(state) = self.resources.extended_planes.remove(&id.0) else {
             return;
         };
+        // A destroyed writer no longer selects anything: a surviving
+        // texture over the surface must not be rejected for a dead writer.
+        self.encoded_writers
+            .retain(|(_, texture)| *texture != id.0);
         if let Some((surface, _)) = state.surface
             && !self
                 .resources
@@ -532,6 +543,21 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     && y + height <= texture.descriptor.height;
                 (fits && self.device_copy_holds_rows(TextureId(id))).then_some(copy)
             })
+    }
+
+    /// Publishes committed encoded writers: each surface's last writer
+    /// becomes the texture that encoded it.
+    pub(in crate::metal::device) fn publish_encoded(&mut self, encoded: Vec<(u32, u32)>) {
+        for (surface, texture) in encoded {
+            match self
+                .encoded_writers
+                .iter_mut()
+                .find(|(known, _)| *known == surface)
+            {
+                Some(slot) => slot.1 = texture,
+                None => self.encoded_writers.push((surface, texture)),
+            }
+        }
     }
 
     /// The texture that last committed an encode of `surface`: its writer
@@ -698,9 +724,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .extended_planes
             .iter()
             .filter(|(_, state)| state.surface.is_some_and(|(id, _)| id == surface))
-            .find_map(|(&id, state)| {
+            .find_map(|(&id, _state)| {
                 let texture = self.resources.textures.get(id).ok()?;
-                let _copy = state.copy?;
                 if let Some(encoded) = self.encoded_writer(surface)
                     && id != encoded
                 {
@@ -921,17 +946,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         } = changes;
         self.note_plane_counts(counts);
         // The committed writers publish here, with the change that
-        // committed them: a discarded recording never reaches this.
-        for (surface, copy) in encoded {
-            match self
-                .encoded_writers
-                .iter_mut()
-                .find(|(known, _)| *known == surface)
-            {
-                Some(slot) => slot.1 = copy,
-                None => self.encoded_writers.push((surface, copy)),
-            }
-        }
+        // committed them: a discarded recording never reaches this. (The
+        // queue takes its submissions' writers out first and publishes
+        // them at flight completion instead.)
+        self.publish_encoded(encoded);
         if states.is_empty() && surfaces.is_empty() && unreported == 0 {
             return;
         }

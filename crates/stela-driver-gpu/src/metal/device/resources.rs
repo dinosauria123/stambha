@@ -935,10 +935,15 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     // call that needs one now must not fail while either
                     // could return: ask the queue and empty the recycle
                     // cache, which costs only recreating a texture, then
-                    // retry as a commit would.
-                    let _ = self.poll();
+                    // retry as a commit would. A lost device stays lost:
+                    // report it rather than retrying into exhaustion.
+                    if self.poll() == Err(Error::DeviceLost) {
+                        return Err(Error::DeviceLost);
+                    }
                     let _ = self.trim_recycled(0, 0);
-                    let _ = self.poll();
+                    if self.poll() == Err(Error::DeviceLost) {
+                        return Err(Error::DeviceLost);
+                    }
                     allocated = self.descriptors.allocate_run(HeapArray::SampledImages, run);
                 }
                 match allocated {
@@ -982,10 +987,17 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // kept for reuse hold theirs too. Poll, empty the recycle cache
             // (which costs only recreating a texture), poll again, and retry
             // instead of refusing a texture the next commit would have
-            // allowed.
-            let _ = self.poll();
+            // allowed. A lost device stays lost (and the sampled run
+            // already written is unwound) rather than reporting exhaustion.
+            if self.poll() == Err(Error::DeviceLost) {
+                self.fail_run(HeapArray::SampledImages, sampled, sampled_run, sampled_run);
+                return Err(Error::DeviceLost);
+            }
             let _ = self.trim_recycled(0, 0);
-            let _ = self.poll();
+            if self.poll() == Err(Error::DeviceLost) {
+                self.fail_run(HeapArray::SampledImages, sampled, sampled_run, sampled_run);
+                return Err(Error::DeviceLost);
+            }
             first = self.descriptors.allocate_run(HeapArray::StorageImages, levels);
         }
         let first = match first {
@@ -1149,12 +1161,33 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             let read = if usage.is_empty()
                 || usage.contains(crate::metal::abi::TextureUsage::SHADER_READ)
             {
-                self.descriptor(Descriptor::UniformTexelBuffer(view))?
+                match self.descriptor(Descriptor::UniformTexelBuffer(view)) {
+                    Ok(index) => index,
+                    Err(error) => {
+                        self.backend.destroy(Object::BufferView(view));
+                        return Err(error);
+                    }
+                }
             } else {
                 super::super::binding::NULL_DESCRIPTOR
             };
             let write = if usage.contains(crate::metal::abi::TextureUsage::SHADER_WRITE) {
-                self.descriptor(Descriptor::StorageTexelBuffer(view))?
+                match self.descriptor(Descriptor::StorageTexelBuffer(view)) {
+                    Ok(index) => index,
+                    Err(error) => {
+                        // Null the written read slot before its view goes.
+                        if read != super::super::binding::NULL_DESCRIPTOR {
+                            self.fail_run(
+                                HeapArray::UniformTexelBuffers,
+                                read,
+                                1,
+                                1,
+                            );
+                        }
+                        self.backend.destroy(Object::BufferView(view));
+                        return Err(error);
+                    }
+                }
             } else {
                 super::super::binding::NULL_DESCRIPTOR
             };
@@ -2576,12 +2609,34 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         let float = self.backend.create_sampler(&plan.float)?;
         let mut samplers = alloc::vec![float];
-        let float_index = self.descriptor(Descriptor::Sampler(float))?;
+        let float_index = match self.descriptor(Descriptor::Sampler(float)) {
+            Ok(index) => index,
+            Err(error) => {
+                self.backend.destroy(Object::Sampler(float));
+                return Err(error);
+            }
+        };
         let integer_index = match plan.integer {
             Some(info) => {
-                let integer = self.backend.create_sampler(&info)?;
+                let integer = match self.backend.create_sampler(&info) {
+                    Ok(sampler) => sampler,
+                    Err(error) => {
+                        self.release_descriptor(HeapArray::Samplers, float_index);
+                        self.backend.destroy(Object::Sampler(float));
+                        return Err(error);
+                    }
+                };
                 samplers.push(integer);
-                self.descriptor(Descriptor::Sampler(integer))?
+                match self.descriptor(Descriptor::Sampler(integer)) {
+                    Ok(index) => index,
+                    Err(error) => {
+                        self.release_descriptor(HeapArray::Samplers, float_index);
+                        for sampler in samplers {
+                            self.backend.destroy(Object::Sampler(sampler));
+                        }
+                        return Err(error);
+                    }
+                }
             }
             None => float_index,
         };

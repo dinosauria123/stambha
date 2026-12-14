@@ -30,8 +30,8 @@ use super::pass_times::{
     SpanWork, TargetInfo,
 };
 use super::{
-    BufferId, ComputePipelineId, CounterBufferId, Device, EventId, RenderPipelineId, Slab,
-    TextureId,
+    BufferId, ComputePipelineId, CounterBufferId, Device, EventId, HeapArray, RenderPipelineId,
+    Slab, TextureId,
 };
 use crate::metal::{
     abi::{
@@ -163,6 +163,10 @@ struct InFlight {
     /// Every value its submissions signal, completion's included: the
     /// driver names a submission it refused by one of them.
     named: Vec<(Semaphore, u64)>,
+    /// The extended-plane writers this submission's encodes publish when
+    /// it completes: taken from its plane changes at commit, so a held or
+    /// refused submission never displaces the current writer early.
+    encoded: Vec<(u32, u32)>,
 }
 
 /// Where a committed command buffer's completion shows.
@@ -596,6 +600,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let mut commands = CommandBuffer::new(DynamicFeatures::new(&self.capabilities));
         commands.unused_attachments =
             self.backend.physical_device().features.dynamic_rendering_unused_attachments;
+        commands.set_require_bound(self.capabilities.architecture == "HASWELL");
         commands
     }
 
@@ -1140,6 +1145,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         };
         let start = self.timing.since(Phase::CommitUpload, start);
         self.submitted = serial;
+        let mut planes = planes;
+        let encoded = planes.take_encoded();
         self.apply_plane_changes(planes);
         self.queue.in_flight.push_back(InFlight {
             serial,
@@ -1159,6 +1166,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             signals: Vec::new(),
             named: Vec::new(),
             refused: false,
+            encoded,
         });
         if held.as_mut_slice().iter().any(|held| {
             held.segments
@@ -2423,6 +2431,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             && completed <= self.completed
             && !self.destruction_left
             && self.deferred.is_empty()
+            && self.pending_nulls.is_empty()
+            && HeapArray::ALL
+                .iter()
+                .all(|&array| self.descriptors.retiring(array) == 0)
         {
             return Ok(());
         }
@@ -2547,6 +2559,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 self.retire_query_pool(pool, QueryType::Timestamp, marks.queries);
             }
             self.queue.chunks.give(flight.chunks, self.submitted);
+            // Its encodes are the display's writers only now that the
+            // submission completed: held or refused flights publish
+            // nothing (a refused flight's segments never ran).
+            if !flight.refused {
+                self.publish_encoded(flight.encoded);
+            }
             retired += 1;
             for (query_type, pool) in flight.pools {
                 self.retire_query_pool(pool, query_type, POOL_QUERIES);
@@ -2561,8 +2579,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.completed = self.completed.max(completed);
         // Freed descriptors are nulled before anything below destroys
         // their views or frees their slots for reuse: recorded work that
-        // may still read them has finished retiring above.
-        self.flush_pending_nulls()?;
+        // may still read them has finished retiring above. A failed null
+        // keeps its runs queued (and out of reuse below) without blocking
+        // unrelated retirement; the error surfaces at the end.
+        let nulls = self.flush_pending_nulls();
         // Each release waits only for the command buffers that may read it
         // (`pins`), and whole memory for any that went to the GPU before it
         // too: another connection's held work does not keep it.
@@ -2592,10 +2612,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         self.deferred = kept;
         self.peak_pinned = self.peak_pinned.max(pinned);
-        self.descriptors
-            .retire_with(|release| !self.queue.reads(release));
+        // Runs whose nulls failed stay out of the free list this pass.
+        if nulls.is_ok() {
+            self.descriptors
+                .retire_with(|release| !self.queue.reads(release));
+        }
         self.execution_sets.retire(self.freeable());
-        outcome
+        outcome.and(nulls)
     }
 
     /// Reads the GPU's clock against the platform's when a reading is due

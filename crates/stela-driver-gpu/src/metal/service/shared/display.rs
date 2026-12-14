@@ -147,13 +147,21 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     /// Starts a read of `surface`'s working image, as the GPU rendered it,
     /// into host-cached memory by the read-back path a managed texture's
     /// `getBytes` takes, and answers it with the color plane's bytes per row
-    /// and the surface's height.
+    /// and the surface's height. The generation is read in the same turn
+    /// that starts the read: completion and release must name the device
+    /// that made it, not whatever device is current when they are asked.
     pub fn begin_display_read_back(
         &self,
         key: u64,
         surface: u32,
-    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
-        self.in_turn(|service| service.device().begin_display_read_back(key, surface))?
+    ) -> Result<(u64, (ReadBack, u32, u32, u32, u32))> {
+        self.in_turn(|service| {
+            let epoch = self.read_backs.generation.current();
+            service
+                .device()
+                .begin_display_read_back(key, surface)
+                .map(|read| (epoch, read))
+        })?
     }
 
     /// [`Self::begin_display_read_back`] for texture `texture` over the
@@ -163,11 +171,13 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         key: u64,
         surface: u32,
         texture: u32,
-    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
+    ) -> Result<(u64, (ReadBack, u32, u32, u32, u32))> {
         self.in_turn(|service| {
+            let epoch = self.read_backs.generation.current();
             service
                 .device()
                 .begin_display_read_back_of(key, surface, texture)
+                .map(|read| (epoch, read))
         })?
     }
 
@@ -177,8 +187,14 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         &self,
         key: u64,
         surface: u32,
-    ) -> Result<(ReadBack, u32, u32)> {
-        self.in_turn(|service| service.device().begin_display_planes_read_back(key, surface))?
+    ) -> Result<(u64, (ReadBack, u32, u32))> {
+        self.in_turn(|service| {
+            let epoch = self.read_backs.generation.current();
+            service
+                .device()
+                .begin_display_planes_read_back(key, surface)
+                .map(|read| (epoch, read))
+        })?
     }
 
     /// Whether display read-back `read_back` of the device of generation

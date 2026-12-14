@@ -411,6 +411,11 @@ struct Bindings {
     tables: [Table; 4],
     constants: PushConstants,
     pushed: Option<PushConstants>,
+    /// Refuse draws whose functions read unbound textures/samplers: needed
+    /// only on backends whose JIT-generated code faults the host engine
+    /// through a null table (Haswell); elsewhere null descriptors are
+    /// handled and an unaccessed optional binding must not refuse the draw.
+    require_bound: bool,
 }
 
 /// Why a draw is refused when a buffer one of its functions accesses is
@@ -450,6 +455,9 @@ impl Bindings {
     /// JIT-generated code can dereference through a null table and fault the
     /// host engine; skipping the draw keeps the engine alive.
     fn require_resources_of(&self, slot: Slot, interface: &Interface) -> Result<()> {
+        if !self.require_bound {
+            return Ok(());
+        }
         let table = &self.tables[slot.index()].slots;
         let null = super::binding::ResourceId::NULL;
         if interface
@@ -852,6 +860,12 @@ impl CommandBuffer {
             seeds: Vec::new(),
             unused_attachments: true,
         }
+    }
+
+    /// Sets whether draws whose functions read unbound textures or samplers
+    /// are refused (see `Bindings::require_bound`).
+    pub(crate) fn set_require_bound(&mut self, require: bool) {
+        self.bindings.require_bound = require;
     }
 
     /// Brackets the finished commands: `lead` runs first, after the

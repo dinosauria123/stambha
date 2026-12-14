@@ -148,13 +148,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// the memory was imported but no buffer could be placed on it.
     pub fn import_scanout(&mut self, fd: i32, bytes: u64) -> Result<ScanoutBuffer> {
         self.ensure_admission()?;
-        let memory = self.backend.import_dma_buf(fd, bytes)?;
-        self.book_memory(memory, bytes, || format!("scanout buffer of {bytes} bytes"));
-        let (buffer, imported_address) = self.addressed(memory, bytes)?;
         // The compose kernel writes a buffer of the device's own memory, and
         // the copy engine moves those rows into the imported buffer. Without
         // the memory to spare, compositions write the import directly, which
-        // some drivers drop.
+        // some drivers drop. Try that allocation before importing: once the
+        // import succeeds the driver owns `fd`, so no later failure may
+        // hand it back to a caller that closes it.
         let info = BufferInfo {
             size: bytes,
             usage: ADDRESSED
@@ -167,24 +166,39 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             preferred: MemoryProperties::EMPTY,
             mapped: false,
         };
-        let (address, native) = match self.make_buffer(&info, request) {
+        let native_allocation = match self.make_buffer(&info, request) {
             Ok(allocation) => {
                 self.allocated += allocation.allocated;
-                (
-                    allocation.address,
-                    Some((allocation.memory, allocation.buffer, allocation.allocated)),
-                )
+                Some(allocation)
             }
             Err(Error::OutOfMemory) => {
                 // The fallback consumes this attempt's refusal: it must not
                 // ride along to a later operation's refusal line.
                 self.clear_allocation_refusal();
-                (imported_address, None)
+                None
             }
+            Err(error) => return Err(error),
+        };
+        let memory = match self.backend.import_dma_buf(fd, bytes) {
+            Ok(memory) => memory,
             Err(error) => {
-                self.release_imported(Imported { memory, buffer });
+                if let Some(allocation) = native_allocation {
+                    self.release_for(Scope::DEVICE, |device| {
+                        device.defer(Object::Buffer(allocation.buffer));
+                        device.release_memory(allocation.memory, allocation.allocated);
+                    });
+                }
                 return Err(error);
             }
+        };
+        self.book_memory(memory, bytes, || format!("scanout buffer of {bytes} bytes"));
+        let (buffer, imported_address) = self.addressed(memory, bytes)?;
+        let (address, native) = match native_allocation {
+            Some(allocation) => (
+                allocation.address,
+                Some((allocation.memory, allocation.buffer, allocation.allocated)),
+            ),
+            None => (imported_address, None),
         };
         Ok(ScanoutBuffer {
             memory,

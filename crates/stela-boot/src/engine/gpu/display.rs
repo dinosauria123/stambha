@@ -52,7 +52,6 @@ pub(in crate::engine) use composition::set_hybrid as set_hybrid_scanout;
 /// framebuffer.
 pub(in crate::engine) struct GpuScanout {
     service: &'static Arc<super::gate::Shared>,
-    epoch: u64,
     pending: Option<DisplayRead>,
     /// The two-plane IOSurfaces the last frame's layers named, whose working
     /// images later probes read.
@@ -90,6 +89,10 @@ pub(in crate::engine) struct DisplayRead {
     /// texels.
     pub(in crate::engine) codes: bool,
     pub(in crate::engine) present: bool,
+    /// The service generation of the device that made this read, captured
+    /// in the turn that started it: completion and release name it, so a
+    /// replacement device's reads are checked against their own device.
+    pub(in crate::engine) generation: u64,
 }
 
 impl GpuScanout {
@@ -106,7 +109,7 @@ impl GpuScanout {
     pub(in crate::engine) fn completed(&self) -> Option<bool> {
         self.pending.as_ref().and_then(|read| {
             self.service
-                .display_read_back_complete(self.epoch, &read.read_back)
+                .display_read_back_complete(read.generation, &read.read_back)
         })
     }
 
@@ -115,10 +118,15 @@ impl GpuScanout {
         self.pending.take()
     }
 
+    /// Whether the pending read, if any, presents its rows when it completes.
+    pub(in crate::engine) fn pending_present(&self) -> Option<bool> {
+        self.pending.as_ref().map(|read| read.present)
+    }
+
     /// Frees `read`'s staging memory once nothing reads it.
     pub(in crate::engine) fn release(&self, read: DisplayRead) {
         self.service
-            .release_display_read_back(self.epoch, read.read_back);
+            .release_display_read_back(read.generation, read.read_back);
     }
 
     /// Whether a probe can start now: none is pending and a two-plane
@@ -149,7 +157,7 @@ impl GpuScanout {
             self.pending_age = 0;
             if let Some(read) = self.pending.take() {
                 let service = self.service.clone();
-                let epoch = self.epoch;
+                let epoch = read.generation;
                 service.release_display_read_back(epoch, read.read_back);
             }
         }
@@ -168,14 +176,22 @@ impl GpuScanout {
             let at = self.next_surface % self.surfaces.len();
             self.next_surface = self.next_surface.wrapping_add(1);
             let surface = self.surfaces[at];
-            let candidates: Vec<u32> = match self.service.display_image_info(surface) {
-                Ok(Some(info)) => info
-                    .surface_textures
-                    .iter()
-                    .filter(|texture| texture.working != 0)
-                    .map(|texture| texture.id)
-                    .collect(),
-                _ => Vec::new(),
+            // A presenting probe takes the surface's current writer through
+            // the default (writer-checked) path; the by-ID rotation is for
+            // diagnostic probes that only report, never present an older
+            // texture's frame over the current writer's.
+            let candidates: Vec<u32> = if present {
+                Vec::new()
+            } else {
+                match self.service.display_image_info(surface) {
+                    Ok(Some(info)) => info
+                        .surface_textures
+                        .iter()
+                        .filter(|texture| texture.working != 0)
+                        .map(|texture| texture.id)
+                        .collect(),
+                    _ => Vec::new(),
+                }
             };
             let chosen = if candidates.is_empty() {
                 None
@@ -199,7 +215,7 @@ impl GpuScanout {
                 None => self.service.begin_display_read_back(0, surface),
             };
             match started {
-                Ok((read_back, bytes_per_row, height, texel, texture)) => {
+                Ok((generation, (read_back, bytes_per_row, height, texel, texture))) => {
                     self.pending = Some(DisplayRead {
                         read_back,
                         bytes_per_row,
@@ -209,6 +225,7 @@ impl GpuScanout {
                         texture,
                         codes: false,
                         present,
+                        generation,
                     });
                     self.pending_age = 0;
                     return Ok(());
@@ -227,7 +244,7 @@ impl GpuScanout {
                     }
                     // The device copy holds the codes the encode wrote; on
                     // this GPU the guest planes the CPU can reach stay zero.
-                    if let Ok((read_back, bytes_per_row, height)) =
+                    if let Ok((generation, (read_back, bytes_per_row, height))) =
                         self.service.begin_display_planes_read_back(0, surface)
                     {
                         self.pending = Some(DisplayRead {
@@ -239,6 +256,7 @@ impl GpuScanout {
                             texture: 0,
                             codes: true,
                             present,
+                            generation,
                         });
                         self.pending_age = 0;
                         return Ok(());
@@ -314,7 +332,6 @@ pub(in crate::engine) fn compose_framebuffer(
         }
         *state = Some(GpuScanout {
             service,
-            epoch: service.generation(),
             pending: None,
             surfaces: surfaces.clone(),
             next_surface: 0,
@@ -571,14 +588,17 @@ impl Scanout for KmsScanout {
     fn flush(&mut self) -> Result<()> {
         if let Some((name, display)) = &mut self.display {
             self.composition.flush(name, display, self.tsc_hz);
+            // A boot-CPU flush consumes the deferred retime/wake whether
+            // applying it succeeds or is refused: never leave its
+            // notification for an unrelated later flush.
+            let deferred_applied = self.retime_pending && on_boot_cpu();
+            if deferred_applied {
+                self.retime_pending = false;
+            }
             let flushed = display.flush();
             finish_present(display, flushed)?;
-            if self.retime_pending && on_boot_cpu() {
-                self.retime_pending = false;
-                if self.panel.lit() {
-                    // The deferred mode set just applied on this CPU.
-                    request_relight();
-                }
+            if deferred_applied && self.panel.lit() {
+                request_relight();
             }
         }
         self.follow_lid();
@@ -613,8 +633,13 @@ impl Scanout for KmsScanout {
                 error = format!("{error:?}")
             )
         })?;
-        if lit {
+        if lit && on_boot_cpu() {
             request_relight();
+        } else if lit {
+            // The power-on applies only at a later boot-CPU flush, which
+            // may itself mode-set and blank the PWM: queue the restore
+            // for that flush (as a deferred retime does), not now.
+            self.retime_pending = true;
         } else {
             cancel_relight();
         }
