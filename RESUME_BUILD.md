@@ -2055,8 +2055,9 @@ cargo xtask dist
 - **`CLANG`/`CXX`を設定しない**: 現在のGPUツールチェーン指紋は
   `/usr/bin/clang`。変更すると`target/gpu`が削除され、LLVMのフルビルド
   （約1.5時間）が再実行されます。
-- **`cargo xtask gpu fetch --force`を実行しない**: Mesaのhasvkコミットと
-  パッチシリーズが破棄されます。
+- **`cargo xtask gpu fetch --force`を実行しない**: submoduleをリセットして
+  `third_party/patches/mesa` を再適用します。export済みのパッチは復元されますが、
+  exportしていないコミットや作業ツリーの編集は失われます。
 - `third_party/patches/mesa/`と`third_party/mesa`は作業ツリー上で変更あり
   （export済み）。`git checkout -- third_party/patches`や`git clean`で
   消さないでください。
