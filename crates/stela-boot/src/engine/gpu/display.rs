@@ -1017,9 +1017,12 @@ impl KmsScanout {
                         self.refresh_millihertz = display.refresh_millihertz();
                     }
                     // The guest may have asked its display on before this
-                    // scanout took one; a display taken now starts as the
-                    // panel power says, and its mode set may have left the
-                    // backlight off.
+                    // scanout took one; apply the live lid request with this
+                    // display's ports before reading the panel, so a panel
+                    // attaching under a closed lid does not queue a restore.
+                    let _ = self
+                        .panel
+                        .lid(crate::engine::lid::dark(), panels_only(&display));
                     let lit = self.panel.lit();
                     if let Err(error) = display.set_power(lit) {
                         output::arguments(format_args!(
@@ -1205,9 +1208,35 @@ pub(crate) fn relight_panel(cancels: u64) {
                 )),
             }
         }
-        Err(error) => output::arguments(format_args!(
-            "GPU panel backlight: query refused ({error})\n"
-        )),
+        Err(error) => {
+            output::arguments(format_args!(
+                "GPU panel backlight: query refused ({error})\n"
+            ));
+            // A posted query can be withdrawn or time out; that is not a
+            // permanent refusal. Keep the restore pending with its own
+            // generation unless a display-off or a newer request replaced it,
+            // so the next pump tries again.
+            relight_retry(cancels);
+        }
+    }
+}
+
+/// Re-arms the pending bit with `generation` if display-off has not advanced
+/// it, so a temporary backlight-query failure keeps the restore.
+fn relight_retry(generation: u64) {
+    let mut current = RELIGHT.load(Ordering::Acquire);
+    loop {
+        if current & !RELIGHT_PENDING != generation {
+            return;
+        }
+        let next = current | RELIGHT_PENDING;
+        if RELIGHT
+            .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return;
+        }
+        current = RELIGHT.load(Ordering::Acquire);
     }
 }
 

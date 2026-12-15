@@ -2636,10 +2636,20 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     Ok(sampler) => sampler,
                     Err(error) => {
                         // Restore the live null sampler in the written slot
-                        // before destroying the float sampler it names.
-                        let _ = self.null_descriptor(HeapArray::Samplers, float_index);
+                        // before destroying the float sampler it names. A
+                        // failed restore leaves the slot naming it: keep it
+                        // for the deferred release that destroys it after
+                        // the null lands.
+                        let restored =
+                            self.null_descriptor(HeapArray::Samplers, float_index);
                         self.release_descriptor(HeapArray::Samplers, float_index);
-                        self.backend.destroy(Object::Sampler(float));
+                        if restored.is_ok() {
+                            self.backend.destroy(Object::Sampler(float));
+                        } else {
+                            let release = self.release_now();
+                            self.deferred_samplers
+                                .push_back((release, alloc::vec![float]));
+                        }
                         return Err(error);
                     }
                 };
@@ -2647,10 +2657,15 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 match self.descriptor(Descriptor::Sampler(integer)) {
                     Ok(index) => index,
                     Err(error) => {
-                        let _ = self.null_descriptor(HeapArray::Samplers, float_index);
+                        let restored = self.null_descriptor(HeapArray::Samplers, float_index);
                         self.release_descriptor(HeapArray::Samplers, float_index);
-                        for sampler in samplers {
-                            self.backend.destroy(Object::Sampler(sampler));
+                        if restored.is_ok() {
+                            for sampler in samplers {
+                                self.backend.destroy(Object::Sampler(sampler));
+                            }
+                        } else {
+                            let release = self.release_now();
+                            self.deferred_samplers.push_back((release, samplers));
                         }
                         return Err(error);
                     }
