@@ -6209,7 +6209,18 @@ pub(super) fn slice(ticks: u64) -> u64 {
                 recheck.min(longest)
             }
         }
-        None => gpu.next.load(Ordering::Relaxed),
+        None => {
+            let next = gpu.next.load(Ordering::Relaxed);
+            // A delayed temporary backlight retry wakes the pump at its
+            // deadline, not only at unrelated Linux work.
+            #[cfg(feature = "nvk")]
+            match display::relight_wake_at() {
+                Some(retry) => next.min(retry),
+                None => next,
+            }
+            #[cfg(not(feature = "nvk"))]
+            next
+        }
     };
     let left = end.saturating_sub(now);
     let left = u128::from(left) * u128::from(host::COUNTER_HZ) / u128::from(gpu.tsc_hz.max(1));

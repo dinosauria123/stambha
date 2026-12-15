@@ -366,19 +366,23 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// the same one `getBytes` takes for a texture, which does not hang on a
     /// device without buffer device addresses, and the CPU converts its
     /// texels to BGRA once it completes. Answers the read, the row's bytes,
-    /// the image's height, the bytes of one of its texels and its texture.
+    /// the image's height, the bytes of one of its texels, its texture and
+    /// whether the writer stores sRGB-encoded display levels (the working
+    /// image holds linear values, which the decode encodes like the plane).
     pub fn begin_display_read_back(
         &mut self,
         key: u64,
         surface: u32,
-    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
+    ) -> Result<(ReadBack, u32, u32, u32, u32, bool)> {
         let (texture, _, working_format, image, descriptor, _base_layer, layers, extent) = self
             .display_image(surface)
             .ok_or(Error::Unsupported("the surface keeps no working image"))?;
+        let srgb = descriptor.pixel_format.describe().srgb;
         self.begin_working_read_back(
             key,
             texture,
             working_format,
+            srgb,
             image,
             descriptor,
             layers,
@@ -393,14 +397,16 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         key: u64,
         surface: u32,
         texture: u32,
-    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
+    ) -> Result<(ReadBack, u32, u32, u32, u32, bool)> {
         let (texture, _, working_format, image, descriptor, _base_layer, layers, extent) = self
             .display_image_of(surface, texture)
             .ok_or(Error::Unsupported("the texture keeps no working image"))?;
+        let srgb = descriptor.pixel_format.describe().srgb;
         self.begin_working_read_back(
             key,
             texture,
             working_format,
+            srgb,
             image,
             descriptor,
             layers,
@@ -408,16 +414,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn begin_working_read_back(
         &mut self,
         key: u64,
         texture: u32,
         working_format: Option<crate::metal::vulkan::Format>,
+        srgb: bool,
         image: Image,
         mut descriptor: TextureDescriptor,
         layers: u32,
         extent: [u32; 2],
-    ) -> Result<(ReadBack, u32, u32, u32, u32)> {
+    ) -> Result<(ReadBack, u32, u32, u32, u32, bool)> {
         self.ensure_admission()?;
         let [width, height] = extent;
         // The working image holds its texels in the format it was made with,
@@ -460,6 +468,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             height,
             texel as u32,
             texture,
+            srgb,
         ))
     }
 

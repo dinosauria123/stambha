@@ -400,18 +400,107 @@ fn half_to_f32(lo: u8, hi: u8) -> f32 {    let half = u16::from_le_bytes([lo, hi
     f32::from_bits(bits)
 }
 
+/// `ln` of a positive value, for building [`SRGB_LEVELS`] at compile time.
+#[cfg(feature = "nvk")]
+const fn srgb_ln(x: f64) -> f64 {
+    let mut m = x;
+    let mut e = 0.0;
+    while m >= core::f64::consts::SQRT_2 {
+        m /= 2.0;
+        e += 1.0;
+    }
+    while m < core::f64::consts::FRAC_1_SQRT_2 {
+        m *= 2.0;
+        e -= 1.0;
+    }
+    let s = (m - 1.0) / (m + 1.0);
+    let s2 = s * s;
+    let mut term = s;
+    let mut sum = 0.0;
+    let mut k = 1.0;
+    while k < 60.0 {
+        sum += term / k;
+        term *= s2;
+        k += 2.0;
+    }
+    2.0 * sum + e * core::f64::consts::LN_2
+}
+
+/// `e^x` for [`SRGB_LEVELS`]'s small arguments.
+#[cfg(feature = "nvk")]
+const fn srgb_exp(x: f64) -> f64 {
+    let y = x / 256.0;
+    let mut term = 1.0;
+    let mut sum = 1.0;
+    let mut k = 1.0;
+    while k < 20.0 {
+        term *= y / k;
+        sum += term;
+        k += 1.0;
+    }
+    let mut squarings = 0;
+    while squarings < 8 {
+        sum *= sum;
+        squarings += 1;
+    }
+    sum
+}
+
+/// The linear value of an sRGB-encoded value.
+#[cfg(feature = "nvk")]
+const fn srgb_linear(encoded: f64) -> f64 {
+    if encoded <= 0.04045 {
+        encoded / 12.92
+    } else {
+        srgb_exp(2.4 * srgb_ln((encoded + 0.055) / 1.055))
+    }
+}
+
+/// Linear values at which an sRGB XR10 plane code's display level starts
+/// the next level: the 10-bit code rounds to the nearest even code, whose
+/// 8-bit display level changes at encoded `(level + 0.25) / 255`.
+#[cfg(feature = "nvk")]
+static SRGB_LEVELS: [f32; 255] = {
+    let mut levels = [0.0f32; 255];
+    let mut level = 0;
+    while level < 255 {
+        levels[level] = srgb_linear((level as f64 + 0.25) / 255.0) as f32;
+        level += 1;
+    }
+    levels
+};
+
+/// The display level of a linear color value for a surface written through
+/// an sRGB XR10 view: the plane holds the sRGB-encoded code, so encode the
+/// linear working-image value before mapping it to eight bits.
+#[cfg(feature = "nvk")]
+fn srgb_level(value: f32) -> u8 {
+    if !(value > 0.0) {
+        return 0;
+    }
+    if value >= 1.0 {
+        return 255;
+    }
+    SRGB_LEVELS.partition_point(|&threshold| threshold < value) as u8
+}
+
 /// One channel of a working image's texel as a display level: the texel is
 /// RGBA half floats when `texel` is eight bytes and RGBA full floats when
-/// sixteen.
+/// sixteen. Color channels of a writer through an sRGB XR10 view are linear
+/// values and take the sRGB encode the plane's codes hold.
 #[cfg(feature = "nvk")]
-fn texel_channel(texel: usize, source: &[u8], at: usize, channel: usize) -> u8 {
+fn texel_channel(texel: usize, source: &[u8], at: usize, channel: usize, srgb: bool) -> u8 {
     let base = at + channel * (texel / 4);
     let value = if texel == 16 {
         f32::from_le_bytes(source[base..base + 4].try_into().expect("4 bytes"))
     } else {
         half_to_f32(source[base], source[base + 1])
     };
-    (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    if srgb && channel < 3 {
+        srgb_level(value)
+    } else {
+        (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+    }
 }
 
 /// Print one display-log entry: what the guest sent the DCP model. Each
@@ -883,6 +972,7 @@ impl Scanout for GopScanout {
                 let surface = read.surface;
                 let texture = read.texture;
                 let codes = read.codes;
+                let srgb = read.srgb && !codes;
                 gpu.note_completed(read.generation);
                 if !codes && bpr < width * texel {
                     gpu.release(read);
@@ -929,9 +1019,9 @@ impl Scanout for GopScanout {
                                             x,
                                             y,
                                             [
-                                                texel_channel(texel, source, at, 2),
-                                                texel_channel(texel, source, at, 1),
-                                                texel_channel(texel, source, at, 0),
+                                                texel_channel(texel, source, at, 2, srgb),
+                                                texel_channel(texel, source, at, 1, srgb),
+                                                texel_channel(texel, source, at, 0, srgb),
                                                 255,
                                             ],
                                         ));
@@ -1011,7 +1101,7 @@ impl Scanout for GopScanout {
                                         row[..row_bytes].chunks_exact_mut(4).enumerate()
                                     {
                                         let at = x * texel;
-                                        let alpha = texel_channel(texel, source, at, 3);
+                                        let alpha = texel_channel(texel, source, at, 3, srgb);
                                         let over_black = |channel: u8| {
                                             if straight {
                                                 ((u16::from(channel) * u16::from(alpha) + 127)
@@ -1020,9 +1110,12 @@ impl Scanout for GopScanout {
                                                 channel
                                             }
                                         };
-                                        pixel[0] = over_black(texel_channel(texel, source, at, 2));
-                                        pixel[1] = over_black(texel_channel(texel, source, at, 1));
-                                        pixel[2] = over_black(texel_channel(texel, source, at, 0));
+                                        pixel[0] =
+                                            over_black(texel_channel(texel, source, at, 2, srgb));
+                                        pixel[1] =
+                                            over_black(texel_channel(texel, source, at, 1, srgb));
+                                        pixel[2] =
+                                            over_black(texel_channel(texel, source, at, 0, srgb));
                                         pixel[3] = 255;
                                     }
                                 }

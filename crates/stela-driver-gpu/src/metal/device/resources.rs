@@ -67,6 +67,14 @@ const RECYCLED_BYTES: u64 = 256 << 20;
 pub(super) const RECYCLED_TEXTURES: usize = 128;
 const RECYCLED_TEXTURE_BYTES: u64 = 64 << 20;
 
+/// Whether an attachment storage binding came from the descriptor heap,
+/// or the heap has no slot for it (a capacity answer, not a backend
+/// allocation failure).
+pub(crate) enum AttachmentStorage {
+    Bound(ResourceId),
+    DescriptorsExhausted,
+}
+
 /// A destroyed private texture kept whole, with its image, memory, views and
 /// descriptors, for the next `newTexture` of an equal descriptor once the
 /// work submitted before its destruction completes.
@@ -1527,14 +1535,24 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// The `gpuResourceID`-shaped identifier through which framebuffer
     /// reads access a pass's color attachment: a storage view of the raw
     /// texels of its attached level and layers, created on first use and
-    /// kept with the texture.
-    pub fn attachment_storage(
+    /// kept with the texture. Descriptor-heap exhaustion is reported as
+    /// [`AttachmentStorage::DescriptorsExhausted`]; backend allocation
+    /// failures propagate as their errors.
+    pub(crate) fn attachment_storage_for_pass(
         &mut self,
         id: TextureId,
         view: AttachmentView<()>,
-    ) -> Result<ResourceId> {
+    ) -> Result<AttachmentStorage> {
         if self.has_extended_planes(id) {
-            return Ok(self.extended_working(id, view)?.id);
+            if let Some(copy) = self.existing_working(id, view) {
+                return Ok(AttachmentStorage::Bound(copy.id));
+            }
+            if !self.descriptors.has_space(HeapArray::StorageImages, 1) {
+                return Ok(AttachmentStorage::DescriptorsExhausted);
+            }
+            return Ok(AttachmentStorage::Bound(
+                self.extended_working(id, view)?.id,
+            ));
         }
         let texture = self.resources.textures.get(id.0)?;
         if let Some(&(_, _, descriptor)) = texture
@@ -1542,7 +1560,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .iter()
             .find(|(key, ..)| *key == view)
         {
-            return Ok(ResourceId::texture(NULL_DESCRIPTOR, descriptor, 1));
+            return Ok(AttachmentStorage::Bound(ResourceId::texture(
+                NULL_DESCRIPTOR,
+                descriptor,
+                1,
+            )));
         }
         let image = texture
             .image
@@ -1557,8 +1579,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             usage: crate::metal::vulkan::ImageUsage::STORAGE,
             min_lod: 0.0,
         };
+        let needed = if texture.second_plane.is_some() { 2 } else { 1 };
+        if !self.descriptors.has_space(HeapArray::StorageImages, needed) {
+            return Ok(AttachmentStorage::DescriptorsExhausted);
+        }
         if let Some(second) = texture.second_plane {
-            return self.two_plane_storage(
+            return Ok(AttachmentStorage::Bound(self.two_plane_storage(
                 id,
                 view,
                 [image, second],
@@ -1573,7 +1599,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                             .ok_or(Error::Invalid("a second plane has raw texels"))?,
                     ),
                 ],
-            );
+            )?));
         }
         let created = self.backend.create_image_view(image, &info(format))?;
         let descriptor = match self.descriptor(Descriptor::StorageImage(created)) {
@@ -1588,7 +1614,24 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .get_mut(id.0)?
             .attachment_storage
             .push((view, created, descriptor));
-        Ok(ResourceId::texture(NULL_DESCRIPTOR, descriptor, 1))
+        Ok(AttachmentStorage::Bound(ResourceId::texture(
+            NULL_DESCRIPTOR,
+            descriptor,
+            1,
+        )))
+    }
+
+    /// [`Self::attachment_storage_for_pass`] with descriptor exhaustion
+    /// reported as [`Error::OutOfMemory`].
+    pub fn attachment_storage(
+        &mut self,
+        id: TextureId,
+        view: AttachmentView<()>,
+    ) -> Result<ResourceId> {
+        match self.attachment_storage_for_pass(id, view)? {
+            AttachmentStorage::Bound(id) => Ok(id),
+            AttachmentStorage::DescriptorsExhausted => Err(Error::OutOfMemory),
+        }
     }
 
     /// [`Self::attachment_storage`] of a two-plane texture: storage views
@@ -2769,7 +2812,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let _ = self.flush_pending_nulls();
         if !sampler.samplers.is_empty() {
             let release = self.release_now();
-            if self.pending_nulls.iter().any(|(held, ..)| held == &release) {
+            if self.lost || self.pending_nulls.iter().any(|(held, ..)| held == &release) {
                 self.deferred_samplers.push_back((release, sampler.samplers));
             } else {
                 for sampler in sampler.samplers {

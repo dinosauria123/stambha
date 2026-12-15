@@ -164,7 +164,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         &self,
         key: u64,
         surface: u32,
-    ) -> Result<(u64, (ReadBack, u32, u32, u32, u32))> {
+    ) -> Result<(u64, (ReadBack, u32, u32, u32, u32, bool))> {
         self.in_turn(|service| {
             let epoch = self.read_backs.generation.current();
             service
@@ -181,7 +181,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         key: u64,
         surface: u32,
         texture: u32,
-    ) -> Result<(u64, (ReadBack, u32, u32, u32, u32))> {
+    ) -> Result<(u64, (ReadBack, u32, u32, u32, u32, bool))> {
         self.in_turn(|service| {
             let epoch = self.read_backs.generation.current();
             service

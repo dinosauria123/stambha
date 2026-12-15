@@ -669,8 +669,12 @@ impl ConsoleSink for GuestConsole {
     }
 
     fn transmit(&mut self, byte: u8) -> Result<(), ConsoleBusy> {
-        // Each byte, for the shell's prompt, which ends no line.
-        crate::console::guest(&[byte]);
+        // Each byte, for the shell's prompt, which ends no line. Another
+        // processor drawing status text can hold the console busy; refuse
+        // the byte so the UART keeps it in its FIFO and offers it again.
+        if !crate::console::guest(&[byte]) {
+            return Err(ConsoleBusy);
+        }
         if let Some(driver) = self.repair() {
             driver.output(byte, Self::millis());
             self.report_repair();
@@ -1164,10 +1168,45 @@ pub(super) fn record_pending_wifi() {
                 record_native_wifi(driver);
                 return;
             }
-            // The panic that named the driver comes first; look again.
-            Some(Event::Panicked { .. }) => continue,
+            // The panic that named the driver comes first; report it, then
+            // look again for the Wi-Fi record.
+            Some(Event::Panicked { line, keep_running }) => {
+                report_panicked(&line, keep_running);
+                output::store_soon();
+                continue;
+            }
             _ => return,
         }
+    }
+}
+
+/// Logs the first line of a panic the watch reports and updates the halt's
+/// screen state, but not the stop itself: the caller decides whether this
+/// event is a stop, which an earlier selected halt keeps across the drain.
+fn report_panicked(line: &str, keep_running: bool) {
+    let line = stela_contracts::masked::mask_line(line);
+    if !keep_running && session::stops_on_crash() {
+        output::arguments(format_args!(
+            "GUEST PANIC seen: {line}; --stop-on-crash: the run stops now\n"
+        ));
+        PANIC_SHOWN.store(true, Ordering::Relaxed);
+    } else if keep_running {
+        output::arguments(format_args!(
+            "GUEST PANIC seen: {line}; --keep-running-on-panic: the run goes on\n"
+        ));
+    } else {
+        output::arguments(format_args!(
+            "GUEST PANIC seen: {line}; the run stops in {} s unless macOS resets the Mac \
+             first (--keep-running-on-panic keeps it running)\n",
+            guest_watch::PANIC_HOLD_MILLIS / 1000
+        ));
+        PANIC_SHOWN.store(true, Ordering::Relaxed);
+        crate::status::progress(&format!(
+            "macOS crashed. Waiting {} s for it to restart. Its panic text, for a \
+             report: {}",
+            guest_watch::PANIC_HOLD_MILLIS / 1000,
+            guest_panic().unwrap_or_else(|| String::from(&*line))
+        ));
     }
 }
 
@@ -1188,15 +1227,14 @@ pub(super) fn watch_guest() -> Option<Stop> {
     let event = GUEST_WATCH.try_with(|watch| watch.poll(now, display::guest_shown()))??;
     match event {
         Event::Panicked { line, keep_running } => {
-            let line = stela_contracts::masked::mask_line(&line);
             // A dev boot stops at the panic's first line (`--stop-on-crash`),
             // before the 30 s hold or macOS's own reset hides the state.
-            if !keep_running && session::stops_on_crash() {
+            let stop_now = !keep_running && session::stops_on_crash();
+            if stop_now {
                 FIRST_CRASH_HALT.store(true, Ordering::Relaxed);
-                output::arguments(format_args!(
-                    "GUEST PANIC seen: {line}; --stop-on-crash: the run stops now\n"
-                ));
-                PANIC_SHOWN.store(true, Ordering::Relaxed);
+            }
+            report_panicked(&line, keep_running);
+            if stop_now {
                 // The watch names the Wi-Fi driver after the panic's report;
                 // this halt returns before the caller polls again, so take it
                 // now (skipping the panic event that precedes it).
@@ -1206,24 +1244,6 @@ pub(super) fn watch_guest() -> Option<Stop> {
                     transition: Transition::Halt,
                     reason: String::from(PANIC_STOP),
                 }));
-            }
-            if keep_running {
-                output::arguments(format_args!(
-                    "GUEST PANIC seen: {line}; --keep-running-on-panic: the run goes on\n"
-                ));
-            } else {
-                output::arguments(format_args!(
-                    "GUEST PANIC seen: {line}; the run stops in {} s unless macOS resets the Mac \
-                     first (--keep-running-on-panic keeps it running)\n",
-                    guest_watch::PANIC_HOLD_MILLIS / 1000
-                ));
-                PANIC_SHOWN.store(true, Ordering::Relaxed);
-                crate::status::progress(&format!(
-                    "macOS crashed. Waiting {} s for it to restart. Its panic text, for a \
-                     report: {}",
-                    guest_watch::PANIC_HOLD_MILLIS / 1000,
-                    guest_panic().unwrap_or_else(|| String::from(&*line))
-                ));
             }
             output::store_soon();
             None

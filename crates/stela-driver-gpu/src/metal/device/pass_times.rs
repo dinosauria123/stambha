@@ -39,6 +39,36 @@ pub(super) const NOTED_TEXTURES: usize = 6;
 
 static PROFILE: AtomicBool = AtomicBool::new(false);
 
+/// A short lock for the diagnostic records below: their related atomics are
+/// read and reset as one snapshot, never as a mixed old/new record. The
+/// sections hold only a few atomic operations, no call or allocation.
+struct Spin(AtomicBool);
+
+impl Spin {
+    const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    fn lock(&self) -> SpinGuard<'_> {
+        while self
+            .0
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        SpinGuard(&self.0)
+    }
+}
+
+struct SpinGuard<'a>(&'a AtomicBool);
+
+impl Drop for SpinGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Stela: the two-plane conversions since the last beat, and the last
 /// IOSurface pass that stored one, reported as `GPU EXTENDED`. The display's
 /// main surface is a two-plane XR10 one, and the panel stayed black: these
@@ -66,6 +96,7 @@ static ENC_SURFACE: AtomicU64 = AtomicU64::new(0);
 static ENC_STORES: AtomicU64 = AtomicU64::new(0);
 static ENC_CONVERSIONS: AtomicU64 = AtomicU64::new(0);
 static ENC_ZERO: AtomicU64 = AtomicU64::new(0);
+static CONVERSION_LOCK: Spin = Spin::new();
 
 /// Notes the end of a pass over the named extended-range IOSurface for the
 /// profile's report: whether its store action made it store, and how many
@@ -104,6 +135,7 @@ pub fn note_conversion(decoded: bool, staged: bool, stamped: bool, texels: u32) 
     } else {
         1
     };
+    let _held = CONVERSION_LOCK.lock();
     CONVERSIONS[index].fetch_add(1, Ordering::Relaxed);
     CONVERSION_TEXELS[index].fetch_add(u64::from(texels), Ordering::Relaxed);
 }
@@ -146,16 +178,33 @@ pub fn note_extended(
 /// `GPU EXTENDED`'s line since the last call, or the empty string while
 /// nothing converted.
 pub fn take_extended_line() -> alloc::string::String {
-    let decoded = CONVERSIONS[0].swap(0, Ordering::Relaxed);
-    let direct = CONVERSIONS[1].swap(0, Ordering::Relaxed);
-    let copied = CONVERSIONS[2].swap(0, Ordering::Relaxed);
-    let stamped = CONVERSIONS[3].swap(0, Ordering::Relaxed);
-    let decoded_texels = CONVERSION_TEXELS[0].swap(0, Ordering::Relaxed);
-    let direct_texels = CONVERSION_TEXELS[1].swap(0, Ordering::Relaxed);
-    let copied_texels = CONVERSION_TEXELS[2].swap(0, Ordering::Relaxed);
-    let stamped_texels = CONVERSION_TEXELS[3].swap(0, Ordering::Relaxed);
-    let encode_zero = ENC_ZERO.swap(0, Ordering::Relaxed);
-    if decoded | direct | copied | stamped | encode_zero == 0 {
+    let (
+        decoded,
+        direct,
+        copied,
+        stamped,
+        decoded_texels,
+        direct_texels,
+        copied_texels,
+        stamped_texels,
+        encode_zero,
+    ) = {
+        let _held = CONVERSION_LOCK.lock();
+        (
+            CONVERSIONS[0].swap(0, Ordering::Relaxed),
+            CONVERSIONS[1].swap(0, Ordering::Relaxed),
+            CONVERSIONS[2].swap(0, Ordering::Relaxed),
+            CONVERSIONS[3].swap(0, Ordering::Relaxed),
+            CONVERSION_TEXELS[0].swap(0, Ordering::Relaxed),
+            CONVERSION_TEXELS[1].swap(0, Ordering::Relaxed),
+            CONVERSION_TEXELS[2].swap(0, Ordering::Relaxed),
+            CONVERSION_TEXELS[3].swap(0, Ordering::Relaxed),
+            ENC_ZERO.swap(0, Ordering::Relaxed),
+        )
+    };
+    if decoded | direct | copied | stamped | encode_zero == 0
+        && decoded_texels | direct_texels | copied_texels | stamped_texels == 0
+    {
         return alloc::string::String::new();
     }
     let rows = LAST_ROWS.load(Ordering::Relaxed);
@@ -707,12 +756,14 @@ static PROBE_CLEAR_LO: AtomicU64 = AtomicU64::new(0);
 static PROBE_CLEAR_HI: AtomicU64 = AtomicU64::new(0);
 static PROBE_FLAGS: AtomicU64 = AtomicU64::new(0);
 static PROBE_VALID: AtomicU64 = AtomicU64::new(0);
+static PROBE_LOCK: Spin = Spin::new();
 
 /// Stela: notes the largest render pass's clear colour, the frame's backing
 /// and what the guest clears it to: a display that stays black under a clear
 /// of a colour is not the guest's empty frame.
 pub fn note_render(extent: [u32; 2], clear: [f32; 4], clears: bool, stores: bool) {
     let area = u64::from(extent[0]) * u64::from(extent[1]);
+    let _held = PROBE_LOCK.lock();
     if area >= PROBE_AREA.load(Ordering::Relaxed) {
         PROBE_AREA.store(area, Ordering::Relaxed);
         PROBE_EXTENT.store(
@@ -734,12 +785,25 @@ pub fn note_render(extent: [u32; 2], clear: [f32; 4], clears: bool, stores: bool
 
 /// [`note_render`]'s line since the last call, or the empty string.
 pub fn take_render_line() -> String {
-    if PROBE_VALID.swap(0, Ordering::Relaxed) == 0 {
+    let Some((extent, lo, hi, flags)) = ({
+        let _held = PROBE_LOCK.lock();
+        if PROBE_VALID.load(Ordering::Relaxed) == 0 {
+            None
+        } else {
+            let snapshot = (
+                PROBE_EXTENT.load(Ordering::Relaxed),
+                PROBE_CLEAR_LO.load(Ordering::Relaxed),
+                PROBE_CLEAR_HI.load(Ordering::Relaxed),
+                PROBE_FLAGS.load(Ordering::Relaxed),
+            );
+            // The next interval selects its own largest pass from zero.
+            PROBE_VALID.store(0, Ordering::Relaxed);
+            PROBE_AREA.store(0, Ordering::Relaxed);
+            Some(snapshot)
+        }
+    }) else {
         return String::new();
-    }
-    let extent = PROBE_EXTENT.load(Ordering::Relaxed);
-    let lo = PROBE_CLEAR_LO.load(Ordering::Relaxed);
-    let hi = PROBE_CLEAR_HI.load(Ordering::Relaxed);
+    };
     let channel = |packed: u64, high: bool| {
         let bits = if high {
             (packed >> 32) as u32
@@ -748,9 +812,6 @@ pub fn take_render_line() -> String {
         };
         f32::from_bits(bits)
     };
-    let flags = PROBE_FLAGS.load(Ordering::Relaxed);
-    // The next interval selects its own largest pass from zero.
-    PROBE_AREA.store(0, Ordering::Relaxed);
     alloc::format!(
         "extent={}x{} clear={} store={} clear=[{:.3},{:.3},{:.3},{:.3}]",
         extent >> 32,

@@ -838,6 +838,29 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.resources.extended_planes.contains_key(&id.0)
     }
 
+    /// The existing working image of `id` for `view`'s subresource range: the
+    /// working image is always created with a `D2Array` storage view, so one
+    /// keyed by range covers both a `D2` attachment view and a `D2Array`
+    /// copy view of the same layers.
+    pub(super) fn existing_working(
+        &self,
+        id: TextureId,
+        view: AttachmentView<()>,
+    ) -> Option<TestedCopy> {
+        self.resources
+            .textures
+            .get(id.0)
+            .ok()?
+            .tested_copies
+            .iter()
+            .find(|object| {
+                object.working
+                    && object.view.range == view.range
+                    && object.aspect == ImageAspects::COLOR
+            })
+            .map(|object| object.copy)
+    }
+
     /// The working image an extended-range IOSurface texture renders in, of
     /// `view`'s level and layers: full floats, created on first use and kept
     /// with the texture, with a raw storage view the texel kernels and
@@ -849,14 +872,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         id: TextureId,
         view: AttachmentView<()>,
     ) -> Result<TestedCopy> {
-        let texture = self.resources.textures.get(id.0)?;
-        if let Some(object) = texture
-            .tested_copies
-            .iter()
-            .find(|object| object.view == view && object.aspect == ImageAspects::COLOR)
-        {
-            return Ok(object.copy);
+        if let Some(copy) = self.existing_working(id, view) {
+            return Ok(copy);
         }
+        let texture = self.resources.textures.get(id.0)?;
         let planes = texture
             .image
             .ok_or(Error::Invalid("texture buffers are not attachments"))?;
@@ -1813,7 +1832,7 @@ mod tests {
             .map(|byte| (byte as u8).wrapping_mul(53))
             .collect();
         device.backend.image_bytes.insert(image.0, pattern.clone());
-        let (read_back, bytes_per_row, height, _, _) =
+        let (read_back, bytes_per_row, height, _, _, _) =
             device.begin_display_read_back(5, 7).unwrap();
         assert_eq!((bytes_per_row, height), (16 * 16, 8));
         device.backend.finish();

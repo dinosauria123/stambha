@@ -1392,6 +1392,11 @@ impl DescriptorIndices {
         self.in_use
     }
 
+    /// Whether a run of `length` consecutive indices is free now.
+    pub fn has_free_run(&self, length: u32) -> bool {
+        self.free.values().any(|&free| free >= length)
+    }
+
     /// Indices released but not yet past the GPU.
     pub fn retiring(&self) -> u32 {
         self.retiring.iter().map(|&(_, _, length)| length).sum()
@@ -1445,6 +1450,12 @@ impl DescriptorHeap {
 
     pub fn in_use(&self, array: HeapArray) -> u32 {
         self.arrays[array.raw() as usize].in_use()
+    }
+
+    /// Whether `array` can allocate a run of `length` consecutive indices
+    /// now, without writing descriptors.
+    pub fn has_space(&self, array: HeapArray, length: u32) -> bool {
+        self.arrays[array.raw() as usize].has_free_run(length)
     }
 
     pub fn retiring(&self, array: HeapArray) -> u32 {

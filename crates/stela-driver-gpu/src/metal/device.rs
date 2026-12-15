@@ -655,6 +655,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// order, keeping the rest queued. A failed write keeps its run
     /// queued and fails the retirement.
     fn flush_pending_nulls(&mut self) -> Result<()> {
+        // A lost device writes no descriptor: the queued nulls and the
+        // views and samplers they hold stay deferred, not destroyed early.
+        if self.lost {
+            return Ok(());
+        }
         // A backend that would have to wait for unrelated pending work
         // keeps every null queued for a later poll instead of blocking
         // completion reporting behind that wait (or failing it).

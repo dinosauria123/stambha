@@ -849,21 +849,24 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     // the heap does serve keep their raw storage view; the
                     // averaged-attachment and fragment-test copies below
                     // keep their own views regardless.
-                    plan.inputs.textures[index] = match self.attachment_storage(texture, view) {
-                        Ok(id) => id,
-                        // Haswell takes the null binding (above): its heap
-                        // cannot serve every viewed attachment and its
-                        // direct framebuffer outputs still draw. Elsewhere
-                        // the storage binding is the only write path a
-                        // framebuffer-reading pipeline has, so a failure
-                        // there fails the pass instead of discarding draws.
-                        Err(Error::OutOfMemory)
-                            if self.capabilities.architecture == "HASWELL" =>
-                        {
-                            ResourceId::NULL
-                        }
-                        Err(error) => return Err(error),
-                    };
+                    plan.inputs.textures[index] =
+                        match self.attachment_storage_for_pass(texture, view) {
+                            Ok(super::resources::AttachmentStorage::Bound(id)) => id,
+                            // Haswell takes the null binding (above) only when
+                            // the descriptor heap cannot serve a viewed
+                            // attachment: its direct framebuffer outputs still
+                            // draw. Backend allocation failures propagate just
+                            // as on other devices.
+                            Ok(super::resources::AttachmentStorage::DescriptorsExhausted)
+                                if self.capabilities.architecture == "HASWELL" =>
+                            {
+                                ResourceId::NULL
+                            }
+                            Ok(super::resources::AttachmentStorage::DescriptorsExhausted) => {
+                                return Err(Error::OutOfMemory);
+                            }
+                            Err(error) => return Err(error),
+                        };
                 } else if crate::metal::resource::raw_texel_bytes_format(format).is_some() {
                     let copy = self.color_copy(texture, view)?;
                     plan.inputs.textures[index] = copy.id;

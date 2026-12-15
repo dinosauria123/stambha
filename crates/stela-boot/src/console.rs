@@ -988,9 +988,17 @@ const GUEST_FLUSH_BYTES: usize = 256;
 const GUEST_FLUSH_TICKS: u64 = 3_000_000;
 
 /// Draw raw guest console bytes at the cursor, including bytes that end no
-/// line, such as a shell prompt. A no-op when no screen shows text.
-pub fn guest(bytes: &[u8]) {
-    with(|text| {
+/// line, such as a shell prompt. A no-op when no screen shows text. False
+/// when another console operation holds BUSY: the caller keeps the bytes to
+/// offer again rather than dropping them from the grid.
+pub fn guest(bytes: &[u8]) -> bool {
+    with_consoles(|active, _| {
+        let Some(text) = active
+            .as_mut()
+            .filter(|text| text.screen.available())
+        else {
+            return;
+        };
         for &byte in bytes {
             text.put(byte, Color::Text);
         }
@@ -1004,7 +1012,8 @@ pub fn guest(bytes: &[u8]) {
             text.guest_bytes = 0;
             text.guest_presented_at = now;
         }
-    });
+    })
+    .is_some()
 }
 
 /// Write `segments` at the cursor.
