@@ -950,6 +950,10 @@ impl Derivation<'_> {
             // Pinned hasvk reports rectangularLines=false; a rectangular
             // mode must not be claimed or chained without the feature.
             && requirement.name != "line rasterization modes"
+            // Barycentric coordinates have no runtime substitute here: keep
+            // the support query on the native feature check (hasvk reports
+            // fragment_shader_barycentric=false).
+            && requirement.name != "shader barycentric coordinates"
         {
             return None;
         }
