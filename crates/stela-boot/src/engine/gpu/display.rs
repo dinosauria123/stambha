@@ -1171,6 +1171,17 @@ pub(crate) fn relight_panel(cancels: u64) {
                     "GPU panel backlight: power on refused ({error})\n"
                 ));
             }
+            // Display-off may land during the power-on itself: undo the
+            // power-on rather than leave a panel lit that the guest turned
+            // off, and do not restore its level.
+            if RELIGHT_CANCELS.load(Ordering::Acquire) != cancels {
+                if let Err(error) = client::backlight_power(false) {
+                    output::arguments(format_args!(
+                        "GPU panel backlight: power off refused ({error})\n"
+                    ));
+                }
+                return;
+            }
             // Read the selection as late as possible: a brightness key that
             // succeeded during the power-on must keep its newer level
             // instead of the one this relight started with.
@@ -1235,8 +1246,12 @@ pub(crate) fn cancel_relight() {
 
 /// Apply a requested backlight re-apply on the GPU pump.
 pub(crate) fn apply_relight() {
+    // Read the count before consuming the request: a display-off that runs
+    // between the swap and the load must invalidate this relight, not
+    // become the snapshot it compares against.
+    let cancels = RELIGHT_CANCELS.load(Ordering::Acquire);
     if RELIGHT.swap(false, Ordering::AcqRel) {
-        relight_panel(RELIGHT_CANCELS.load(Ordering::Acquire));
+        relight_panel(cancels);
     }
 }
 

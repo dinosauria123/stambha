@@ -416,6 +416,10 @@ struct Bindings {
     /// through a null table (Haswell); elsewhere null descriptors are
     /// handled and an unaccessed optional binding must not refuse the draw.
     require_bound: bool,
+    /// Whether the device can give a stage table a buffer device address:
+    /// set from the device by [`Device::new_command_buffer`], permissive
+    /// for command buffers built without one.
+    buffer_addresses: bool,
 }
 
 /// Why a draw is refused when a buffer one of its functions accesses is
@@ -470,6 +474,13 @@ impl Bindings {
             ));
         }
         Ok(())
+    }
+
+    /// Whether the kernel table binds anything a dispatch could read: any
+    /// buffer or argument-table entry.
+    fn kernel_table_bound(&self) -> bool {
+        let table = &self.tables[Slot::Stage(Stage::Kernel).index()];
+        table.slots != ArgumentTable::default() || table.buffers.iter().any(Option::is_some)
     }
 
     /// Refuses a draw whose function reads a texture or sampler that was
@@ -678,6 +689,15 @@ impl Bindings {
         stages: &[Stage],
     ) -> Result<()> {
         for &stage in stages {
+            // A kernel's table is read through a buffer device address.
+            // Without one, a dispatch that binds anything would load its
+            // descriptors from address zero or a bare offset: refuse it.
+            // A kernel that binds nothing still runs.
+            if !self.buffer_addresses && stage == Stage::Kernel && self.kernel_table_bound() {
+                return Err(Error::Unsupported(
+                    "a kernel stage table needs a buffer device address",
+                ));
+            }
             let address = self.upload_table(recorder, resolver, stage.into())?;
             self.constants.tables[stage.table().raw() as usize] = address;
         }
@@ -714,8 +734,11 @@ impl Bindings {
     /// Forgets an encoder's bindings; the log buffer is the command buffer's.
     fn reset(&mut self) {
         let log = self.constants.log;
+        // The device's address capability outlives an encoder's bindings.
+        let buffer_addresses = self.buffer_addresses;
         *self = Self::default();
         self.constants.log = log;
+        self.buffer_addresses = buffer_addresses;
     }
 }
 
@@ -874,7 +897,10 @@ impl CommandBuffer {
     pub fn new(features: DynamicFeatures) -> Self {
         Self {
             recorder: Recorder::new(),
-            bindings: Bindings::default(),
+            bindings: Bindings {
+                buffer_addresses: true,
+                ..Bindings::default()
+            },
             encoder: Encoder::None,
             features,
             pipelines: Vec::new(),
@@ -893,6 +919,13 @@ impl CommandBuffer {
     /// are refused (see `Bindings::require_bound`).
     pub(crate) fn set_require_bound(&mut self, require: bool) {
         self.bindings.require_bound = require;
+    }
+
+    /// Sets whether the device can give a stage table a buffer device
+    /// address, for draws and kernel dispatches alike.
+    pub(crate) fn set_buffer_addresses(&mut self, addresses: bool) {
+        self.buffer_addresses = addresses;
+        self.bindings.buffer_addresses = addresses;
     }
 
     /// Brackets the finished commands: `lead` runs first, after the

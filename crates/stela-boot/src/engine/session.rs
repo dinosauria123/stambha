@@ -61,7 +61,10 @@ pub(super) fn begin() {
 pub(super) fn console_line(text: &str) {
     SESSION.try_with(|(console, _)| {
         console.line(text);
-        if console.crashed_gpu_client() {
+        // The session's GPU predicate is for GPU diagnostics: `--stop-on-crash`
+        // covers any process the kernel says crashed, whether or not it is a
+        // GPU client or the capped crash list still has room for its name.
+        if console.crashed_gpu_client() || text.contains("AMFI: Denying core dump for pid ") {
             note_crash();
         }
     });

@@ -1536,16 +1536,24 @@ impl NativeBackend {
             own: resource.own,
         };
         // A large image's memory is made in the turn, not as a job that
-        // holds the compile lock (`DEFER_IMAGE_MEMORY_LIMIT`).
-        if needs.size >= DEFER_IMAGE_MEMORY_LIMIT {
-            return false;
-        }
+        // holds the compile lock (`DEFER_IMAGE_MEMORY_LIMIT`). The limit
+        // applies to what the job allocates: an image's own memory, or the
+        // block this branch would add (a small image on an empty pool can
+        // need a 64 MiB block).
         let gone = self.deferral.gone();
-        let job = match self
+        let growth = self
             .memories
             .blocks
-            .growth(needs, request.mapped, &candidates)
-        {
+            .growth(needs, request.mapped, &candidates);
+        let bytes = match &growth {
+            blocks::Growth::None => return false,
+            blocks::Growth::Own(_) => needs.size,
+            blocks::Growth::Block(candidate) => candidate.block_bytes,
+        };
+        if bytes >= DEFER_IMAGE_MEMORY_LIMIT {
+            return false;
+        }
+        let job = match growth {
             blocks::Growth::None => return false,
             // The call, deferred already, runs again: nothing it makes stays.
             _ if self.deferral.deferred() => return true,

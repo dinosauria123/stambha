@@ -154,9 +154,12 @@ static nir_variable *heap(nir_shader *shader, enum stela_metal_heap_array array,
        * recorded real surfaces for every binding (boot 238 bind log).
        * Formatless, the variable is never lowered: writes take the bound
        * view's own typed surface, as they do on ANV. Reads of storage
-       * images no longer exist on this path (sampled views above), and
-       * `nir_opt_access` marks the variable write-only besides. */
-      var->data.access |= ACCESS_RESTRICT;
+       * images no longer exist on this path (sampled views above). The
+       * variable is not restricted: `heap()` makes one variable per
+       * element type of the same array, and those variables alias the
+       * same descriptors, so no single one may claim exclusivity (an
+       * access analysis would otherwise reorder a mutable attachment
+       * read whose stores went through the other variable). */
       var->data.image.format = PIPE_FORMAT_NONE;
    }
    return var;
