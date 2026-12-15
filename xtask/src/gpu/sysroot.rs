@@ -180,12 +180,23 @@ impl Sysroot {
                 // `--link-shared --libfiles` names the shared library paths
                 // Meson links; each must exist in the libdir this candidate
                 // reports, or another version's library would be selected
-                // beside it.
-                let Ok(files) = std::process::Command::new(path)
-                    .args(["--link-shared", "--libfiles"])
-                    .output()
-                else {
-                    return false;
+                // beside it. `--quote-paths` quotes a path containing spaces;
+                // an older llvm-config without it falls back to the plain
+                // form.
+                let quoted = std::process::Command::new(path)
+                    .args(["--link-shared", "--libfiles", "--quote-paths"])
+                    .output();
+                let files = match quoted {
+                    Ok(output) if output.status.success() => output,
+                    _ => {
+                        let Ok(output) = std::process::Command::new(path)
+                            .args(["--link-shared", "--libfiles"])
+                            .output()
+                        else {
+                            return false;
+                        };
+                        output
+                    }
                 };
                 if !files.status.success() {
                     return false;

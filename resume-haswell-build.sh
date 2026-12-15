@@ -20,6 +20,23 @@ set -euo pipefail
 # before the build's cd.
 caller_pwd=$PWD
 
+# Validate the write target before any build work: a missing path must not
+# leave the caller waiting through fetch/nvk/dist first.
+write_usb=
+if [[ "${1:-}" == "--write-usb" ]]; then
+    target="${2:-}"
+    if [[ -z "$target" ]]; then
+        echo "usage: $0 --write-usb /run/media/<user>/STELA" >&2
+        echo "mount the stick's Stambha volume first (udisksctl mount -b /dev/sda2)" >&2
+        exit 1
+    fi
+    # A relative path belongs to the caller's directory, not this one.
+    if [[ "$target" != /* ]]; then
+        target="$caller_pwd/$target"
+    fi
+    write_usb="$target"
+fi
+
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 export STELA_VULKAN_AMD=1
@@ -84,19 +101,7 @@ echo "Build complete.  To write the stick, mount its Stambha volume first:"
 echo "  udisksctl mount -b /dev/sda2        # or the partition holding STELA"
 echo "  ./resume-haswell-build.sh --write-usb /run/media/<user>/STELA"
 
-if [[ "${1:-}" == "--write-usb" ]]; then
-    # The CLI selects only mounted volumes, and an explicit path is taken
-    # literally: require the caller's mount path rather than a fixed one.
-    target="${2:-}"
-    # A relative path belongs to the caller's directory, not this one.
-    if [[ -n "$target" && "$target" != /* ]]; then
-        target="$caller_pwd/$target"
-    fi
-    if [[ -z "$target" ]]; then
-        echo "usage: $0 --write-usb /run/media/<user>/STELA" >&2
-        echo "mount the stick's Stambha volume first (udisksctl mount -b /dev/sda2)" >&2
-        exit 1
-    fi
-    echo "== writing the USB at $target =="
-    ./target/release/stambha update "$target"
+if [[ -n "$write_usb" ]]; then
+    echo "== writing the USB at $write_usb =="
+    ./target/release/stambha update "$write_usb"
 fi

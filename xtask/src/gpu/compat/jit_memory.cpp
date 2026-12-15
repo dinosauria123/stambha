@@ -69,7 +69,13 @@ std::error_code sys::Memory::protectMappedMemory(const MemoryBlock &Block, unsig
 	int writable = (Flags & MF_WRITE) != 0;
 	int result = stela_libc_code_protect(Block.base(), Block.allocatedSize(), executable,
 					     writable);
-	return code_error(reinterpret_cast<void *>(static_cast<intptr_t>(result)));
+	if (result == 0)
+		return std::error_code();
+	// The hook answers a positive value for a rejected request and a
+	// negative errno for an error; LLVM treats only zero as success.
+	if (result > 0)
+		return std::error_code(EINVAL, std::generic_category());
+	return std::error_code(-result, std::generic_category());
 }
 
 void sys::Memory::InvalidateInstructionCache(const void *Addr, size_t Len)

@@ -767,7 +767,7 @@ fn setup(
         packages.join("libdrm.pc"),
         format!(
             "Name: libdrm\nDescription: vendored headers\nVersion: {LIBDRM_VERSION}\n\
-             Cflags: -I{0} -I{0}/include/drm\n",
+             Cflags: -I\"{0}\" -I\"{0}/include/drm\"\n",
             slashed(&linked)
         ),
     )?;
@@ -775,7 +775,7 @@ fn setup(
         packages.join("libdrm_amdgpu.pc"),
         format!(
             "Name: libdrm_amdgpu\nDescription: built from its sources\nVersion: {LIBDRM_VERSION}\n\
-             Cflags: -I{0} -I{0}/amdgpu -I{0}/include/drm\n",
+             Cflags: -I\"{0}\" -I\"{0}/amdgpu\" -I\"{0}/include/drm\"\n",
             slashed(&linked)
         ),
     )?;
@@ -1472,6 +1472,11 @@ pub fn build(jobs: u16) -> Result<()> {
     common.push(format!("-I{}", gpu().join("compat/mesa").display()));
     let ninja = tool("ninja", GENERATORS)?;
     let cxx = super::llvm::cxx_flags(&common);
+    // A failed rebuild leaves this marker: image-test must not consume the
+    // old response files against sources that no longer match them. It is
+    // removed only after both archives and their response files publish.
+    let incomplete = directory.join("incomplete");
+    fs::write(&incomplete, b"")?;
     let units = units(&build, &objects, &ninja, &path, &common, &cxx, &choice)?;
     compile(&toolchain.clang, &build, &units, jobs)?;
 
@@ -1547,6 +1552,7 @@ pub fn build(jobs: u16) -> Result<()> {
     if changed {
         fs::write(&linked, list)?;
     }
+    let _ = fs::remove_file(&incomplete);
     println!(
         "{} objects of Vulkan drivers {} in {}",
         units.len(),

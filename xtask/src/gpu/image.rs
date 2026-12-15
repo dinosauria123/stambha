@@ -70,6 +70,9 @@ const RUNS: [&[&str]; 13] = [
 pub fn test(jobs: u16) -> Result<()> {
     let toolchain = toolchain::discover()?;
     let image = build_directory("nvk");
+    if image.join("incomplete").is_file() {
+        bail!("the image's Mesa build did not finish: run `cargo xtask gpu nvk`");
+    }
     let build = image.join("build");
     let drivers = fs::read_to_string(image.join(LINKED))
         .context("the image's Mesa is not built: run `cargo xtask gpu nvk`")?;
