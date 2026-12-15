@@ -2935,6 +2935,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let (memory, offset) = self.place(id, options, requirement, offset)?;
         let plan = resource::buffer(&self.capabilities, length, options)?;
         let heap = self.resources.heaps.get_mut(id.0)?;
+        let imported = heap.imported;
         let real = match &mut heap.real {
             Some(real) => real
                 .take(offset, requirement.size)
@@ -2990,7 +2991,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             length,
             options,
             backing,
-            imported: false,
+            imported,
             dependents: 0,
         })))
     }

@@ -1163,7 +1163,7 @@ pub(crate) fn relight_panel(cancels: u64) {
         Ok((_, max)) => {
             // A display-off that arrived while the query waited must stop
             // this request: the panel is meant to be dark.
-            if RELIGHT_CANCELS.load(Ordering::Acquire) != cancels {
+            if relight_cancelled(cancels) {
                 return;
             }
             if let Err(error) = client::backlight_power(true) {
@@ -1174,7 +1174,7 @@ pub(crate) fn relight_panel(cancels: u64) {
             // Display-off may land during the power-on itself: undo the
             // power-on rather than leave a panel lit that the guest turned
             // off, and do not restore its level.
-            if RELIGHT_CANCELS.load(Ordering::Acquire) != cancels {
+            if relight_cancelled(cancels) {
                 if let Err(error) = client::backlight_power(false) {
                     output::arguments(format_args!(
                         "GPU panel backlight: power off refused ({error})\n"
@@ -1193,7 +1193,7 @@ pub(crate) fn relight_panel(cancels: u64) {
             };
             // Display-off may also land after the power-on: do not restore
             // a level for a panel the guest turned off.
-            if RELIGHT_CANCELS.load(Ordering::Acquire) != cancels {
+            if relight_cancelled(cancels) {
                 return;
             }
             match client::backlight_set(level) {
@@ -1211,11 +1211,15 @@ pub(crate) fn relight_panel(cancels: u64) {
     }
 }
 
-static RELIGHT: AtomicBool = AtomicBool::new(false);
+static RELIGHT: AtomicU64 = AtomicU64::new(0);
+const RELIGHT_PENDING: u64 = 1;
+const RELIGHT_GENERATION: u64 = 2;
 
-/// Counts display-off requests: a relight in flight when one arrives must
-/// not power the panel back on or restore its level.
-static RELIGHT_CANCELS: AtomicU64 = AtomicU64::new(0);
+/// Whether display-off has advanced the generation since `generation` was
+/// claimed: an in-flight relight then stops before powering the panel.
+fn relight_cancelled(generation: u64) -> bool {
+    RELIGHT.load(Ordering::Acquire) & !RELIGHT_PENDING != generation
+}
 
 /// The level [`follow_brightness`](KmsScanout::follow_brightness) last set,
 /// or 0 before any key changes it: a relight restores it, else the maximum.
@@ -1225,7 +1229,7 @@ static SELECTED_BRIGHTNESS: AtomicU32 = AtomicU32::new(0);
 /// operation waits for the GPU service's turn, which a guest's display call
 /// must not: the request is applied on the next GPU pump.
 pub(crate) fn request_relight() {
-    RELIGHT.store(true, Ordering::Release);
+    RELIGHT.fetch_or(RELIGHT_PENDING, Ordering::AcqRel);
     // Publish through the GPU events path, so the request counts as ready
     // work (`ready_since`) and wakes a core (`call_idle_core` in `notify`)
     // instead of waiting for unrelated GPU work to pump. The request
@@ -1237,21 +1241,43 @@ pub(crate) fn request_relight() {
 }
 
 /// Cancel a queued relight: the display is off, and the request must not
-/// power the panel back on. A relight already applying sees the new count
-/// and stops before its power and level calls.
+/// power the panel back on. Clearing the pending bit and advancing the
+/// generation happen in one transition, so a wake published afterwards
+/// keeps its own generation and remains runnable.
 pub(crate) fn cancel_relight() {
-    RELIGHT.store(false, Ordering::Release);
-    RELIGHT_CANCELS.fetch_add(1, Ordering::AcqRel);
+    let mut current = RELIGHT.load(Ordering::Acquire);
+    loop {
+        let next = (current & !RELIGHT_PENDING).wrapping_add(RELIGHT_GENERATION);
+        match RELIGHT.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 /// Apply a requested backlight re-apply on the GPU pump.
 pub(crate) fn apply_relight() {
-    // Read the count before consuming the request: a display-off that runs
-    // between the swap and the load must invalidate this relight, not
-    // become the snapshot it compares against.
-    let cancels = RELIGHT_CANCELS.load(Ordering::Acquire);
-    if RELIGHT.swap(false, Ordering::AcqRel) {
-        relight_panel(cancels);
+    // Claim the pending bit together with its generation. A wake published
+    // concurrently is either claimed with its own generation or left
+    // pending for the next pump; it is never consumed with an old one.
+    let mut current = RELIGHT.load(Ordering::Acquire);
+    loop {
+        if current & RELIGHT_PENDING == 0 {
+            return;
+        }
+        let generation = current & !RELIGHT_PENDING;
+        match RELIGHT.compare_exchange_weak(
+            current,
+            generation,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                relight_panel(generation);
+                return;
+            }
+            Err(observed) => current = observed,
+        }
     }
 }
 
@@ -1259,7 +1285,7 @@ pub(crate) fn apply_relight() {
 /// The request alone keeps the environment ready, so one posted while a
 /// pump was inside its event consumption is still applied.
 pub(crate) fn relight_pending() -> bool {
-    RELIGHT.load(Ordering::Acquire)
+    RELIGHT.load(Ordering::Acquire) & RELIGHT_PENDING != 0
 }
 
 /// The connectors `display` shows on, the one that paces it first, which

@@ -112,11 +112,11 @@ struct ScreenUse(Option<Permit<'static>>);
 
 impl Drop for ScreenUse {
     fn drop(&mut self) {
-        if self.0.is_some() {
-            // SAFETY: SFENCE is available on x86-64. Complete this CPU's
-            // write-combining stores before releasing its writer permit.
-            unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
-        }
+        // SAFETY: SFENCE is available on x86-64. Complete this CPU's
+        // write-combining stores before releasing its writer permit, and
+        // also when no permit was taken (`unfenced()`): the GOP mapping is
+        // still write-combining.
+        unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
     }
 }
 

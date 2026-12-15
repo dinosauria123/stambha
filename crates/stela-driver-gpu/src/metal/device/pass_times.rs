@@ -166,7 +166,7 @@ pub fn take_extended_line() -> alloc::string::String {
          surface={} color={:#x} alpha={:#x} color_bpr={} alpha_bpr={} \
          loads={} stores={} settled={} current={} copy={} encoding={} \
          encode_surface={} encode_stores={} encode_conversions={} encode_zero={} \
-         buffer_imported={} buffer_bytes={}",
+         last_buffer_imported={} last_buffer_bytes={}",
         LAST_SURFACE.load(Ordering::Relaxed),
         LAST_COLOR.load(Ordering::Relaxed),
         LAST_ALPHA.load(Ordering::Relaxed),
@@ -732,7 +732,7 @@ pub fn note_render(extent: [u32; 2], clear: [f32; 4], clears: bool, stores: bool
     }
 }
 
-/// [`Self::note_render`]'s line since the last call, or the empty string.
+/// [`note_render`]'s line since the last call, or the empty string.
 pub fn take_render_line() -> String {
     if PROBE_VALID.swap(0, Ordering::Relaxed) == 0 {
         return String::new();

@@ -639,8 +639,10 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             .and_then(|open| open.process.as_deref())
     }
 
-    /// Counts a call the connection made and names its operation: its close
-    /// reports both, for a client that stops without presenting.
+    /// Counts a call that reached the service turn and names its operation:
+    /// its close reports both, for a client that stops without presenting.
+    /// Fast-path answers (a published poll, a finished read) reach no turn
+    /// and are not counted; the summary labels the count `dispatched`.
     fn note_served(&mut self, connection: NonZeroU64, operation: u32) {
         if let Some(held) = self.connections.get_mut(&connection) {
             held.calls = held.calls.saturating_add(1);
@@ -654,7 +656,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
     pub fn connection_summary(&self, connection: NonZeroU64) -> Option<String> {
         let held = self.connections.get(&connection)?;
         Some(format!(
-            "process={} made={} objects={} allocated={}M calls={} last_op={:#x}",
+            "process={} made={} objects={} allocated={}M dispatched={} last_op={:#x}",
             held.process.as_deref().unwrap_or("unnamed"),
             held.made,
             held.objects.len(),

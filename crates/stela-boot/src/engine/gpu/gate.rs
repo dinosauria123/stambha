@@ -1012,11 +1012,12 @@ pub(in crate::engine) fn report_calls(tsc_hz: u64) {
     if !extended.is_empty() {
         output::arguments(format_args!("GPU EXTENDED {extended}\n"));
     }
-    // Stela: the display pass's clear colour, to tell an empty frame from a
-    // clear that never reached the image.
+    // Stela: the largest render pass's clear colour, to tell an empty
+    // frame from a clear that never reached the image (an offscreen pass can
+    // be larger than the display's).
     let render = stela_drivers::gpu::metal::device::pass_times::take_render_line();
     if !render.is_empty() {
-        output::arguments(format_args!("GPU RENDER {render}\n"));
+        output::arguments(format_args!("GPU RENDER largest {render}\n"));
     }
     // Stela: where the CPU composes the main display layer and what its first
     // word held, against the address the GPU encoded into.

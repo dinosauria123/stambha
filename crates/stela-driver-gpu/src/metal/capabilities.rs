@@ -1789,23 +1789,25 @@ impl Derivation<'_> {
             && features.shader_storage_image_array_non_uniform_indexing
             && features.buffer_device_address;
         let capacity = limits.max_descriptor_set_update_after_bind_sampled_images
-            >= TIER2_ARGUMENT_RESOURCES
+            > TIER2_ARGUMENT_RESOURCES
             && limits.max_descriptor_set_update_after_bind_storage_images
-                >= TIER2_ARGUMENT_RESOURCES
-            && limits.max_descriptor_set_update_after_bind_samplers >= TIER2_ARGUMENT_SAMPLERS
-            && limits.max_sampler_allocation_count >= TIER2_ARGUMENT_SAMPLERS
+                > TIER2_ARGUMENT_RESOURCES
+            && limits.max_descriptor_set_update_after_bind_samplers > TIER2_ARGUMENT_SAMPLERS
+            && limits.max_sampler_allocation_count > TIER2_ARGUMENT_SAMPLERS
             // The heap actually allocated must hold the tier's counts: the
             // layout clamps some devices (Haswell's hasvk to a few hundred
-            // descriptors) far below what their limits advertise.
+            // descriptors) far below what their limits advertise. Every
+            // array reserves index zero as its null descriptor, so one more
+            // slot than the tier's count is the usable minimum.
             && DescriptorHeapLayout::of(self.device)
                 .count(HeapArray::Samplers)
-                >= TIER2_ARGUMENT_SAMPLERS
+                > TIER2_ARGUMENT_SAMPLERS
             && DescriptorHeapLayout::of(self.device)
                 .count(HeapArray::SampledImages)
-                >= TIER2_ARGUMENT_RESOURCES
+                > TIER2_ARGUMENT_RESOURCES
             && DescriptorHeapLayout::of(self.device)
                 .count(HeapArray::StorageImages)
-                >= TIER2_ARGUMENT_RESOURCES;
+                > TIER2_ARGUMENT_RESOURCES;
         let tier1 = self.check(shader(
             "argument buffers",
             bindless,

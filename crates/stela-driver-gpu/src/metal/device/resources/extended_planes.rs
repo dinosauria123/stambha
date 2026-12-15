@@ -561,6 +561,21 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         order: u64,
     ) {
         for (surface, texture) in encoded {
+            // A later commit may have moved the texture to another surface
+            // and pruned this one: do not reinsert an entry for a surface
+            // no live state follows.
+            if !self
+                .resources
+                .extended_planes
+                .get(&texture)
+                .is_some_and(|state| {
+                    state
+                        .surface
+                        .is_some_and(|(known, _)| known == surface)
+                })
+            {
+                continue;
+            }
             match self
                 .encoded_writers
                 .iter_mut()

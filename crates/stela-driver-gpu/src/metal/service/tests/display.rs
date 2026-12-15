@@ -87,10 +87,9 @@ fn a_lost_device_takes_no_scanout_buffer_and_keeps_its_generation() {
         turn.device().mark_lost();
         turn.device().backend().dma_bufs.len()
     };
-    assert!(matches!(
-        shared.share_scanouts(&[(4, 128), (5, 128)]).0,
-        Err(Error::DeviceLost)
-    ));
+    let (result, consumed) = shared.share_scanouts(&[(4, 128), (5, 128)]);
+    assert!(matches!(result, Err(Error::DeviceLost)));
+    assert_eq!(consumed, 0, "a lost device imports none of the descriptors");
     let mut turn = shared.try_turn().unwrap();
     assert_eq!(turn.device().backend().dma_bufs.len(), imported);
     drop(turn);
