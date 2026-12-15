@@ -304,7 +304,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .ok_or(Error::Unsupported(
                 "the display's bottom layer is not a two-plane surface",
             ))?;
-        let (source, color_offset, bytes_per_row, height, texture) = self
+        let (source, color_offset, bytes_per_row, height, _width, texture) = self
             .display_copy(layer.surface)
             .ok_or(Error::Unsupported("the surface keeps no device copy"))?;
         let color_bytes = u64::from(bytes_per_row) * u64::from(height);
@@ -466,21 +466,22 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// Starts the read of the device copy of `surface`'s color plane — the
     /// codes its encode wrote, which the host cannot reach through the guest
     /// planes on a GPU without device addresses — into host-cached memory.
-    /// Answers the read, the codes' bytes per row and the plane's height.
+    /// Answers the read, the codes' bytes per row, the plane's height and the
+    /// writer's logical width.
     pub fn begin_display_planes_read_back(
         &mut self,
         key: u64,
         surface: u32,
-    ) -> Result<(ReadBack, u32, u32)> {
+    ) -> Result<(ReadBack, u32, u32, u32)> {
         self.ensure_admission()?;
-        let (source, offset, bytes_per_row, height, texture) = self
+        let (source, offset, bytes_per_row, height, width, texture) = self
             .display_copy(surface)
             .ok_or(Error::Unsupported("the surface keeps no device copy"))?;
         let read = self.begin_buffer_read_back(key, source, offset, bytes_per_row, height)?;
         // The copy is committed: its connection-scoped release must wait
         // for it.
         self.add_readers(super::resources::Readers::Texture, texture);
-        Ok((read, bytes_per_row, height))
+        Ok((read, bytes_per_row, height, width))
     }
 
     fn compose_layers(

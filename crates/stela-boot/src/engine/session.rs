@@ -59,15 +59,15 @@ pub(super) fn begin() {
 }
 
 /// A line of the guest's console.
-pub(super) fn console_line(text: &str, complete: bool) {
+pub(super) fn console_line(text: &str, complete: bool, beginning: bool) {
     SESSION.try_with(|(console, _)| {
         console.line(text);
         // The session's GPU predicate is for GPU diagnostics: `--stop-on-crash`
         // covers any process the kernel says crashed, whether or not it is a
         // GPU client or the capped crash list still has room for its name.
         // A 1024-byte UART fragment can split the marker, so a bounded tail
-        // carries the match into the next fragment.
-        if console.crashed_gpu_client() || saw_crash(text, complete) {
+        // carries the match into the next fragment of the same line.
+        if console.crashed_gpu_client() || saw_crash(text, complete, beginning) {
             note_crash();
         }
     });
@@ -80,11 +80,17 @@ const CRASH: &str = "AMFI: Denying core dump for pid ";
 /// 1024-byte UART fragment still matches. Reset at a completed line.
 static CRASH_TAIL: Exclusive<String> = Exclusive::new(String::new());
 
-/// Whether `CRASH` appears in `text`, alone or continuing from the previous
-/// fragment; keeps at most the marker's prefix for the next fragment.
-fn saw_crash(text: &str, complete: bool) -> bool {
+/// Whether `CRASH` appears in `text`, alone or continuing the previous
+/// fragment of the same line; keeps at most the marker's prefix.
+fn saw_crash(text: &str, complete: bool, beginning: bool) -> bool {
     CRASH_TAIL
         .try_with(|tail| {
+            // Dropped output can start a new line in a later fragment:
+            // joining it to the old tail would assemble a marker that never
+            // existed.
+            if beginning {
+                tail.clear();
+            }
             let mut joined = String::with_capacity(tail.len() + text.len());
             joined.push_str(tail);
             joined.push_str(text);

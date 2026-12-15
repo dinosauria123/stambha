@@ -857,8 +857,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                         // the storage binding is the only write path a
                         // framebuffer-reading pipeline has, so a failure
                         // there fails the pass instead of discarding draws.
-                        Err(error) if self.capabilities.architecture == "HASWELL" => {
-                            let _ = error;
+                        Err(Error::OutOfMemory)
+                            if self.capabilities.architecture == "HASWELL" =>
+                        {
                             ResourceId::NULL
                         }
                         Err(error) => return Err(error),
@@ -2673,13 +2674,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // return only after its own null has landed — so a later occupant's
         // descriptor cannot be erased by a predecessor's deferred null — and
         // another connection's pending null does not hold this one's back.
-        if nulls.is_ok() {
-            let queue = &self.queue;
-            let pending = &self.pending_nulls;
-            self.descriptors.retire_with(|release| {
-                !queue.reads(release) && !pending.iter().any(|(held, ..)| held == release)
-            });
-        }
+        let queue = &self.queue;
+        let pending = &self.pending_nulls;
+        self.descriptors.retire_with(|release| {
+            !queue.reads(release) && !pending.iter().any(|(held, ..)| held == release)
+        });
         self.execution_sets.retire(self.freeable());
         outcome.and(nulls)
     }

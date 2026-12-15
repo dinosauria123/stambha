@@ -98,6 +98,9 @@ pub(in crate::engine) struct DisplayRead {
     pub(in crate::engine) read_back: stela_drivers::gpu::metal::device::resources::ReadBack,
     pub(in crate::engine) bytes_per_row: u32,
     pub(in crate::engine) height: u32,
+    /// The writer's logical width, which a packed (codes) row's pitch can
+    /// pad past; zero for a working image, whose texel pitch covers it.
+    pub(in crate::engine) width: u32,
     /// The bytes of one texel of the working image.
     pub(in crate::engine) texel: u32,
     /// The surface and the texture over it that this read's image belongs to.
@@ -119,11 +122,17 @@ pub(in crate::engine) struct DisplayRead {
 
 impl GpuScanout {
     /// The read still waiting for the CPU's decode: its command buffer's
-    /// serial, the row's bytes and the surface's height.
-    pub(in crate::engine) fn pending(&self) -> Option<(u64, u32, u32)> {
-        self.pending
-            .as_ref()
-            .map(|read| (read.read_back.serial(), read.bytes_per_row, read.height))
+    /// serial, the row's bytes, the surface's height and the writer's logical
+    /// width.
+    pub(in crate::engine) fn pending(&self) -> Option<(u64, u32, u32, u32)> {
+        self.pending.as_ref().map(|read| {
+            (
+                read.read_back.serial(),
+                read.bytes_per_row,
+                read.height,
+                read.width,
+            )
+        })
     }
 
     /// Whether the pending read completed: `None` once the device that made
@@ -307,6 +316,9 @@ impl GpuScanout {
                         read_back,
                         bytes_per_row,
                         height,
+                        // A working image's texel pitch covers its width;
+                        // the packed-row width check does not use this.
+                        width: 0,
                         texel,
                         surface,
                         texture,
@@ -334,13 +346,14 @@ impl GpuScanout {
                     }
                     // The device copy holds the codes the encode wrote; on
                     // this GPU the guest planes the CPU can reach stay zero.
-                    if let Ok((generation, (read_back, bytes_per_row, height))) =
+                    if let Ok((generation, (read_back, bytes_per_row, height, width))) =
                         self.service.begin_display_planes_read_back(0, surface)
                     {
                         self.pending = Some(DisplayRead {
                             read_back,
                             bytes_per_row,
                             height,
+                            width,
                             texel: 4,
                             surface,
                             texture: 0,
@@ -766,6 +779,11 @@ impl Scanout for KmsScanout {
             }
             return Ok(());
         };
+        // A display turning dark cancels any queued restore even if the
+        // driver refuses the power-off.
+        if !lit {
+            cancel_relight();
+        }
         display.set_power(lit).map_err(|error| {
             refuse!(
                 "the GPU's display refused to turn its outputs {state}: {error}",
@@ -780,8 +798,6 @@ impl Scanout for KmsScanout {
             // may itself mode-set and blank the PWM: queue the restore
             // for that flush (as a deferred retime does), not now.
             self.retime_pending = true;
-        } else {
-            cancel_relight();
         }
         Ok(())
     }
@@ -832,12 +848,15 @@ impl KmsScanout {
                 return;
             }
         };
+        // A display turning dark cancels any queued restore even if the
+        // driver refuses the power-off.
+        if !lit {
+            cancel_relight();
+        }
         match display.set_power(lit) {
             Ok(()) => {
                 if lit {
                     request_relight();
-                } else {
-                    cancel_relight();
                 }
                 output::arguments(format_args!("GPU {name}: lid: {what}\n"));
             }
@@ -1024,6 +1043,11 @@ impl KmsScanout {
                         .panel
                         .lid(crate::engine::lid::dark(), panels_only(&display));
                     let lit = self.panel.lit();
+                    // A display turning dark cancels any queued restore even
+                    // if the driver refuses the power-off.
+                    if !lit {
+                        cancel_relight();
+                    }
                     if let Err(error) = display.set_power(lit) {
                         output::arguments(format_args!(
                             "GPU {name}: display refused to turn its outputs {}: {error:?}\n",
@@ -1031,8 +1055,6 @@ impl KmsScanout {
                         ));
                     } else if lit {
                         request_relight();
-                    } else {
-                        cancel_relight();
                     }
                     let (name, _) = self.waiting.swap_remove(index);
                     for (_, fd) in self.waiting.drain(..) {
@@ -1173,6 +1195,13 @@ pub(crate) fn relight_panel(cancels: u64) {
                 output::arguments(format_args!(
                     "GPU panel backlight: power on refused ({error})\n"
                 ));
+                // The power-on did not run: do not restore a level as though
+                // it had. A withdrawn call stays pending; a permanent refusal
+                // (no raw backlight) waits for a later request.
+                if relight_temporary(error) {
+                    relight_retry(cancels);
+                }
+                return;
             }
             // Display-off may land during the power-on itself: undo the
             // power-on rather than leave a panel lit that the guest turned
@@ -1203,9 +1232,14 @@ pub(crate) fn relight_panel(cancels: u64) {
                 Ok(()) => output::arguments(format_args!(
                     "GPU panel backlight: re-applied {level} of {max}\n"
                 )),
-                Err(error) => output::arguments(format_args!(
-                    "GPU panel backlight: re-apply of {level} refused ({error})\n"
-                )),
+                Err(error) => {
+                    output::arguments(format_args!(
+                        "GPU panel backlight: re-apply of {level} refused ({error})\n"
+                    ));
+                    if relight_temporary(error) {
+                        relight_retry(cancels);
+                    }
+                }
             }
         }
         Err(error) => {
@@ -1214,15 +1248,19 @@ pub(crate) fn relight_panel(cancels: u64) {
             ));
             // A posted query can be withdrawn or time out; that is not a
             // permanent refusal. Keep the restore pending with its own
-            // generation unless a display-off or a newer request replaced it,
-            // so the next pump tries again.
-            relight_retry(cancels);
+            // generation unless a display-off or a newer request replaced it.
+            // `-ENODEV` means no raw backlight: a later request may retry, but
+            // this one must not keep the pump asking.
+            if relight_temporary(error) {
+                relight_retry(cancels);
+            }
         }
     }
 }
 
 /// Re-arms the pending bit with `generation` if display-off has not advanced
-/// it, so a temporary backlight-query failure keeps the restore.
+/// it, so a temporary backlight failure keeps the restore, and sets a short
+/// delay so the pump does not repeat the query immediately.
 fn relight_retry(generation: u64) {
     let mut current = RELIGHT.load(Ordering::Acquire);
     loop {
@@ -1234,6 +1272,8 @@ fn relight_retry(generation: u64) {
             .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            let delay = output::counter_hz() / 4;
+            RELIGHT_RETRY_AT.store(host::rdtsc().saturating_add(delay), Ordering::Release);
             return;
         }
         current = RELIGHT.load(Ordering::Acquire);
@@ -1243,6 +1283,19 @@ fn relight_retry(generation: u64) {
 static RELIGHT: AtomicU64 = AtomicU64::new(0);
 const RELIGHT_PENDING: u64 = 1;
 const RELIGHT_GENERATION: u64 = 2;
+
+/// The earliest tick a temporary relight retry may run.
+static RELIGHT_RETRY_AT: AtomicU64 = AtomicU64::new(0);
+
+const EAGAIN: i64 = -11;
+const ETIME: i64 = -62;
+const ETIMEDOUT: i64 = -110;
+
+/// Whether a backlight call failed temporarily (withdrawn or timed out)
+/// rather than permanently (`-ENODEV`: no raw backlight exists).
+fn relight_temporary(error: i64) -> bool {
+    matches!(error, EAGAIN | ETIME | ETIMEDOUT)
+}
 
 /// Whether display-off has advanced the generation since `generation` was
 /// claimed: an in-flight relight then stops before powering the panel.
@@ -1258,6 +1311,8 @@ static SELECTED_BRIGHTNESS: AtomicU32 = AtomicU32::new(0);
 /// operation waits for the GPU service's turn, which a guest's display call
 /// must not: the request is applied on the next GPU pump.
 pub(crate) fn request_relight() {
+    // A new request runs at once, superseding any retry delay.
+    RELIGHT_RETRY_AT.store(0, Ordering::Release);
     RELIGHT.fetch_or(RELIGHT_PENDING, Ordering::AcqRel);
     // Publish through the GPU events path, so the request counts as ready
     // work (`ready_since`) and wakes a core (`call_idle_core` in `notify`)
@@ -1286,6 +1341,10 @@ pub(crate) fn cancel_relight() {
 
 /// Apply a requested backlight re-apply on the GPU pump.
 pub(crate) fn apply_relight() {
+    // A temporary failure waits for its bounded delay before another query.
+    if host::rdtsc() < RELIGHT_RETRY_AT.load(Ordering::Acquire) {
+        return;
+    }
     // Claim the pending bit together with its generation. A wake published
     // concurrently is either claimed with its own generation or left
     // pending for the next pump; it is never consumed with an old one.
@@ -1315,6 +1374,7 @@ pub(crate) fn apply_relight() {
 /// pump was inside its event consumption is still applied.
 pub(crate) fn relight_pending() -> bool {
     RELIGHT.load(Ordering::Acquire) & RELIGHT_PENDING != 0
+        && host::rdtsc() >= RELIGHT_RETRY_AT.load(Ordering::Acquire)
 }
 
 /// The connectors `display` shows on, the one that paces it first, which

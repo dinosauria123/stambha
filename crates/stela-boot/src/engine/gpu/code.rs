@@ -230,7 +230,9 @@ extern "C" fn stela_libc_code_alloc(size: usize) -> *mut c_void {
 
 #[unsafe(no_mangle)]
 extern "C" fn stela_libc_code_release(address: *mut c_void, size: usize) -> c_int {
-    release(address as u64, size).map_or_else(|error| error, |()| 0)
+    // LLVM's adapter recognizes a negative errno; a positive one reads as
+    // success and leaves the mapping retained.
+    release(address as u64, size).map_or_else(|error| -error, |()| 0)
 }
 
 #[unsafe(no_mangle)]

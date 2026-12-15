@@ -1020,7 +1020,7 @@ pub(super) fn write_guest_output(taken: console_lines::Queued, more: impl FnMut(
         }
         writing.write(guest_dropped, more, |fragment| {
             guest_line(fragment);
-            session::console_line(&fragment.text, fragment.complete);
+            session::console_line(&fragment.text, fragment.complete, fragment.beginning);
             let crashes = GUEST_WATCH.try_with(|watch| {
                 watch.line(now, &fragment.text, fragment.beginning);
                 watch.driver_crashes()

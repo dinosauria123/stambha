@@ -850,7 +850,7 @@ impl Scanout for GopScanout {
         let Some(gpu) = self.gpu.as_mut() else {
             return Ok(());
         };
-        let Some((serial, bytes_per_row, surface_height)) = gpu.pending() else {
+        let Some((serial, bytes_per_row, surface_height, writer_width)) = gpu.pending() else {
             // Presents can be rare while the guest is busy; the vblank flush
             // reads the last surface on its own timer instead, and presents
             // what the guest rendered.
@@ -969,7 +969,7 @@ impl Scanout for GopScanout {
                     // only part of the frame while marking all of it as the
                     // GPU's read-back.
                     || rows < height
-                    || (codes && bpr < row_bytes)
+                    || (codes && (bpr < row_bytes || (writer_width as usize) < width))
                     // A color-only packed read carries no alpha: it may
                     // stand for a premultiplied layer alone. A straight
                     // layer keeps the CPU composition, which weights color

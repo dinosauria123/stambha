@@ -664,14 +664,19 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let mut kept = VecDeque::new();
         let mut outcome = Ok(());
         for (release, array, first, length) in core::mem::take(&mut self.pending_nulls) {
-            if outcome.is_err() || self.queue.reads(&release) {
+            // Only this run's own readers keep it queued; one failed run
+            // must not hold back another array's ready runs. The first
+            // error is still reported at the end.
+            if self.queue.reads(&release) {
                 kept.push_back((release, array, first, length));
                 continue;
             }
             let mut failed = false;
             for index in first..first.saturating_add(length) {
                 if let Err(error) = self.null_descriptor(array, index) {
-                    outcome = Err(error);
+                    if outcome.is_ok() {
+                        outcome = Err(error);
+                    }
                     failed = true;
                     break;
                 }

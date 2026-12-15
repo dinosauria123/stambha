@@ -604,14 +604,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     }
 
     /// The device copy of IOSurface `surface`'s planes as a buffer the copy
-    /// engine reads, that copy's two plane layouts and the surface's height,
-    /// when the copy holds the current frame. Raw-address shader stores do
-    /// not reach memory on a GPU without device addresses (Haswell), so the
-    /// display takes the copy with the copy engine instead.
+    /// engine reads, that copy's two plane layouts, the surface's height and
+    /// its logical width, when the copy holds the current frame. Raw-address
+    /// shader stores do not reach memory on a GPU without device addresses
+    /// (Haswell), so the display takes the copy with the copy engine instead.
     pub(in crate::metal::device) fn display_copy(
         &self,
         surface: u32,
-    ) -> Option<(BufferRef, u64, u32, u32, u32)> {
+    ) -> Option<(BufferRef, u64, u32, u32, u32, u32)> {
         self.resources
             .extended_planes
             .iter()
@@ -646,6 +646,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     color_offset,
                     copy.color_bytes_per_row,
                     height as u32,
+                    texture.descriptor.width as u32,
                     id,
                 ))
             })
