@@ -357,8 +357,12 @@ impl GpuScanout {
                     }
                     // The device copy holds the codes the encode wrote; on
                     // this GPU the guest planes the CPU can reach stay zero.
-                    if let Ok((generation, (read_back, bytes_per_row, height, width))) =
-                        self.service.begin_display_planes_read_back(0, surface)
+                    // A presenting packed read carries no alpha, so it can
+                    // stand only for a premultiplied single layer: do not
+                    // copy it for a straight-alpha offer the decoder discards.
+                    if !(present && !self.simple_premultiplied)
+                        && let Ok((generation, (read_back, bytes_per_row, height, width))) =
+                            self.service.begin_display_planes_read_back(0, surface)
                     {
                         self.pending = Some(DisplayRead {
                             read_back,
@@ -1252,6 +1256,10 @@ pub(crate) fn relight_panel(cancels: u64, request: u64) {
                     output::arguments(format_args!(
                         "GPU panel backlight: re-apply of {level} refused ({error})\n"
                     ));
+                    if relight_cancelled(cancels) {
+                        undo_relight_power_on(cancels);
+                        return;
+                    }
                     if relight_temporary(error) {
                         relight_retry(cancels, request);
                     }

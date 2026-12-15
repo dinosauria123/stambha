@@ -711,8 +711,24 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         readers.insert(slot, scope);
     }
 
+    /// Refuses a decoded block texture on a device whose decode kernels have
+    /// no buffer device addresses to reach their arguments with: creation,
+    /// writes and commits then agree instead of queuing a decode the recorder
+    /// refuses at commit.
+    fn ensure_decodable(&self, descriptor: &TextureDescriptor) -> Result<()> {
+        if descriptor.pixel_format.describe().decoder().is_some()
+            && !self.backend.physical_device().features.buffer_device_address
+        {
+            return Err(Error::Unsupported(
+                "decoded block textures need buffer device addresses",
+            ));
+        }
+        Ok(())
+    }
+
     /// `newTextureWithDescriptor:`.
     pub fn new_texture(&mut self, descriptor: &TextureDescriptor) -> Result<TextureId> {
+        self.ensure_decodable(descriptor)?;
         let start = self.timing.now();
         let plan = resource::texture(&self.capabilities, descriptor)?;
         let start = self.timing.since(Phase::TexturePlan, start);
@@ -943,15 +959,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     // call that needs one now must not fail while either
                     // could return: ask the queue and empty the recycle
                     // cache, which costs only recreating a texture, then
-                    // retry as a commit would. A lost device stays lost:
-                    // report it rather than retrying into exhaustion.
-                    if self.poll() == Err(Error::DeviceLost) {
-                        return Err(Error::DeviceLost);
-                    }
+                    // retry as a commit would. A lost device stays lost and
+                    // any other poll error (a failed invalidation) reaches
+                    // the caller here, before any descriptor is written.
+                    self.poll()?;
                     let _ = self.trim_recycled(0, 0);
-                    if self.poll() == Err(Error::DeviceLost) {
-                        return Err(Error::DeviceLost);
-                    }
+                    self.poll()?;
                     allocated = self.descriptors.allocate_run(HeapArray::SampledImages, run);
                 }
                 match allocated {
@@ -995,16 +1008,17 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // kept for reuse hold theirs too. Poll, empty the recycle cache
             // (which costs only recreating a texture), poll again, and retry
             // instead of refusing a texture the next commit would have
-            // allowed. A lost device stays lost (and the sampled run
-            // already written is unwound) rather than reporting exhaustion.
-            if self.poll() == Err(Error::DeviceLost) {
+            // allowed. Any poll error (a lost device or a failed
+            // invalidation) unwinds the sampled run already written and
+            // reaches the caller.
+            if let Err(error) = self.poll() {
                 self.fail_run(HeapArray::SampledImages, sampled, sampled_run, sampled_run);
-                return Err(Error::DeviceLost);
+                return Err(error);
             }
             let _ = self.trim_recycled(0, 0);
-            if self.poll() == Err(Error::DeviceLost) {
+            if let Err(error) = self.poll() {
                 self.fail_run(HeapArray::SampledImages, sampled, sampled_run, sampled_run);
-                return Err(Error::DeviceLost);
+                return Err(error);
             }
             first = self.descriptors.allocate_run(HeapArray::StorageImages, levels);
         }
@@ -3066,6 +3080,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         descriptor: &TextureDescriptor,
         offset: Option<u64>,
     ) -> Result<TextureId> {
+        self.ensure_decodable(descriptor)?;
         if self.resources.heaps.get(id.0)?.sparse.is_some() {
             ensure(offset.is_none(), "sparse heaps place textures themselves")?;
             return self.new_sparse_texture(id, descriptor);

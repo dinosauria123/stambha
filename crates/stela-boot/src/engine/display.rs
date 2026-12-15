@@ -484,10 +484,29 @@ fn srgb_level(value: f32) -> u8 {
     SRGB_LEVELS.partition_point(|&threshold| threshold < value) as u8
 }
 
+/// The display level of a linear color value for a surface written through a
+/// linear XR10 view: the plane rounds the value to its 10-bit code (nearest,
+/// ties to even), and the decoder maps that code back to eight bits, so round
+/// to the code first to match the plane exactly.
+#[cfg(feature = "nvk")]
+fn linear_level(value: f32) -> u8 {
+    if !(value > 0.0) {
+        return 0;
+    }
+    if value >= 1.0 {
+        return 255;
+    }
+    let scaled = value * 510.0 + 384.0;
+    let floor = scaled as u32;
+    let fraction = scaled - floor as f32;
+    let code = floor + u32::from(fraction > 0.5 || fraction == 0.5 && floor & 1 == 1);
+    ((code - 383) / 2) as u8
+}
+
 /// One channel of a working image's texel as a display level: the texel is
 /// RGBA half floats when `texel` is eight bytes and RGBA full floats when
-/// sixteen. Color channels of a writer through an sRGB XR10 view are linear
-/// values and take the sRGB encode the plane's codes hold.
+/// sixteen. Color channels of a writer through an XR10 view are linear values
+/// and take the encoding the plane's codes hold; alpha stays linear.
 #[cfg(feature = "nvk")]
 fn texel_channel(texel: usize, source: &[u8], at: usize, channel: usize, srgb: bool) -> u8 {
     let base = at + channel * (texel / 4);
@@ -496,8 +515,12 @@ fn texel_channel(texel: usize, source: &[u8], at: usize, channel: usize, srgb: b
     } else {
         half_to_f32(source[base], source[base + 1])
     };
-    if srgb && channel < 3 {
-        srgb_level(value)
+    if channel < 3 {
+        if srgb {
+            srgb_level(value)
+        } else {
+            linear_level(value)
+        }
     } else {
         (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
     }
