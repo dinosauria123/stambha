@@ -191,19 +191,16 @@ impl Sysroot {
                     return false;
                 }
                 let files = String::from_utf8_lossy(&files.stdout);
-                let mut any = false;
-                for line in files.lines() {
-                    let line = line.trim();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    let file = std::path::Path::new(line);
-                    if !file.is_file() || !file.starts_with(&libdir) {
-                        return false;
-                    }
-                    any = true;
-                }
-                any
+                // `--libfiles` prints the paths as shell words: LLVM's
+                // shared component libraries can share one line.
+                let Some(words) = shlex::split(&files) else {
+                    return false;
+                };
+                !words.is_empty()
+                    && words.iter().all(|word| {
+                        let file = std::path::Path::new(word);
+                        file.is_file() && file.starts_with(&libdir)
+                    })
             })
             .map_or(String::new(), |path| {
                 format!("llvm-config = '{}'\n", slashed(&path))

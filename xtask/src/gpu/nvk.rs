@@ -1510,20 +1510,25 @@ pub fn build(jobs: u16) -> Result<()> {
             members.iter().map(|unit| &unit.output),
         )?;
     }
+    // A failed publication must not leave a record naming a mixed archive
+    // or a stale response file: image-test accepts the record and reads the
+    // response files directly.
+    let unpublish = |directory: &std::path::PathBuf, linked: &std::path::PathBuf| {
+        for name in ["libstela-vulkan.a", "libstela-nvk.a"] {
+            let _ = fs::remove_file(directory.join(name));
+            let _ = fs::remove_file(directory.join(format!("{name}.tmp")));
+            let _ = fs::remove_file(directory.join(format!("{name}.rsp")));
+            let _ = fs::remove_file(directory.join(format!("{name}.a.rsp")));
+        }
+        let _ = fs::remove_file(linked);
+    };
     for name in ["libstela-vulkan.a", "libstela-nvk.a"] {
         if let Err(error) =
             fs::rename(directory.join(format!("{name}.tmp")), directory.join(name))
         {
             // A mixed pair (one new archive, one old) must not survive: the
-            // archive-existence check would accept it. Remove both archives,
-            // their staged response files and the driver record, so the next
-            // build rebuilds instead of linking the mixture.
-            for name in ["libstela-vulkan.a", "libstela-nvk.a"] {
-                let _ = fs::remove_file(directory.join(name));
-                let _ = fs::remove_file(directory.join(format!("{name}.tmp")));
-                let _ = fs::remove_file(directory.join(format!("{name}.rsp")));
-            }
-            let _ = fs::remove_file(&linked);
+            // archive-existence check would accept it.
+            unpublish(&directory, &linked);
             return Err(error.into());
         }
     }
@@ -1532,8 +1537,11 @@ pub fn build(jobs: u16) -> Result<()> {
     // `libstela-vulkan.rsp`: publish the expected names after both archives.
     for name in ["libstela-vulkan", "libstela-nvk"] {
         let staged = directory.join(format!("{name}.a.rsp"));
-        if staged.is_file() {
-            fs::rename(staged, directory.join(format!("{name}.rsp")))?;
+        if staged.is_file()
+            && let Err(error) = fs::rename(&staged, directory.join(format!("{name}.rsp")))
+        {
+            unpublish(&directory, &linked);
+            return Err(error.into());
         }
     }
     if changed {

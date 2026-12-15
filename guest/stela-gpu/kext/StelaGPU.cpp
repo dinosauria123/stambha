@@ -1,6 +1,5 @@
 #include "StelaGPU.h"
 #include "host_record.h"
-#include "ioreg_dump.h"
 
 #include <IOKit/IOLib.h>
 #include <StelaGPU/Interface.h>
@@ -16,12 +15,6 @@ StelaGPU::start(IOService *provider)
 	if (!IOAccelerator::start(provider)) {
 		return false;
 	}
-	/*
-	 * Record which services hold the registry busy while this boot starts
-	 * macOS. Start this before the gate so a gate failure still leaves the
-	 * report; stela.efi writes console lines to EFI/stela/boot.log.
-	 */
-	stelaStartIORegDump();
 	if (!attachGate(provider)) {
 		stop(provider);
 		return false;
