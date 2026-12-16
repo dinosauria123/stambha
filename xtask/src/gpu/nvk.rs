@@ -1231,7 +1231,7 @@ fn units(
     }
     for name in LIBC {
         let mut arguments = common.to_vec();
-        arguments.extend(["-O2", "-ffreestanding", "-c"].map(str::to_owned));
+        arguments.extend(["-DSTELA_BOOT_IMAGE", "-O2", "-ffreestanding", "-c"].map(str::to_owned));
         arguments.push(
             compat
                 .join("libc")

@@ -1351,11 +1351,29 @@ void *dlopen(const char *file, int flags)
  * external calls in JITted code -- memcpy and friends, libm calls, the
  * 128-bit helpers -- through DynamicLibrary, which ends here. Answer
  * from the functions linked into this image: the compat libc's own,
- * the memory/string functions the Rust runtime links, and the
- * compiler-rt 128-bit helpers. Externals that no link config here
- * guarantees are weak references, so an absent one reads as NULL (the
- * lookup then fails at resolution, logged by RuntimeDyld) instead of
- * breaking the link. */
+ * stela-linux's string functions, the memory/string functions the Rust
+ * runtime links, and compiler_builtins' 128-bit helpers.
+ *
+ * In stela.efi every symbol the table names is linked, so reference them
+ * strongly. On COFF, `#pragma weak` emits a weak external with a local
+ * absolute default symbol, which in a whole-image link shadows
+ * compiler_builtins' own weak definitions and leaves every call to those
+ * helpers in the image (memmove, __multi3, __udivti3, ...) pointing at an
+ * address no section maps. The standalone ELF links of Mesa's probes and
+ * the libc tests have no compiler_builtins, so they keep weak references
+ * there and an absent helper reads as NULL. */
+#ifdef STELA_BOOT_IMAGE
+extern void __multi3(void);
+extern void __udivti3(void);
+extern void __umodti3(void);
+extern void __divti3(void);
+extern void __modti3(void);
+extern void __ashlti3(void);
+extern void __ashrti3(void);
+extern void __lshrti3(void);
+extern void __udivmodti4(void);
+extern void __divmodti4(void);
+#else
 #pragma weak memcpy
 #pragma weak memset
 #pragma weak memmove
@@ -1415,6 +1433,7 @@ extern void __divmodti4(void);
 #pragma weak __lshrti3
 #pragma weak __udivmodti4
 #pragma weak __divmodti4
+#endif
 
 static const struct {
 	const char *name;
@@ -1479,7 +1498,7 @@ static const struct {
 	{ "srand", (void *)&srand },
 	{ "getenv", (void *)&getenv },
 	{ "strerror", (void *)&strerror },
-	/* libm: this libc's, and the weak references above for the rest. */
+	/* libm: this libc's own and the ones linked from it. */
 	{ "copysign", (void *)&copysign },
 	{ "copysignf", (void *)&copysignf },
 	{ "ldexp", (void *)&ldexp },
@@ -1520,7 +1539,7 @@ static const struct {
 	{ "round", (void *)&round },
 	{ "trunc", (void *)&trunc },
 	{ "rint", (void *)&rint },
-	/* 128-bit compiler-rt helpers, where the link provides them. */
+	/* 128-bit compiler_builtins helpers. */
 	{ "__multi3", (void *)&__multi3 },
 	{ "__udivti3", (void *)&__udivti3 },
 	{ "__umodti3", (void *)&__umodti3 },
