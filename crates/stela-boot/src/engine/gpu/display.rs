@@ -487,6 +487,7 @@ pub(in crate::engine) fn compose_framebuffer(
     // untransformed layer covers the scanout: a crop or a smaller source
     // rectangle would write the working image outside it.
     let [screen_width, screen_height] = screen;
+    let was_simple = gpu.simple_offer;
     gpu.simple_offer = layers.len() == 1
         && layers[0].source == layers[0].destination
         && layers[0].source[0] == 0
@@ -499,9 +500,14 @@ pub(in crate::engine) fn compose_framebuffer(
         gpu.offer_key = key;
         gpu.offer_counter = gpu.offer_counter.wrapping_add(1);
     }
+    // Only the transition into an offer a presenting read can use starts
+    // at once; later offers of the same eligibility leave the interval to
+    // the probe timer, so a fast swap stream does not submit one
+    // full-image copy per offer.
+    let eligible = present && gpu.simple_offer && !was_simple;
     match start {
-        true => gpu.start_probe(present),
-        false => Ok(()),
+        true if eligible => gpu.start_probe(present),
+        _ => Ok(()),
     }
 }
 

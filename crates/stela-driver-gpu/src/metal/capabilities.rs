@@ -954,6 +954,10 @@ impl Derivation<'_> {
             // the support query on the native feature check (hasvk reports
             // fragment_shader_barycentric=false).
             && requirement.name != "shader barycentric coordinates"
+            // Statistic sampling accumulates through a buffer device
+            // address, which Haswell lacks: the shim must not claim the
+            // capability its real prerequisites refuse.
+            && requirement.name != "statistic counters"
         {
             return None;
         }

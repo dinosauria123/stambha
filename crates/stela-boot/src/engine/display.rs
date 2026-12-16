@@ -459,15 +459,89 @@ const fn srgb_linear(encoded: f64) -> f64 {
     }
 }
 
+/// The plane encoder's binary32 sum of an sRGB-encoded value into a code
+/// (`metal_abi.c`'s `xr_code`).
+#[cfg(feature = "nvk")]
+const fn srgb_scaled(encoded: f32) -> f32 {
+    encoded * 510.0f32 + 384.0f32
+}
+
+/// The 10-bit code the plane encoder gives a non-negative linear value:
+/// its binary32 sRGB curve and nearest-even rounding (metal_abi.c's
+/// `xr_code`), clamped to the plane's range.
+#[cfg(feature = "nvk")]
+const fn srgb_code(value: f32) -> u32 {
+    let encoded = if value <= 0.0031308f32 {
+        value * 12.92f32
+    } else {
+        let curve = srgb_exp(srgb_ln(value as f64) / 2.4) as f32;
+        curve * 1.055f32 - 0.055f32
+    };
+    let scaled = srgb_scaled(encoded);
+    let floor = scaled as u32;
+    let fraction = scaled - floor as f32;
+    let code = floor + if fraction > 0.5 || fraction == 0.5 && floor & 1 == 1 {
+        1
+    } else {
+        0
+    };
+    if code > 1023 {
+        1023
+    } else {
+        code
+    }
+}
+
+/// The smallest linear value whose plane code reaches display `level`
+/// (`1..=255`). The code's binary32 sum rounds in steps of its own ULP, so
+/// the boundary is found through that sum first and only then through the
+/// curve's binary32 rounding: a value on the even side of a tie stays at
+/// the lower level, as the plane does.
+#[cfg(feature = "nvk")]
+const fn srgb_threshold(level: u32) -> f32 {
+    // Every level's first code is odd (383 + 2*level): its midpoint ties
+    // to the even code below, so the smallest sum of this level is the
+    // next representable float above the midpoint.
+    let boundary = 383 + 2 * level;
+    let midpoint = (boundary as f32) - 0.5f32;
+    let sum = f32::from_bits(midpoint.to_bits() + 1);
+    // The encoded value whose sum reaches `sum`, through the encoder's own
+    // binary32 multiply-add.
+    let estimate = ((sum as f64 - 384.0) / 510.0) as f32;
+    let mut bits = estimate.to_bits();
+    while bits > 0 && srgb_scaled(f32::from_bits(bits - 1)) >= sum {
+        bits -= 1;
+    }
+    while srgb_scaled(f32::from_bits(bits)) < sum {
+        bits += 1;
+    }
+    let encoded = f32::from_bits(bits);
+    // The linear value that encodes to it; the ULP walk above the estimate
+    // only settles the curve's own binary32 rounding.
+    let estimate = if encoded <= 0.04045f32 {
+        encoded / 12.92f32
+    } else {
+        srgb_linear(encoded as f64) as f32
+    };
+    let mut bits = estimate.to_bits();
+    while bits > 0 && srgb_code(f32::from_bits(bits - 1)) >= boundary {
+        bits -= 1;
+    }
+    while srgb_code(f32::from_bits(bits)) < boundary {
+        bits += 1;
+    }
+    f32::from_bits(bits)
+}
+
 /// Linear values at which an sRGB XR10 plane code's display level starts
 /// the next level: the 10-bit code rounds to the nearest even code, whose
-/// 8-bit display level changes at encoded `(level + 0.25) / 255`.
+/// 8-bit display level changes at the code's boundary.
 #[cfg(feature = "nvk")]
 static SRGB_LEVELS: [f32; 255] = {
     let mut levels = [0.0f32; 255];
     let mut level = 0;
     while level < 255 {
-        levels[level] = srgb_linear((level as f64 + 0.25) / 255.0) as f32;
+        levels[level] = srgb_threshold(level as u32 + 1);
         level += 1;
     }
     levels
@@ -484,7 +558,8 @@ fn srgb_level(value: f32) -> u8 {
     if value >= 1.0 {
         return 255;
     }
-    SRGB_LEVELS.partition_point(|&threshold| threshold < value) as u8
+    // A threshold is the first value of its level, so equality counts.
+    SRGB_LEVELS.partition_point(|&threshold| threshold <= value) as u8
 }
 
 /// The display level of a linear color value for a surface written through a
@@ -929,11 +1004,12 @@ impl Scanout for GopScanout {
         {
             // A layered offer can create the read state without starting a
             // read; the next offer, now eligible, must start one at once
-            // rather than wait for the probe timer. Only an offer with no
-            // read pending starts, so repeated offers keep the timer.
+            // rather than wait for the probe timer. Repeated offers of the
+            // same eligibility leave the interval to the timer.
+            let had_pending = self.gpu.as_ref().is_some_and(|gpu| gpu.pending().is_some());
             let start = self.gpu.as_ref().is_none_or(|gpu| gpu.pending().is_none());
             let screen = [self.mode.width, self.mode.height];
-            if let Err(reason) = crate::engine::gpu::display::compose_framebuffer(
+            match crate::engine::gpu::display::compose_framebuffer(
                 &mut self.gpu,
                 layers,
                 physical,
@@ -941,11 +1017,22 @@ impl Scanout for GopScanout {
                 start,
                 screen,
             ) {
-                static REFUSED: AtomicBool = AtomicBool::new(false);
-                if !REFUSED.swap(true, Ordering::Relaxed) {
-                    crate::output::arguments(format_args!(
-                        "GPU WORKING probe declined: {reason}\n"
-                    ));
+                Ok(()) => {
+                    // A transition started this interval's read: keep the
+                    // probe timer from starting another before it elapses.
+                    if !had_pending
+                        && self.gpu.as_ref().is_some_and(|gpu| gpu.pending().is_some())
+                    {
+                        self.next_probe = host::rdtsc().saturating_add(self.probe_every);
+                    }
+                }
+                Err(reason) => {
+                    static REFUSED: AtomicBool = AtomicBool::new(false);
+                    if !REFUSED.swap(true, Ordering::Relaxed) {
+                        crate::output::arguments(format_args!(
+                            "GPU WORKING probe declined: {reason}\n"
+                        ));
+                    }
                 }
             }
         }

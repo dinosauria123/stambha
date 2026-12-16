@@ -423,6 +423,17 @@ impl CommandBuffer {
             pass.visibility_results == visibility_buffer.is_some(),
             "the visibility result buffer was not resolved",
         )?;
+        // Accumulating a pass's occlusion results adds them in a compute
+        // kernel that reads and writes through buffer device addresses.
+        // Without them the native recorder would reject the whole command
+        // buffer at commit, so refuse the pass before recording it.
+        ensure(
+            !matches!(
+                visibility_buffer,
+                Some((_, VisibilityResultType::Accumulate))
+            ) || self.bindings.buffer_addresses,
+            "accumulating visibility results need a buffer device address",
+        )?;
         let pass_samples = pass.samples()?;
         let imageblock = self.pass_imageblock(resolver, &pass)?;
         self.bindings.reset();
