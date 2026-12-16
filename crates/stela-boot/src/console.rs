@@ -993,10 +993,7 @@ const GUEST_FLUSH_TICKS: u64 = 3_000_000;
 /// offer again rather than dropping them from the grid.
 pub fn guest(bytes: &[u8]) -> bool {
     with_consoles(|active, _| {
-        let Some(text) = active
-            .as_mut()
-            .filter(|text| text.screen.available())
-        else {
+        let Some(text) = active.as_mut().filter(|text| text.screen.available()) else {
             return;
         };
         for &byte in bytes {

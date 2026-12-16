@@ -1403,6 +1403,12 @@ const RELIGHT_GENERATION: u64 = 2;
 /// applies retires the obligation without turning the panel off.
 static RELIGHT_UNDO: AtomicBool = AtomicBool::new(false);
 
+/// Whether the guest's latest display request wants the panel lit: a wake
+/// sets it and a display-off clears it. Compensation for a canceled relight
+/// runs only while it is clear, so a wake that failed while the guest still
+/// wants the panel on cannot power it off.
+static DISPLAY_ON: AtomicBool = AtomicBool::new(false);
+
 /// The identity of the newest relight request: routing a fresh wake must
 /// clear an older failure's retry delay, and publish the deadline with the
 /// identity it belongs to so an old retry cannot delay the new wake.
@@ -1460,6 +1466,7 @@ pub(crate) fn request_relight() {
     // identity makes an older failed attempt's deadline stale.
     RELIGHT_REQUEST.fetch_add(1, Ordering::AcqRel);
     RELIGHT_RETRY_AT.store(0, Ordering::Release);
+    DISPLAY_ON.store(true, Ordering::Release);
     RELIGHT.fetch_or(RELIGHT_PENDING, Ordering::AcqRel);
     // Publish through the GPU events path, so the request counts as ready
     // work (`ready_since`) and wakes a core (`call_idle_core` in `notify`)
@@ -1476,6 +1483,7 @@ pub(crate) fn request_relight() {
 /// generation happen in one transition, so a wake published afterwards
 /// keeps its own generation and remains runnable.
 pub(crate) fn cancel_relight() {
+    DISPLAY_ON.store(false, Ordering::Release);
     let mut current = RELIGHT.load(Ordering::Acquire);
     loop {
         let next = (current & !RELIGHT_PENDING).wrapping_add(RELIGHT_GENERATION);
@@ -1508,7 +1516,11 @@ pub(crate) fn apply_relight() {
         if current & RELIGHT_PENDING == 0 {
             // A canceled predecessor's power-on awaited a wake that was
             // itself canceled: compensate now, before no pump runs again.
-            if RELIGHT_UNDO.swap(false, Ordering::AcqRel)
+            // Only an off request asks for that: a wake that failed while
+            // the guest still wants the panel lit leaves it on and keeps the
+            // obligation for the next display-off.
+            if !DISPLAY_ON.load(Ordering::Acquire)
+                && RELIGHT_UNDO.swap(false, Ordering::AcqRel)
                 && let Err(error) = client::backlight_power(false)
             {
                 output::arguments(format_args!(
@@ -1540,7 +1552,9 @@ pub(crate) fn apply_relight() {
 /// compensation for a canceled relight ([`RELIGHT_UNDO`]) keeps it ready too.
 pub(crate) fn relight_pending() -> bool {
     let pending = RELIGHT.load(Ordering::Acquire) & RELIGHT_PENDING != 0;
-    let undo = RELIGHT_UNDO.load(Ordering::Acquire);
+    // An obligation is work only while the display is off; with the panel
+    // wanted on it is retired by the next successful wake.
+    let undo = RELIGHT_UNDO.load(Ordering::Acquire) && !DISPLAY_ON.load(Ordering::Acquire);
     (pending || undo) && relight_delay().is_none()
 }
 
@@ -1548,9 +1562,8 @@ pub(crate) fn relight_pending() -> bool {
 /// on a temporary failure's bounded delay, or a compensation waits on one.
 pub(crate) fn relight_wake_at() -> Option<u64> {
     let pending = RELIGHT.load(Ordering::Acquire) & RELIGHT_PENDING != 0;
-    (pending || RELIGHT_UNDO.load(Ordering::Acquire))
-        .then(relight_delay)
-        .flatten()
+    let undo = RELIGHT_UNDO.load(Ordering::Acquire) && !DISPLAY_ON.load(Ordering::Acquire);
+    (pending || undo).then(relight_delay).flatten()
 }
 
 /// The connectors `display` shows on, the one that paces it first, which
@@ -1829,9 +1842,7 @@ pub(in crate::engine) fn take_from(
                     // panel workaround): no late connector can appear, so
                     // its node is closed rather than awaited, and another
                     // GPU's node stays eligible.
-                    output::arguments(format_args!(
-                        "GPU {name}: display disabled, not awaited\n"
-                    ));
+                    output::arguments(format_args!("GPU {name}: display disabled, not awaited\n"));
                     client::close_descriptor(fd);
                     continue;
                 }
@@ -1923,10 +1934,7 @@ fn name_hash(name: &str) -> u64 {
 /// Record that `address`'s display side is disabled: no late connector will
 /// appear on it.
 pub(in crate::engine) fn disable_late_display(address: impl core::fmt::Display) {
-    LATE_DISPLAY_OFF.store(
-        name_hash(&alloc::format!("{address}")),
-        Ordering::Release,
-    );
+    LATE_DISPLAY_OFF.store(name_hash(&alloc::format!("{address}")), Ordering::Release);
 }
 
 fn late_display_disabled(name: &str) -> bool {

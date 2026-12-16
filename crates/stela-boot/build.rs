@@ -23,8 +23,7 @@ fn archive_has_symbol(path: &std::path::Path, symbol: &str) -> bool {
         return false;
     };
     let needle = symbol.as_bytes();
-    needle.len() <= bytes.len()
-        && bytes.windows(needle.len()).any(|w| w == needle)
+    needle.len() <= bytes.len() && bytes.windows(needle.len()).any(|w| w == needle)
 }
 
 fn main() {

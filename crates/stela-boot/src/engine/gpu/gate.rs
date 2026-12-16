@@ -847,6 +847,12 @@ static UNREACHED: AtomicU64 = AtomicU64::new(0);
 
 /// Counts a call the gate served: the PE that rang runs no guest code until
 /// it returns, so a call that holds the service long is guest time lost.
+/// A standalone turn (an interrupt's completion look) found the device
+/// lost, the same trusted crash stop a served call's `Served::lost` gives.
+fn lost() {
+    crate::engine::session::note_crash();
+}
+
 fn served(served: Served) {
     // A real device loss, the service's own trusted status, is the crash a
     // dev boot stops at (`--stop-on-crash`). Guest-supplied report text
@@ -1359,16 +1365,8 @@ fn report_lock(tsc_hz: u64) {
             let waited = calls.waited.load(Ordering::Relaxed);
             // `then_some` evaluates its argument even when the condition is
             // false; a zero key would then underflow before being filtered.
-            (key != 0 && (held | waited | compiled) != 0).then(|| {
-                (
-                    key - 1,
-                    held,
-                    waited,
-                    longest_wait,
-                    compiled,
-                    deferrals,
-                )
-            })
+            (key != 0 && (held | waited | compiled) != 0)
+                .then(|| (key - 1, held, waited, longest_wait, compiled, deferrals))
         })
         .collect();
     if rows.is_empty() {
@@ -1519,6 +1517,7 @@ fn service(
             stack,
             run,
             report,
+            loss: lost,
             trace,
             trace_enabled: TRACE_ENABLED,
             note,

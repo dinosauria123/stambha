@@ -377,7 +377,8 @@ fn take_screen() -> bool {
 /// The float of a little-endian IEEE binary16 in `lo`, `hi`, without libm:
 /// a half's sign, exponent and mantissa become an f32's bits.
 #[cfg(feature = "nvk")]
-fn half_to_f32(lo: u8, hi: u8) -> f32 {    let half = u16::from_le_bytes([lo, hi]) as u32;
+fn half_to_f32(lo: u8, hi: u8) -> f32 {
+    let half = u16::from_le_bytes([lo, hi]) as u32;
     let sign = (half & 0x8000) << 16;
     let exponent = half & 0x7c00;
     let mantissa = half & 0x03ff;
@@ -480,16 +481,13 @@ const fn srgb_code(value: f32) -> u32 {
     let scaled = srgb_scaled(encoded);
     let floor = scaled as u32;
     let fraction = scaled - floor as f32;
-    let code = floor + if fraction > 0.5 || fraction == 0.5 && floor & 1 == 1 {
-        1
-    } else {
-        0
-    };
-    if code > 1023 {
-        1023
-    } else {
-        code
-    }
+    let code = floor
+        + if fraction > 0.5 || fraction == 0.5 && floor & 1 == 1 {
+            1
+        } else {
+            0
+        };
+    if code > 1023 { 1023 } else { code }
 }
 
 /// The smallest linear value whose plane code reaches display `level`
@@ -912,7 +910,9 @@ impl Scanout for GopScanout {
         #[cfg(not(feature = "nvk"))]
         {
             let _ = on;
-            Err(refuse!("the firmware framebuffer cannot change its power state"))
+            Err(refuse!(
+                "the firmware framebuffer cannot change its power state"
+            ))
         }
     }
 
@@ -1020,8 +1020,7 @@ impl Scanout for GopScanout {
                 Ok(()) => {
                     // A transition started this interval's read: keep the
                     // probe timer from starting another before it elapses.
-                    if !had_pending
-                        && self.gpu.as_ref().is_some_and(|gpu| gpu.pending().is_some())
+                    if !had_pending && self.gpu.as_ref().is_some_and(|gpu| gpu.pending().is_some())
                     {
                         self.next_probe = host::rdtsc().saturating_add(self.probe_every);
                     }
@@ -1045,9 +1044,10 @@ impl Scanout for GopScanout {
     /// probe is due.
     fn queued(&self) -> bool {
         #[cfg(feature = "nvk")]
-        let queued = self.gpu.as_ref().is_some_and(|gpu| {
-            gpu.pending().is_some() || host::rdtsc() >= self.next_probe
-        });
+        let queued = self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.pending().is_some() || host::rdtsc() >= self.next_probe);
         #[cfg(not(feature = "nvk"))]
         let queued = false;
         queued
@@ -1061,69 +1061,69 @@ impl Scanout for GopScanout {
         return Ok(());
         #[cfg(feature = "nvk")]
         {
-        let width = self.mode.width as usize;
-        let height = self.mode.height as usize;
-        let row_bytes = width * 4;
-        let now = host::rdtsc();
-        let due = now >= self.next_probe;
-        if due {
-            self.next_probe = now.saturating_add(self.probe_every);
-        }
-        let Some(gpu) = self.gpu.as_mut() else {
-            return Ok(());
-        };
-        let Some((serial, bytes_per_row, surface_height, writer_width)) = gpu.pending() else {
-            // Presents can be rare while the guest is busy; the vblank flush
-            // reads the last surface on its own timer instead, and presents
-            // what the guest rendered.
-            if due && gpu.can_probe() {
-                if let Err(reason) = gpu.start_probe(true) {
-                    static REFUSED: AtomicBool = AtomicBool::new(false);
-                    if !REFUSED.swap(true, Ordering::Relaxed) {
-                        crate::output::arguments(format_args!(
-                            "GPU WORKING probe declined: {reason}\n"
-                        ));
+            let width = self.mode.width as usize;
+            let height = self.mode.height as usize;
+            let row_bytes = width * 4;
+            let now = host::rdtsc();
+            let due = now >= self.next_probe;
+            if due {
+                self.next_probe = now.saturating_add(self.probe_every);
+            }
+            let Some(gpu) = self.gpu.as_mut() else {
+                return Ok(());
+            };
+            let Some((serial, bytes_per_row, surface_height, writer_width)) = gpu.pending() else {
+                // Presents can be rare while the guest is busy; the vblank flush
+                // reads the last surface on its own timer instead, and presents
+                // what the guest rendered.
+                if due && gpu.can_probe() {
+                    if let Err(reason) = gpu.start_probe(true) {
+                        static REFUSED: AtomicBool = AtomicBool::new(false);
+                        if !REFUSED.swap(true, Ordering::Relaxed) {
+                            crate::output::arguments(format_args!(
+                                "GPU WORKING probe declined: {reason}\n"
+                            ));
+                        }
                     }
                 }
-            }
-            return Ok(());
-        };
-        static SEEN: AtomicU64 = AtomicU64::new(0);
-        let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
-        let log = n <= 40 || n % 600 == 0;
-        let trace = self.trace;
-        match gpu.completed() {
-            Some(true) => {
-                let Some(read) = gpu.take() else {
-                    return Ok(());
-                };
-                let present = read.present;
-                let bpr = bytes_per_row as usize;
-                let rows = (surface_height as usize).min(height);
-                // The working image's texel: half floats (eight bytes) or
-                // full floats (sixteen), as the image was made.
-                let texel = read.texel as usize;
-                let surface = read.surface;
-                let texture = read.texture;
-                let codes = read.codes;
-                let srgb = read.srgb && !codes;
-                gpu.note_completed(read.generation);
-                if !codes && bpr < width * texel {
-                    gpu.release(read);
-                    return Err(refuse!(
-                        "the read surface's rows are narrower than the screen"
-                    ));
-                }
-                if !present {
-                    // A probe: count the working image's pixels without
-                    // touching the frame the CPU composed.
-                    let mut sampled = 0u64;
-                    let mut nonblack = 0u64;
-                    let mut first = None;
-                    // The whole copy-out runs under the generation guard:
-                    // the device that made this read cannot retire (and
-                    // free its staging) mid-copy.
-                    let decoded = gpu.with_generation(read.generation, || {
+                return Ok(());
+            };
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+            let log = n <= 40 || n % 600 == 0;
+            let trace = self.trace;
+            match gpu.completed() {
+                Some(true) => {
+                    let Some(read) = gpu.take() else {
+                        return Ok(());
+                    };
+                    let present = read.present;
+                    let bpr = bytes_per_row as usize;
+                    let rows = (surface_height as usize).min(height);
+                    // The working image's texel: half floats (eight bytes) or
+                    // full floats (sixteen), as the image was made.
+                    let texel = read.texel as usize;
+                    let surface = read.surface;
+                    let texture = read.texture;
+                    let codes = read.codes;
+                    let srgb = read.srgb && !codes;
+                    gpu.note_completed(read.generation);
+                    if !codes && bpr < width * texel {
+                        gpu.release(read);
+                        return Err(refuse!(
+                            "the read surface's rows are narrower than the screen"
+                        ));
+                    }
+                    if !present {
+                        // A probe: count the working image's pixels without
+                        // touching the frame the CPU composed.
+                        let mut sampled = 0u64;
+                        let mut nonblack = 0u64;
+                        let mut first = None;
+                        // The whole copy-out runs under the generation guard:
+                        // the device that made this read cannot retire (and
+                        // free its staging) mid-copy.
+                        let decoded = gpu.with_generation(read.generation, || {
                         read.read_back.write_out(|offset, run| -> Result<()> {
                         for y in 0..rows {
                             let start = offset as usize + y * bpr;
@@ -1166,34 +1166,34 @@ impl Scanout for GopScanout {
                         Ok(())
                         })
                     });
-                    let Some(decoded) = decoded else {
+                        let Some(decoded) = decoded else {
+                            gpu.release(read);
+                            return Ok(());
+                        };
                         gpu.release(read);
-                        return Ok(());
-                    };
-                    gpu.release(read);
-                    decoded?;
-                    if trace {
-                        crate::output::arguments(format_args!(
-                            "SCANOUT gpu read n={n} serial={serial} surface={surface} \
+                        decoded?;
+                        if trace {
+                            crate::output::arguments(format_args!(
+                                "SCANOUT gpu read n={n} serial={serial} surface={surface} \
                              texture={texture} bpr={bpr} height={rows} sampled={sampled} \
                              nonblack={nonblack} first={first:?} probe=true\n"
-                        ));
-                    } else {
-                        crate::output::arguments(format_args!(
-                            "SCANOUT gpu read n={n} serial={serial} surface={surface} \
+                            ));
+                        } else {
+                            crate::output::arguments(format_args!(
+                                "SCANOUT gpu read n={n} serial={serial} surface={surface} \
                              texture={texture} bpr={bpr} height={rows} sampled={sampled} \
                              nonblack={nonblack} probe=true\n"
-                        ));
+                            ));
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-                // A later composition may have stopped offering this
-                // read's surface while it was pending, may offer it
-                // transformed under other layers, or may offer newer
-                // content under the same surface id: its rows are no
-                // longer the frame as-is, so release it unstaged (the CPU
-                // composition already staged stands).
-                if !gpu.offers(surface)
+                    // A later composition may have stopped offering this
+                    // read's surface while it was pending, may offer it
+                    // transformed under other layers, or may offer newer
+                    // content under the same surface id: its rows are no
+                    // longer the frame as-is, so release it unstaged (the CPU
+                    // composition already staged stands).
+                    if !gpu.offers(surface)
                     || !gpu.simple_offer()
                     || read.offer != gpu.current_offer()
                     // The read must cover the screen. Fewer rows, or a
@@ -1207,136 +1207,147 @@ impl Scanout for GopScanout {
                     // layer keeps the CPU composition, which weights color
                     // by alpha.
                     || (codes && !gpu.simple_premultiplied())
-                {
-                    gpu.release(read);
-                    return Ok(());
-                }
-                let mut sampled = 0u64;
-                let mut nonblack = 0u64;
-                let mut first = None;
-                // A straight-alpha layer's color is weighted by its alpha
-                // over black; a premultiplied layer already is.
-                let straight = !gpu.simple_premultiplied();
-                let decoded = gpu.with_generation(read.generation, || {
-                    read.read_back.write_out(|offset, run| -> Result<()> {
-                    with_staged(|staged| {
-                        let Some(staged) = staged else {
-                            return Ok(());
-                        };
-                        staged
-                            .frame
-                            .fill(Some(0..rows), &mut |y, row| -> Result<()> {
-                                let start = offset as usize + y * bpr;
-                                let Some(source) = run.get(start..start + bpr) else {
-                                    return Err(refuse!(
-                                        "the read-back holds fewer rows than the screen"
-                                    ));
+                    {
+                        gpu.release(read);
+                        return Ok(());
+                    }
+                    let mut sampled = 0u64;
+                    let mut nonblack = 0u64;
+                    let mut first = None;
+                    // A straight-alpha layer's color is weighted by its alpha
+                    // over black; a premultiplied layer already is.
+                    let straight = !gpu.simple_premultiplied();
+                    let decoded = gpu.with_generation(read.generation, || {
+                        read.read_back.write_out(|offset, run| -> Result<()> {
+                            with_staged(|staged| {
+                                let Some(staged) = staged else {
+                                    return Ok(());
                                 };
-                                if codes {
-                                    // The device copy holds XR10 codes, four
-                                    // bytes a pixel: decode them to BGRA.
-                                    let n = source.len().min(row_bytes) & !3;
-                                    row[..n].copy_from_slice(&source[..n]);
-                                    stela_soc::scanout::xr10_row(&mut row[..n]);
-                                } else {
-                                    for (x, pixel) in
-                                        row[..row_bytes].chunks_exact_mut(4).enumerate()
-                                    {
-                                        let at = x * texel;
-                                        let alpha = texel_channel(texel, source, at, 3, srgb);
-                                        let over_black = |channel: u8| {
-                                            if straight {
-                                                ((u16::from(channel) * u16::from(alpha) + 127)
-                                                    / 255) as u8
-                                            } else {
-                                                channel
-                                            }
+                                staged
+                                    .frame
+                                    .fill(Some(0..rows), &mut |y, row| -> Result<()> {
+                                        let start = offset as usize + y * bpr;
+                                        let Some(source) = run.get(start..start + bpr) else {
+                                            return Err(refuse!(
+                                                "the read-back holds fewer rows than the screen"
+                                            ));
                                         };
-                                        pixel[0] =
-                                            over_black(texel_channel(texel, source, at, 2, srgb));
-                                        pixel[1] =
-                                            over_black(texel_channel(texel, source, at, 1, srgb));
-                                        pixel[2] =
-                                            over_black(texel_channel(texel, source, at, 0, srgb));
-                                        pixel[3] = 255;
-                                    }
-                                }
-                                if log {
-                                    for (x, pixel) in
-                                        row[..row_bytes].chunks_exact(4).enumerate().step_by(16)
-                                    {
-                                        sampled += 1;
-                                        if pixel[0] | pixel[1] | pixel[2] != 0 {
-                                            nonblack += 1;
-                                            if first.is_none() {
-                                                first = Some((
-                                                    x,
-                                                    y,
-                                                    [pixel[2], pixel[1], pixel[0], pixel[3]],
+                                        if codes {
+                                            // The device copy holds XR10 codes, four
+                                            // bytes a pixel: decode them to BGRA.
+                                            let n = source.len().min(row_bytes) & !3;
+                                            row[..n].copy_from_slice(&source[..n]);
+                                            stela_soc::scanout::xr10_row(&mut row[..n]);
+                                        } else {
+                                            for (x, pixel) in
+                                                row[..row_bytes].chunks_exact_mut(4).enumerate()
+                                            {
+                                                let at = x * texel;
+                                                let alpha =
+                                                    texel_channel(texel, source, at, 3, srgb);
+                                                let over_black = |channel: u8| {
+                                                    if straight {
+                                                        ((u16::from(channel) * u16::from(alpha)
+                                                            + 127)
+                                                            / 255)
+                                                            as u8
+                                                    } else {
+                                                        channel
+                                                    }
+                                                };
+                                                pixel[0] = over_black(texel_channel(
+                                                    texel, source, at, 2, srgb,
                                                 ));
+                                                pixel[1] = over_black(texel_channel(
+                                                    texel, source, at, 1, srgb,
+                                                ));
+                                                pixel[2] = over_black(texel_channel(
+                                                    texel, source, at, 0, srgb,
+                                                ));
+                                                pixel[3] = 255;
                                             }
                                         }
-                                    }
-                                }
-                                Ok(())
+                                        if log {
+                                            for (x, pixel) in row[..row_bytes]
+                                                .chunks_exact(4)
+                                                .enumerate()
+                                                .step_by(16)
+                                            {
+                                                sampled += 1;
+                                                if pixel[0] | pixel[1] | pixel[2] != 0 {
+                                                    nonblack += 1;
+                                                    if first.is_none() {
+                                                        first = Some((
+                                                            x,
+                                                            y,
+                                                            [
+                                                                pixel[2], pixel[1], pixel[0],
+                                                                pixel[3],
+                                                            ],
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Ok(())
+                                    })
                             })
-                    })
-                    })
-                });
-                let Some(decoded) = decoded else {
+                        })
+                    });
+                    let Some(decoded) = decoded else {
+                        gpu.release(read);
+                        return Ok(());
+                    };
                     gpu.release(read);
-                    return Ok(());
-                };
-                gpu.release(read);
-                decoded?;
-                // The kept rows are the GPU's working image now: a later
-                // partial composition keeps them under its layers instead of
-                // rebuilding the desktop from the guest's older planes.
-                self.read_back = true;
-                if log {
-                    if trace {
-                        crate::output::arguments(format_args!(
-                            "SCANOUT gpu read n={n} serial={serial} surface={surface} \
+                    decoded?;
+                    // The kept rows are the GPU's working image now: a later
+                    // partial composition keeps them under its layers instead of
+                    // rebuilding the desktop from the guest's older planes.
+                    self.read_back = true;
+                    if log {
+                        if trace {
+                            crate::output::arguments(format_args!(
+                                "SCANOUT gpu read n={n} serial={serial} surface={surface} \
                              texture={texture} bpr={bpr} height={rows} sampled={sampled} \
                              nonblack={nonblack} first={first:?}\n"
-                        ));
-                    } else {
-                        crate::output::arguments(format_args!(
-                            "SCANOUT gpu read n={n} serial={serial} surface={surface} \
+                            ));
+                        } else {
+                            crate::output::arguments(format_args!(
+                                "SCANOUT gpu read n={n} serial={serial} surface={surface} \
                              texture={texture} bpr={bpr} height={rows} sampled={sampled} \
                              nonblack={nonblack}\n"
+                            ));
+                        }
+                    }
+                    Ok(())
+                }
+                Some(false) => {
+                    // A read that stops completing must not block every later
+                    // frame: `start_probe` ages it out and reissues past the
+                    // bound, preserving this read's present/probe kind.
+                    if let Some(present) = gpu.pending_present() {
+                        let _ = gpu.start_probe(present);
+                    }
+                    if log {
+                        crate::output::arguments(format_args!(
+                            "SCANOUT gpu read n={n} serial={serial} pending\n"
                         ));
                     }
+                    Ok(())
                 }
-                Ok(())
+                None => {
+                    if log {
+                        crate::output::arguments(format_args!(
+                            "SCANOUT gpu read n={n} serial={serial} device lost\n"
+                        ));
+                    }
+                    gpu.cancel_start();
+                    if let Some(read) = gpu.take() {
+                        gpu.release(read);
+                    }
+                    Ok(())
+                }
             }
-            Some(false) => {
-                // A read that stops completing must not block every later
-                // frame: `start_probe` ages it out and reissues past the
-                // bound, preserving this read's present/probe kind.
-                if let Some(present) = gpu.pending_present() {
-                    let _ = gpu.start_probe(present);
-                }
-                if log {
-                    crate::output::arguments(format_args!(
-                        "SCANOUT gpu read n={n} serial={serial} pending\n"
-                    ));
-                }
-                Ok(())
-            }
-            None => {
-                if log {
-                    crate::output::arguments(format_args!(
-                        "SCANOUT gpu read n={n} serial={serial} device lost\n"
-                    ));
-                }
-                gpu.cancel_start();
-                if let Some(read) = gpu.take() {
-                    gpu.release(read);
-                }
-                Ok(())
-            }
-        }
         }
     }
 
@@ -1377,11 +1388,7 @@ impl Scanout for GopScanout {
                     if pixel[0] | pixel[1] | pixel[2] != 0 {
                         nonblack += 1;
                         if first.is_none() {
-                            first = Some((
-                                x,
-                                y,
-                                [pixel[2], pixel[1], pixel[0], pixel[3]],
-                            ));
+                            first = Some((x, y, [pixel[2], pixel[1], pixel[0], pixel[3]]));
                         }
                     }
                 }
@@ -1415,22 +1422,15 @@ impl Scanout for GopScanout {
                 }
                 if log {
                     for y in (0..height).step_by(64) {
-                        for (x, pixel) in staged
-                            .frame
-                            .row(y)
-                            .chunks_exact(4)
-                            .enumerate()
-                            .step_by(64)
+                        for (x, pixel) in
+                            staged.frame.row(y).chunks_exact(4).enumerate().step_by(64)
                         {
                             kept_sampled += 1;
                             if pixel[0] | pixel[1] | pixel[2] != 0 {
                                 kept_nonblack += 1;
                                 if kept_first.is_none() {
-                                    kept_first = Some((
-                                        x,
-                                        y,
-                                        [pixel[2], pixel[1], pixel[0], pixel[3]],
-                                    ));
+                                    kept_first =
+                                        Some((x, y, [pixel[2], pixel[1], pixel[0], pixel[3]]));
                                 }
                             }
                         }

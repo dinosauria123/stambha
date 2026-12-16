@@ -561,6 +561,10 @@ struct GuestConsole {
     repair: ConsoleRepair,
     /// Host input was dropped while the repair typed; reported once.
     dropped: bool,
+    /// A byte whose line was already parsed on an offer the console
+    /// refused: the UART holds it at its front and offers it again, and the
+    /// retry must not feed the line parser twice.
+    parsed_ahead: Option<u8>,
 }
 
 #[derive(Default)]
@@ -672,14 +676,13 @@ impl ConsoleSink for GuestConsole {
         // Each byte, for the shell's prompt, which ends no line. Another
         // processor drawing status text can hold the console busy; refuse
         // the byte so the UART keeps it in its FIFO and offers it again.
-        if !crate::console::guest(&[byte]) {
-            return Err(ConsoleBusy);
-        }
-        if let Some(driver) = self.repair() {
-            driver.output(byte, Self::millis());
-            self.report_repair();
-        }
-        if let Some(fragment) = self.lines.push(byte) {
+        let refused = !crate::console::guest(&[byte]);
+        // The byte's line is parsed on this offer whether or not the screen
+        // took it, so a panic line's newline reaches the watch even when it
+        // stays queued in UART TX through a guest reset. The retry of that
+        // same front byte must not feed the parser twice.
+        let retry = self.parsed_ahead.take() == Some(byte);
+        if !retry && let Some(fragment) = self.lines.push(byte) {
             if let Ok(mut panic) = GUEST_PANIC.0.try_borrow_mut() {
                 panic.observe(&fragment);
             }
@@ -707,6 +710,14 @@ impl ConsoleSink for GuestConsole {
                 }
                 lines.push(line.clone());
             }
+        }
+        if refused {
+            self.parsed_ahead = Some(byte);
+            return Err(ConsoleBusy);
+        }
+        if let Some(driver) = self.repair() {
+            driver.output(byte, Self::millis());
+            self.report_repair();
         }
         Ok(())
     }

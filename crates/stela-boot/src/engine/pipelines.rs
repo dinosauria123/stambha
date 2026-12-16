@@ -424,6 +424,12 @@ pub fn step() {
 pub fn write() {
     let started = output::now();
     let written = writer(|writer| {
+        // The file's own permission gates shutdown writes too: a read-only
+        // pipeline file must not be rewritten through raw block I/O when
+        // the store's partition is kept for it.
+        if !WRITABLE.load(Ordering::Acquire) {
+            return Ok(0);
+        }
         let mut bytes = 0u64;
         loop {
             if !writer.start() {

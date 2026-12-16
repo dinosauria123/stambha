@@ -628,6 +628,9 @@ pub struct ServiceHost {
     pub run: fn(u64, &mut dyn FnMut()),
     /// Told why the service refused a guest's call.
     pub report: fn(&str),
+    /// Told once when a standalone turn (an interrupt's completion look)
+    /// found the device lost; served calls report it in `Served::lost`.
+    pub loss: fn(),
     /// Told of each call's start and end, so a boot that stops mid-call
     /// names the operation it was in.
     pub trace: fn(&str),
@@ -870,7 +873,14 @@ impl<B: Backend, C: Compiler> Drop for Turn<'_, B, C> {
         if completed || self.retiring() {
             self.0.completed.store(true, Ordering::Release);
         }
+        // A standalone turn (an interrupt's completion look) has no served
+        // call to carry the loss: publish it after the lock goes, as a
+        // served call's `Served::lost` does.
+        let lost = core::mem::take(&mut self.loss_event);
         self.0.locked.store(false, Ordering::SeqCst);
+        if lost {
+            (self.0.host.loss)();
+        }
         // An interrupt this turn kept from looking is the platform's to look
         // at again: a guest call's processor would wait for the boot
         // processor to answer the query on its behalf.
@@ -3024,6 +3034,7 @@ mod tests {
         relax_within: || panic!("nothing waits"),
         stack: 0x4000,
         run: |_, call| call(),
+        loss: || {},
         report: |_| {},
         trace: |_| {},
         trace_enabled: false,

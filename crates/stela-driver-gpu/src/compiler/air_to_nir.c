@@ -4543,7 +4543,9 @@ attachment_binding(struct translator *t, unsigned n, bool multisample)
       glsl_texture_type(multisample ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D, true, GLSL_TYPE_UINT);
    nir_deref_instr *sampled =
       t->options->bind_attachment(&t->b, n, sampled_type, t->options->binding_data);
-   nir_deref_instr *sampled_parent = sampled && sampled->deref_type == nir_deref_type_array ?
+   if (!sampled)
+      return fail(t, STELA_AIR_ARGUMENT, "unbound render target %u sampled view", n);
+   nir_deref_instr *sampled_parent = sampled->deref_type == nir_deref_type_array ?
       nir_deref_instr_parent(sampled) : NULL;
    if (sampled_parent && sampled_parent->deref_type == nir_deref_type_var &&
        glsl_type_is_texture(sampled->type)) {

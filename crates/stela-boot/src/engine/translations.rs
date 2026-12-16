@@ -1889,9 +1889,7 @@ pub fn set_partition(partition: Box<dyn BlockDevice>, writable: bool) {
             partition: None,
         });
         boot.partition = Some(partition);
-        output::arguments(format_args!(
-            "STORE partition set writable={writable}\n"
-        ));
+        output::arguments(format_args!("STORE partition set writable={writable}\n"));
         if writable {
             AVAILABLE
                 .capabilities

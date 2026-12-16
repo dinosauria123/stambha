@@ -94,11 +94,13 @@ fn from_disk(
     defaults
         .boot_args
         .push_str(" hidrm_enabled=0 hidrm_default=0");
-    defaults.overlay.push(stela_formats::boot_bundle::schema::OverlayProperty {
-        path: "/defaults".into(),
-        property: "hidrm-enabled".into(),
-        value: 0u32.to_le_bytes().to_vec(),
-    });
+    defaults
+        .overlay
+        .push(stela_formats::boot_bundle::schema::OverlayProperty {
+            path: "/defaults".into(),
+            property: "hidrm-enabled".into(),
+            value: 0u32.to_le_bytes().to_vec(),
+        });
     defaults
         .boot_args
         .push_str(&lock_timeout_arguments(tsc_hz, options.profile));
@@ -498,7 +500,9 @@ fn open_host(
     // The volume the store lives on and whether this boot's pack is
     // written: the pipeline store beside the pack is written either way.
     let store_partition = translation_store.as_ref().and_then(|store| store.partition);
-    let store_writable = translation_store.as_ref().is_some_and(|store| store.writable);
+    let store_writable = translation_store
+        .as_ref()
+        .is_some_and(|store| store.writable);
     // The previous translator's pack, which a first boot refills from.
     if let Some(file) = handoff.files[..handoff.file_count]
         .iter()
@@ -2052,8 +2056,7 @@ fn place_devices(
                 true => scanout.copying_gpu_frames(),
                 false => scanout,
             };
-            alloc::boxed::Box::new(scanout)
-                as alloc::boxed::Box<dyn stela_soc::machine::Scanout>
+            alloc::boxed::Box::new(scanout) as alloc::boxed::Box<dyn stela_soc::machine::Scanout>
         })
     };
     // amdgpu retired the firmware's screen to claim its GPU and gave no

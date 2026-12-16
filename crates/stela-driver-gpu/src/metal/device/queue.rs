@@ -2522,11 +2522,17 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         while let Some(flight) = flights.pop_front() {
             // Before deferred destruction, which may free the memory.
             for range in flight.invalidations {
-                outcome = outcome.and(self.backend.invalidate_memory(
+                let result = self.backend.invalidate_memory(
                     range.memory,
                     range.offset,
                     range.length,
-                ));
+                );
+                // A loss supersedes an earlier ordinary error, so the guard
+                // before the null flush sees it.
+                outcome = match (outcome, result) {
+                    (_, Err(Error::DeviceLost)) => Err(Error::DeviceLost),
+                    (outcome, result) => outcome.and(result),
+                };
             }
             // Before the pool is reset.
             if let Some((pool, marks)) = flight.times {
@@ -2611,7 +2617,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     Ok(false) => self.keep_times(flight.serial, None),
                     Err(error) => {
                         self.keep_times(flight.serial, None);
-                        outcome = outcome.and(Err(error));
+                        outcome = match (outcome, Err(error)) {
+                            (_, Err(Error::DeviceLost)) => Err(Error::DeviceLost),
+                            (outcome, result) => outcome.and(result),
+                        };
                     }
                 }
                 self.retire_query_pool(pool, QueryType::Timestamp, marks.queries);

@@ -159,9 +159,13 @@ fn allocate(size: usize) -> Result<u64, c_int> {
             return Err(ENOMEM);
         }
         with(|table| {
-            table
-                .allocations
-                .insert(address, Allocation { pages: count, _held: held })
+            table.allocations.insert(
+                address,
+                Allocation {
+                    pages: count,
+                    _held: held,
+                },
+            )
         });
         report(address, address + bytes as u64);
         output::arguments(format_args!(
@@ -176,45 +180,45 @@ fn release(address: u64, size: usize) -> Result<(), c_int> {
     // guard ends before the window operations, whose shootdown may
     // allocate, and a suspended owner would strand spinners behind it.
     slice::without_yields(|| {
-    let count = size.div_ceil(PAGE as usize);
-    let taken = with(|table| {
-        let starts = table.allocations.get(&address).map(|a| a.pages);
-        if starts == Some(count) {
-            table.allocations.remove(&address)
-        } else {
-            None
-        }
-    });
-    let Some(allocation) = taken else {
-        return Err(EINVAL);
-    };
-    let Some(gpu) = installed() else {
-        return Ok(());
-    };
-    unmapped(Unmapped::Code);
-    // A processor that kept the translation keeps the pages until the
-    // shootdown completes; `allocation` keeps its pins until then too.
-    // If the shootdown times out, the reservation stays and the backing
-    // stays pinned with it (leaked deliberately): dropping it would
-    // return pages another processor can still translate to the heap.
-    if !gpu.window.remove(address, count) {
-        // The retirement did not complete (no record could be reserved, or
-        // a shootdown timed out): the backing and its reservation stay
-        // pinned, and the caller is told the release did not finish rather
-        // than promised one that happened.
-        core::mem::forget(allocation);
-        output::arguments(format_args!(
-            "GPU JIT code release {address:#x} +{size:#x} bytes retained: the window did not \
+        let count = size.div_ceil(PAGE as usize);
+        let taken = with(|table| {
+            let starts = table.allocations.get(&address).map(|a| a.pages);
+            if starts == Some(count) {
+                table.allocations.remove(&address)
+            } else {
+                None
+            }
+        });
+        let Some(allocation) = taken else {
+            return Err(EINVAL);
+        };
+        let Some(gpu) = installed() else {
+            return Ok(());
+        };
+        unmapped(Unmapped::Code);
+        // A processor that kept the translation keeps the pages until the
+        // shootdown completes; `allocation` keeps its pins until then too.
+        // If the shootdown times out, the reservation stays and the backing
+        // stays pinned with it (leaked deliberately): dropping it would
+        // return pages another processor can still translate to the heap.
+        if !gpu.window.remove(address, count) {
+            // The retirement did not complete (no record could be reserved, or
+            // a shootdown timed out): the backing and its reservation stay
+            // pinned, and the caller is told the release did not finish rather
+            // than promised one that happened.
+            core::mem::forget(allocation);
+            output::arguments(format_args!(
+                "GPU JIT code release {address:#x} +{size:#x} bytes retained: the window did not \
              complete the retirement\n"
+            ));
+            return Err(EBUSY);
+        }
+        gpu.window.release(address, count);
+        drop(allocation);
+        output::arguments(format_args!(
+            "GPU JIT code release {address:#x} +{size:#x} bytes\n"
         ));
-        return Err(EBUSY);
-    }
-    gpu.window.release(address, count);
-    drop(allocation);
-    output::arguments(format_args!(
-        "GPU JIT code release {address:#x} +{size:#x} bytes\n"
-    ));
-    Ok(())
+        Ok(())
     })
 }
 
@@ -248,7 +252,7 @@ extern "C" fn stela_libc_code_protect(
     // so accept any range inside one allocation and apply the requested
     // bits to every page the range reaches.
     let Some(end) = address.checked_add(size as u64) else {
-        return 1;
+        return -EINVAL;
     };
     let found = with(|table| {
         table
@@ -269,7 +273,7 @@ extern "C" fn stela_libc_code_protect(
             })
     });
     let Some((base, first, last, pages)) = found else {
-        return 1;
+        return -EINVAL;
     };
     let executable = executable != 0;
     let writable = writable != 0;
@@ -293,7 +297,7 @@ extern "C" fn stela_libc_code_protect(
         })
         .collect();
     let Some(gpu) = installed() else {
-        return ENODEV;
+        return -ENODEV;
     };
     let start = base + (first as u64) * PAGE;
     let count = last - first + 1;
@@ -308,10 +312,7 @@ extern "C" fn stela_libc_code_protect(
             return Err(EBUSY);
         }
         for (page, leaf) in leaves.iter().enumerate() {
-            if !gpu
-                .window
-                .install_client(start + page as u64 * PAGE, *leaf)
-            {
+            if !gpu.window.install_client(start + page as u64 * PAGE, *leaf) {
                 return Err(ENOMEM);
             }
         }
@@ -324,6 +325,6 @@ extern "C" fn stela_libc_code_protect(
             ));
             0
         }
-        Err(error) => error,
+        Err(error) => -error,
     }
 }

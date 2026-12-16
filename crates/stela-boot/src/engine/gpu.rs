@@ -5661,17 +5661,16 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
             // ([`call_for_work`]); giving the turn back with the same
             // pending check as the normal exit calls one for it now.
             if turn.release(|| {
-                gpu.events.pending.load(Ordering::Acquire)
-                    || {
-                        #[cfg(feature = "nvk")]
-                        {
-                            display::relight_pending()
-                        }
-                        #[cfg(not(feature = "nvk"))]
-                        {
-                            false
-                        }
+                gpu.events.pending.load(Ordering::Acquire) || {
+                    #[cfg(feature = "nvk")]
+                    {
+                        display::relight_pending()
                     }
+                    #[cfg(not(feature = "nvk"))]
+                    {
+                        false
+                    }
+                }
             }) {
                 call_for_work();
             }
@@ -5691,17 +5690,16 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
     // until the call was withdrawn. Work raised while it was held called
     // no core ([`call_for_work`]), so one is called for it now.
     if turn.release(|| {
-        gpu.events.pending.load(Ordering::Acquire)
-            || {
-                #[cfg(feature = "nvk")]
-                {
-                    display::relight_pending()
-                }
-                #[cfg(not(feature = "nvk"))]
-                {
-                    false
-                }
+        gpu.events.pending.load(Ordering::Acquire) || {
+            #[cfg(feature = "nvk")]
+            {
+                display::relight_pending()
             }
+            #[cfg(not(feature = "nvk"))]
+            {
+                false
+            }
+        }
     }) {
         call_for_work();
     }

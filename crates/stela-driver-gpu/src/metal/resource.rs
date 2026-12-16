@@ -985,7 +985,8 @@ pub fn texture_view(
     // target that gains effective SHADER_READ (a fragment function may read
     // what it renders to): read-write texture reads select that view.
     let readable = parent.usage.is_empty()
-        || effective_usage(capabilities, parent)?.contains(TextureUsage::SHADER_READ);
+        || effective_usage(capabilities, parent)
+            .is_ok_and(|usage| usage.contains(TextureUsage::SHADER_READ));
     if readable {
         usage = usage.with(
             ImageUsage::SAMPLED,
