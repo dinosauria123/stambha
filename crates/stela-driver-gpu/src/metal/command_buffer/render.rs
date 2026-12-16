@@ -434,6 +434,20 @@ impl CommandBuffer {
             ) || self.bindings.buffer_addresses,
             "accumulating visibility results need a buffer device address",
         )?;
+        // An IOSurface plane's decode or encode is an internal kernel whose
+        // arguments reach the GPU through a buffer device address. Without
+        // one the native recorder would reject the whole command buffer at
+        // commit, after this pass's work was encoded: refuse the pass before
+        // it records anything.
+        ensure(
+            self.bindings.buffer_addresses
+                || !pass.inputs.extended_planes.iter().flatten().any(|planes| {
+                    planes.extent[0] != 0
+                        && planes.extent[1] != 0
+                        && (planes.loads || planes.stores)
+                }),
+            "IOSurface plane conversions need a buffer device address",
+        )?;
         let pass_samples = pass.samples()?;
         let imageblock = self.pass_imageblock(resolver, &pass)?;
         self.bindings.reset();

@@ -1732,9 +1732,12 @@ pub(in crate::engine) fn take_from(
             Shown::Unknown => bound.len() == 1 && bound_gpu.shows_screen,
             Shown::Nothing => false,
         };
+        // A disabled display side (the Haswell panel workaround) can never
+        // detect a connector: do not wait for one to return.
+        let excluded = late_display_disabled(name);
         let patience = match awaited {
-            true => RETURN_SECONDS.saturating_mul(gpu.tsc_hz),
-            false => 0,
+            true if !excluded => RETURN_SECONDS.saturating_mul(gpu.tsc_hz),
+            _ => 0,
         };
         let pause = || {
             let step = host::rdtsc();
@@ -1837,7 +1840,7 @@ pub(in crate::engine) fn take_from(
                         "GPU {name}: outputs unreadable: {error:?}\n"
                     )),
                 }
-                if late_display_disabled(name) {
+                if excluded {
                     // This GPU's display side is disabled (the Haswell
                     // panel workaround): no late connector can appear, so
                     // its node is closed rather than awaited, and another

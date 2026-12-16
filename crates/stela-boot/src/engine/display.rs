@@ -1202,6 +1202,9 @@ impl Scanout for GopScanout {
                     // GPU's read-back.
                     || rows < height
                     || (codes && (bpr < row_bytes || (writer_width as usize) < width))
+                    // A working image's row must hold one screen row of
+                    // texels: a narrower current writer would index past it.
+                    || (!codes && bpr < width.saturating_mul(read.texel as usize))
                     // A color-only packed read carries no alpha: it may
                     // stand for a premultiplied layer alone. A straight
                     // layer keeps the CPU composition, which weights color
