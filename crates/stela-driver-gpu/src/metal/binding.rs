@@ -1254,12 +1254,12 @@ impl HeapLayout {
             // descriptor, so four entries keep three live texture buffers
             // (two R32Uint TextureBuffers used to exhaust the array).
             if !physical.features.descriptor_indexing {
-                // hasvk's ordinary maxPerStageDescriptorStorageImages is 64
-                // (`MAX_IMAGES`), and the four storage texel buffers count
-                // against the same per-stage budget: 60 storage images keep
-                // the pipeline layout valid. The five arrays still fit the
-                // 238-entry binding table.
-                layout.counts = [78, 60, 40, 4, 4];
+                // Boot 308 showed 60 storage images exhausted at 59 of 60
+                // while sampled images used 50 of 78; the earlier 112 kept
+                // WindowServer's textures. The five arrays total 238
+                // entries, leaving two for the render target and global
+                // surface bindings of hasvk's 240-entry table.
+                layout.counts = [78, 112, 40, 4, 4];
             }
         }
         layout

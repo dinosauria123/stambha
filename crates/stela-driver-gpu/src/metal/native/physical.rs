@@ -70,8 +70,9 @@ impl Default for UnifiedImageLayoutsFeatures {
 
 /// Extensions the device enables when the driver offers them. The
 /// requirements decide which absences refuse the device.
-const ENABLED: [&CStr; 35] = [
+const ENABLED: [&CStr; 36] = [
     khr::pipeline_executable_properties::NAME,
+    khr::buffer_device_address::NAME,
     UNIFIED_IMAGE_LAYOUTS,
     MAINTENANCE8,
     device_generated::NAME,
