@@ -736,9 +736,11 @@ impl Bindings {
         let log = self.constants.log;
         // The device's address capability outlives an encoder's bindings.
         let buffer_addresses = self.buffer_addresses;
+        let require_bound = self.require_bound;
         *self = Self::default();
         self.constants.log = log;
         self.buffer_addresses = buffer_addresses;
+        self.require_bound = require_bound;
     }
 }
 

@@ -3000,6 +3000,25 @@ fn answer(
     caller.write(record, &raw)
 }
 
+/// [`answer`] with a fault's reason, as the service answers any refused
+/// call: a read-back whose submission was refused must name why.
+fn answer_fault(
+    record: u64,
+    mut call: GateCall,
+    fault: wire::Fault,
+    caller: &mut dyn CallerMemory,
+) -> Result<(), CallerFault> {
+    let reason = fault.reason.as_bytes();
+    call.status = fault.status.raw();
+    call.reason_length = reason.len() as u64;
+    if !reason.is_empty() && call.reason.length >= call.reason_length {
+        caller.write(call.reason.address, reason)?;
+    }
+    let mut raw = [0; size_of::<GateCall>()];
+    wire::write(&call, &mut raw).expect("a record of its own size");
+    caller.write(record, &raw)
+}
+
 /// The caller's memory for a run that may defer a compilation: once one is
 /// deferred, the run's writes, which only answer the deferral, are dropped,
 /// as the call runs again.

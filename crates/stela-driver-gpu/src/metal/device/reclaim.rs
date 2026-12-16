@@ -459,7 +459,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let mut bytes = 0;
         let mut kept = VecDeque::with_capacity(self.deferred.len());
         for (release, object, allocated) in core::mem::take(&mut self.deferred) {
-            if self.frees_object(&release, object) {
+            // A queued null still names this object: keep it until the write
+            // lands, as retirement does.
+            let null_pending = self.pending_nulls.iter().any(|(held, ..)| held == &release);
+            if self.frees_object(&release, object) && !null_pending {
                 self.destroy_now(object);
                 self.allocated -= allocated;
                 bytes += allocated;

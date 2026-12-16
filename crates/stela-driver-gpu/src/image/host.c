@@ -325,6 +325,8 @@ int stela_libc_code_release(void *address, size_t size)
 
 int stela_libc_code_protect(void *address, size_t size, int executable, int writable)
 {
+	if (size == 0)
+		return 0;
 	/* LLVM protects a section of an allocation, not its page-aligned
 	 * whole: mprotect accepts only page-aligned ranges. */
 	const uintptr_t page = 4096;

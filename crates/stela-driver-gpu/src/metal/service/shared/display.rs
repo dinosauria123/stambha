@@ -58,12 +58,15 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     /// including the failing one when its import had transferred ownership
     /// before a later step failed — and the caller closes the rest.
     pub fn share_scanouts(&self, buffers: &[(i32, u64)]) -> (Result<DisplayTarget>, usize) {
-        let epoch = self.read_backs.generation.current();
         match self.in_turn(|service| {
             let device = service.device();
             if device.is_lost() {
                 return (Err(Error::DeviceLost), 0);
             }
+            // Read inside the turn: a reopen that finished while this call
+            // waited for it imports into the new device, and the target must
+            // name that device's generation.
+            let epoch = self.read_backs.generation.current();
             let mut scanouts = Vec::new();
             for &(fd, bytes) in buffers {
                 match device.import_scanout(fd, bytes) {

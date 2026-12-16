@@ -441,11 +441,27 @@ impl CommandBuffer {
         // it records anything.
         ensure(
             self.bindings.buffer_addresses
-                || !pass.inputs.extended_planes.iter().flatten().any(|planes| {
-                    planes.extent[0] != 0
-                        && planes.extent[1] != 0
-                        && (planes.loads || planes.stores)
-                }),
+                || !pass
+                    .inputs
+                    .extended_planes
+                    .iter()
+                    .enumerate()
+                    .any(|(index, planes)| {
+                        planes.as_ref().is_some_and(|planes| {
+                            planes.extent[0] != 0
+                                && planes.extent[1] != 0
+                                && (planes.loads
+                                    || (planes.stores
+                                        && pass
+                                            .color
+                                            .get(index)
+                                            .and_then(Option::as_ref)
+                                            .is_some_and(|color| {
+                                                color.store_op == AttachmentStoreOp::Store
+                                                    && color.store_action != StoreAction::Unknown
+                                            })))
+                        })
+                    }),
             "IOSurface plane conversions need a buffer device address",
         )?;
         let pass_samples = pass.samples()?;
@@ -736,6 +752,14 @@ impl CommandBuffer {
                 let Some((arguments, count)) = converted else {
                     continue;
                 };
+                // A deferred store action is known only now. Its encode is an
+                // internal kernel too: refuse before recording it, and let a
+                // `DontCare` resolve to no conversion above.
+                if !begins && !self.bindings.buffer_addresses {
+                    return Err(Error::Unsupported(
+                        "IOSurface plane encodes need a buffer device address",
+                    ));
+                }
                 conversions += 1;
                 let upload = self.recorder.upload(
                     resolver,

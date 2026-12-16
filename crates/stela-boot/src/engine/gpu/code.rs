@@ -28,6 +28,9 @@ const EBUSY: c_int = 16;
 /// One JIT allocation: the window addresses and the pages behind them.
 struct Allocation {
     pages: usize,
+    /// The window leaf installed for each page, so a protection request that
+    /// matches it changes nothing.
+    leaves: alloc::vec::Vec<u64>,
     /// Keeps the backing pages pinned until the allocation is released.
     _held: PinnedPages,
 }
@@ -158,11 +161,17 @@ fn allocate(size: usize) -> Result<u64, c_int> {
             core::mem::forget(held);
             return Err(ENOMEM);
         }
+        let leaves: alloc::vec::Vec<u64> = held
+            .physical_pages()
+            .iter()
+            .map(|&physical| page_window::code_leaf(physical))
+            .collect();
         with(|table| {
             table.allocations.insert(
                 address,
                 Allocation {
                     pages: count,
+                    leaves,
                     _held: held,
                 },
             )
@@ -269,19 +278,15 @@ extern "C" fn stela_libc_code_protect(
                 let first = ((address - base) / PAGE as u64) as usize;
                 let last = ((end - 1 - base) / PAGE as u64) as usize;
                 let pages = allocation._held.physical_pages().to_vec();
-                Some((base, first, last, pages))
+                let current = allocation.leaves[first..=last].to_vec();
+                Some((base, first, last, pages, current))
             })
     });
-    let Some((base, first, last, pages)) = found else {
+    let Some((base, first, last, pages, current)) = found else {
         return -EINVAL;
     };
     let executable = executable != 0;
     let writable = writable != 0;
-    // The allocation installed executable, writable leaves; only a request
-    // that narrows either bit needs the leaves replaced.
-    if executable && writable {
-        return 0;
-    }
     const LEAF_WRITABLE: u64 = 1 << 1;
     let leaves: alloc::vec::Vec<u64> = (first..=last)
         .map(|page| {
@@ -296,6 +301,12 @@ extern "C" fn stela_libc_code_protect(
             leaf
         })
         .collect();
+    // An allocation starts executable and writable; a later request that
+    // matches the installed leaves changes nothing, and one that widens or
+    // narrows them replaces them.
+    if leaves == current {
+        return 0;
+    }
     let Some(gpu) = installed() else {
         return -ENODEV;
     };
@@ -320,6 +331,11 @@ extern "C" fn stela_libc_code_protect(
     });
     match applied {
         Ok(()) => {
+            with(|table| {
+                if let Some(allocation) = table.allocations.get_mut(&base) {
+                    allocation.leaves[first..=last].copy_from_slice(&leaves);
+                }
+            });
             output::arguments(format_args!(
                 "GPU JIT code protect {address:#x} +{size:#x} bytes exec={executable} write={writable} pages={count}\n"
             ));

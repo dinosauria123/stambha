@@ -69,13 +69,14 @@ pub(in crate::engine) struct GpuScanout {
     /// stand for it, since a straight-alpha layer's zero alpha must show
     /// black and the codes carry none.
     simple_premultiplied: bool,
-    /// Identity of the current offer (surfaces + simplicity), counted when
+    /// Identity of the current offer (surfaces, simplicity and alpha mode),
+    /// counted when
     /// it changes: a read captures the counter at its start and stages
     /// only while it is still current, so continuous swaps of the same
     /// surface keep GPU presentation eligible while a changed offer
     /// invalidates the read.
     offer_counter: u64,
-    offer_key: (Vec<u32>, bool),
+    offer_key: (Vec<u32>, bool, bool),
     /// Stalled reads released while still outstanding on `stalled_generation`:
     /// their staging buffers stay allocated until the device frees them,
     /// so reissues are capped per generation ([`Self::start_probe`]).
@@ -243,7 +244,11 @@ impl GpuScanout {
         self.simple_offer = false;
         self.simple_premultiplied = false;
         self.start_wanted = false;
-        let key = (self.surfaces.clone(), self.simple_offer);
+        let key = (
+            self.surfaces.clone(),
+            self.simple_offer,
+            self.simple_premultiplied,
+        );
         if self.offer_key != key {
             self.offer_key = key;
             self.offer_counter = self.offer_counter.wrapping_add(1);
@@ -459,7 +464,11 @@ pub(in crate::engine) fn compose_framebuffer(
             gpu.surfaces.clear();
             gpu.simple_offer = false;
             gpu.simple_premultiplied = false;
-            let key = (gpu.surfaces.clone(), gpu.simple_offer);
+            let key = (
+                gpu.surfaces.clone(),
+                gpu.simple_offer,
+                gpu.simple_premultiplied,
+            );
             if gpu.offer_key != key {
                 gpu.offer_key = key;
                 gpu.offer_counter = gpu.offer_counter.wrapping_add(1);
@@ -503,7 +512,7 @@ pub(in crate::engine) fn compose_framebuffer(
             simple_offer: false,
             simple_premultiplied: false,
             offer_counter: 0,
-            offer_key: (Vec::new(), false),
+            offer_key: (Vec::new(), false, false),
             stalled: (0, 0),
             start_after: 0,
             pending_age: 0,
@@ -524,7 +533,11 @@ pub(in crate::engine) fn compose_framebuffer(
         && layers[0].source[2] >= screen_width
         && layers[0].source[3] >= screen_height;
     gpu.simple_premultiplied = layers.len() == 1 && layers[0].premultiplied;
-    let key = (gpu.surfaces.clone(), gpu.simple_offer);
+    let key = (
+        gpu.surfaces.clone(),
+        gpu.simple_offer,
+        gpu.simple_premultiplied,
+    );
     if gpu.offer_key != key {
         gpu.offer_key = key;
         gpu.offer_counter = gpu.offer_counter.wrapping_add(1);

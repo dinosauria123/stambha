@@ -1824,9 +1824,14 @@ impl Derivation<'_> {
             bindless,
             ShaderFeatures::ARGUMENT_BUFFERS,
         ));
-        if tier1 && self.check(driver("argument buffers tier 2", capacity)) {
+        if tier1 && capacity && self.check(driver("argument buffers tier 2", capacity)) {
             ArgumentBuffersTier::Tier2
         } else {
+            // The family shim answers this requirement for Haswell, so
+            // record the heap gap here rather than through `check`.
+            if !capacity {
+                self.gap("argument buffers tier 2", Cause::Driver);
+            }
             ArgumentBuffersTier::Tier1
         }
     }

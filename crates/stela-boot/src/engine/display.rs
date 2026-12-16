@@ -125,6 +125,10 @@ pub struct GopScanout {
     /// keeps them as its bottom layer ([`Scanout::keeps_read_back`]).
     #[cfg(feature = "nvk")]
     read_back: bool,
+    /// This frame's layers reached `try_present_gpu`: rows staged after it
+    /// are that offer's CPU fallback, not a new frame staged in place.
+    #[cfg(feature = "nvk")]
+    offered: bool,
     /// Whether `--display-trace` asked for exact per-pixel samples in the
     /// scanout diagnostics; the aggregate counts log either way.
     trace: bool,
@@ -792,6 +796,8 @@ impl GopScanout {
             next_probe: host::rdtsc().saturating_add(probe_every),
             #[cfg(feature = "nvk")]
             read_back: false,
+            #[cfg(feature = "nvk")]
+            offered: false,
             trace,
         };
         let frame = StagedFrame::new(width * 4, height);
@@ -1018,6 +1024,8 @@ impl Scanout for GopScanout {
                 screen,
             ) {
                 Ok(()) => {
+                    // These rows, if any follow, are this offer's fallback.
+                    self.offered = true;
                     // A transition started this interval's read: keep the
                     // probe timer from starting another before it elapses.
                     if !had_pending && self.gpu.as_ref().is_some_and(|gpu| gpu.pending().is_some())
@@ -1409,19 +1417,31 @@ impl Scanout for GopScanout {
         let full = damage
             .as_ref()
             .map_or(true, |rows| rows.start == 0 && rows.end >= height);
+        // `try_present_gpu` saw this frame's layers when they reached it; a
+        // present that stages rows without that offer is a new frame, and
+        // the old GPU offer must not overwrite it.
+        #[cfg(feature = "nvk")]
+        let offered = core::mem::replace(&mut self.offered, false);
         let result = with_staged(|staged| match staged {
             Some(staged) => {
                 PRESENTS.fetch_add(1, Ordering::Relaxed);
                 let filled = staged.frame.fill(damage, &mut wrapped);
-                if filled.is_ok() && full {
+                #[cfg(feature = "nvk")]
+                if filled.is_ok() && !offered {
+                    // A frame staged in place with no GPU offer: its rows are
+                    // the CPU's, and an older read must not replace them.
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        gpu.supersede_offer();
+                    }
+                    self.read_back = false;
+                }
+                #[cfg(feature = "nvk")]
+                if filled.is_ok() && offered && full {
                     // Every row came from the planes again: the kept frame is
                     // the CPU's composition, not a GPU read-back. The offer
                     // stays: these rows are the same frame's fallback, and a
                     // pending read may still replace them.
-                    #[cfg(feature = "nvk")]
-                    {
-                        self.read_back = false;
-                    }
+                    self.read_back = false;
                 }
                 if log {
                     for y in (0..height).step_by(64) {

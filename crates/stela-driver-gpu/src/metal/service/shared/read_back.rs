@@ -8,10 +8,15 @@
 //! published completion, holding no turn, and copies the band to its caller
 //! outside every lock; a band after it starts in the call's next turn. No
 //! other process's call waits for the copy or for the CPU's.
-use super::{SharedService, Spin, answer, answer_pending, read_call, read_record};
+use super::{
+    SharedService, Spin, answer, answer_fault, answer_pending, read_call, read_record,
+};
 use crate::metal::{
     device::resources::ReadBack,
-    service::{Service, StartedReadBack, wire::Status},
+    service::{
+        Service, StartedReadBack,
+        wire::{Fault, Status},
+    },
     shader::Compiler,
     vulkan::backend::Backend,
 };
@@ -95,6 +100,17 @@ impl Generation {
     }
 }
 
+/// A read-back copy's refused submission, for [`SharedService::read_back_step`].
+enum Refusal {
+    /// The copy ran: its staged bytes are the caller's.
+    None,
+    /// The driver refused the submission: answer the call with its fault.
+    Refused(Fault),
+    /// The refusal cannot be checked without a turn now: keep the call
+    /// pending and check again on its next run.
+    Retry,
+}
+
 /// What a call's read-back answered before its turn.
 pub(super) enum Step {
     /// The call has none: its turn serves it.
@@ -141,7 +157,26 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         };
         let epoch = waiting.epoch;
         match self.read_back_done(epoch, &started.read_back) {
-            Some(true) => {}
+            Some(true) => {
+                // A refused copy never wrote its staging: answer the call
+                // with the refusal, taken once, instead of copying bytes the
+                // GPU never wrote.
+                match self.read_back_refusal(epoch, connection.get(), started.read_back.serial())
+                {
+                    Refusal::Refused(fault) => {
+                        let status = fault.status;
+                        self.retire_read_back(epoch, started.read_back);
+                        answer_fault(record, call, fault, caller)?;
+                        return Ok(Step::Answered(status));
+                    }
+                    Refusal::Retry => {
+                        self.wait(key, epoch, State::Copying(started));
+                        answer_pending(record, call, caller)?;
+                        return Ok(Step::Answered(Status::Pending));
+                    }
+                    Refusal::None => {}
+                }
+            }
             Some(false) => {
                 self.wait(key, epoch, State::Copying(started));
                 answer_pending(record, call, caller)?;
@@ -192,6 +227,26 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     /// Whether `read_back`'s copy completed ([`Self::serial_done`]).
     fn read_back_done(&self, epoch: u64, read_back: &ReadBack) -> Option<bool> {
         self.serial_done(epoch, read_back.serial())
+    }
+
+    /// Takes the refusal of `serial`'s submission on `connection`'s
+    /// read-back queue, if the driver refused it, so it is answered once.
+    fn read_back_refusal(&self, epoch: u64, connection: u64, serial: u64) -> Refusal {
+        if self.read_backs.generation.current() != epoch || !self.refusing() {
+            return Refusal::None;
+        }
+        let Some(mut turn) = self.try_turn() else {
+            return Refusal::Retry;
+        };
+        let mut taken = None;
+        (self.host.run)(self.host.stack, &mut || {
+            taken = turn.device().take_submit_failure(connection, serial);
+        });
+        drop(turn);
+        match taken {
+            Some(error) => Refusal::Refused(Fault::from(error)),
+            None => Refusal::None,
+        }
     }
 
     /// Keeps the call of `key` waiting in `state`: past [`WAITING`] calls

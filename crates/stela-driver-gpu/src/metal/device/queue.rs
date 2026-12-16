@@ -2687,7 +2687,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 self.allocated -= allocated;
                 continue;
             }
-            if frees {
+            if frees && !null_pending {
                 self.destruction_left = true;
             } else if release.serial <= self.completed {
                 // Everything running at its release is done: held work
