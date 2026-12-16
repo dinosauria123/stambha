@@ -367,7 +367,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                         .write_descriptor(index, Descriptor::SampledImage(*view))
                 {
                     self.fail_run(HeapArray::SampledImages, first, written as u32, 2);
-                    return Err(error);
+                    return Err(self.rollback_error(error));
                 }
             }
             let srgb = if descriptor.pixel_format.describe().srgb {

@@ -1033,6 +1033,15 @@ impl CommandBuffer {
             }
             return Ok(());
         }
+        // Repeating offsets need the accumulation kernel even when the
+        // results are reset rather than accumulated: it reads and writes
+        // through buffer device addresses, which the native recorder would
+        // otherwise reject at commit, after the encode succeeded. Refuse
+        // before recording any of that work.
+        ensure(
+            self.bindings.buffer_addresses,
+            "repeated visibility result offsets need a buffer device address",
+        )?;
         // Gather each offset's results contiguously, after what the buffer
         // holds there for an accumulating pass, then sum them.
         let held = if visibility.accumulate {

@@ -1148,10 +1148,7 @@ impl Experiment {
                 ));
             }
             Poll::Ready(Err(error)) => {
-                output::arguments(format_args!(
-                    "{label} REFUSED {error} (retries={})\n",
-                    self.driver.retries()
-                ));
+                output::arguments(format_args!("{label} REFUSED {error}\n"));
                 // The restore has no automatic reboot/retry or fallback: the
                 // board stops once the guest has had time to report why.
                 self.terminal = true;

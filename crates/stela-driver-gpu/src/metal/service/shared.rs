@@ -695,6 +695,9 @@ pub struct Served {
     /// Answered `Pending` once its wait for the turn passed the bound
     /// ([`SharedService::set_wait_bound`]).
     pub gave_up: bool,
+    /// A device loss (not a stale connection's refusal) since the last
+    /// served call: the platform's trusted crash-stop signal.
+    pub lost: bool,
 }
 
 // SAFETY: the lock gives one PE at a time the service, which `Send` lets move
@@ -2487,6 +2490,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
                 deferrals: u32::from(status == Status::Pending),
                 longest_wait: 0,
                 gave_up: false,
+                lost: false,
             });
         };
         // A call that waited long enough for a render pipeline's job runs
@@ -2559,6 +2563,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
                 deferrals: 0,
                 longest_wait: left.wrapping_sub(rang),
                 gave_up: true,
+                lost: false,
             });
             return Ok(());
         };
@@ -2741,6 +2746,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             .filter(|_| repeats && status != Status::Pending)
             .and_then(|call| self.end_short(connection, record, call, status, progress.1));
         let phases = turn.device().take_phases();
+        let lost = core::mem::take(&mut turn.loss_event);
         let outside = self.after_turn(&mut turn);
         drop(turn);
         let left = (self.host.ticks)();
@@ -2755,6 +2761,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             deferrals: u32::from(status == Status::Pending),
             longest_wait: waited,
             gave_up: false,
+            lost,
         });
         if traced {
             trace.line = format!(
@@ -2849,6 +2856,12 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             deferrals: 0,
             longest_wait: entered.wrapping_sub(rang),
             gave_up: false,
+            // An import that met a lost device is a real loss, not a stale
+            // connection's refusal.
+            lost: imported
+                .as_ref()
+                .err()
+                .is_some_and(|fault| fault.status == Status::DeviceLost),
         });
         imported.map_err(|fault| {
             let bytes: u64 = ranges.iter().map(|range| range.bytes).sum();

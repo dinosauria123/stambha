@@ -241,36 +241,89 @@ extern "C" fn stela_libc_code_protect(
     writable: c_int,
 ) -> c_int {
     let address = address as u64;
+    if size == 0 {
+        return 0;
+    }
     // LLVM protects a section of an allocation rather than the whole of it,
-    // so accept any range inside one allocation: the one starting at or
-    // before the address that also ends at or after the requested end.
+    // so accept any range inside one allocation and apply the requested
+    // bits to every page the range reaches.
     let Some(end) = address.checked_add(size as u64) else {
         return 1;
     };
-    let known = with(|table| {
+    let found = with(|table| {
         table
             .allocations
             .range(..=address)
             .next_back()
-            .is_some_and(|(&base, allocation)| {
-                allocation
-                    .pages
-                    .checked_mul(PAGE as usize)
-                    .and_then(|bytes| base.checked_add(bytes as u64))
-                    .is_some_and(|allocation_end| end <= allocation_end)
+            .and_then(|(&base, allocation)| {
+                let bytes = allocation.pages.checked_mul(PAGE as usize)?;
+                let allocation_end = base.checked_add(bytes as u64)?;
+                if end > allocation_end {
+                    return None;
+                }
+                // The page the range starts in and the one it ends in.
+                let first = ((address - base) / PAGE as u64) as usize;
+                let last = ((end - 1 - base) / PAGE as u64) as usize;
+                let pages = allocation._held.physical_pages().to_vec();
+                Some((base, first, last, pages))
             })
     });
-    if !known {
+    let Some((base, first, last, pages)) = found else {
         return 1;
+    };
+    let executable = executable != 0;
+    let writable = writable != 0;
+    // The allocation installed executable, writable leaves; only a request
+    // that narrows either bit needs the leaves replaced.
+    if executable && writable {
+        return 0;
     }
-    // The leaves are writable and executable from the start. The IRETQ
+    const LEAF_WRITABLE: u64 = 1 << 1;
+    let leaves: alloc::vec::Vec<u64> = (first..=last)
+        .map(|page| {
+            let mut leaf = if executable {
+                page_window::code_leaf(pages[page])
+            } else {
+                page_window::leaf(pages[page], page_window::Cache::WriteBack)
+            };
+            if !writable {
+                leaf &= !LEAF_WRITABLE;
+            }
+            leaf
+        })
+        .collect();
+    let Some(gpu) = installed() else {
+        return ENODEV;
+    };
+    let start = base + (first as u64) * PAGE;
+    let count = last - first + 1;
+    // Replacing an installed leaf needs the window's own lock: clearing the
+    // range and its translations first, then installing the requested
+    // leaves, so no processor keeps an old translation. The IRETQ
     // serialization the translator uses for its own code window corrupts
-    // register state in this release image when called from LLVM's memory
-    // manager; x86 keeps its instruction cache coherent with stores, so no
-    // barrier is needed here.
-    output::arguments(format_args!(
-        "GPU JIT code protect {address:#x} +{size:#x} bytes exec={executable} write={writable} known={known}\n"
-    ));
-    let _ = (executable, writable);
-    0
+    // register state in this release image; x86 keeps its instruction cache
+    // coherent with stores, so no barrier is needed here.
+    let applied = slice::without_yields(|| {
+        if !gpu.window.remove(start, count) {
+            return Err(EBUSY);
+        }
+        for (page, leaf) in leaves.iter().enumerate() {
+            if !gpu
+                .window
+                .install_client(start + page as u64 * PAGE, *leaf)
+            {
+                return Err(ENOMEM);
+            }
+        }
+        Ok(())
+    });
+    match applied {
+        Ok(()) => {
+            output::arguments(format_args!(
+                "GPU JIT code protect {address:#x} +{size:#x} bytes exec={executable} write={writable} pages={count}\n"
+            ));
+            0
+        }
+        Err(error) => error,
+    }
 }

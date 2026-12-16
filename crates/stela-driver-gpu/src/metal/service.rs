@@ -460,6 +460,10 @@ pub struct Service<B: Backend, C: Compiler> {
     served: (u32, Status),
     /// Whether a refusal named the work the device was lost running.
     loss_described: bool,
+    /// A device loss (not a stale connection's refusal) since the last
+    /// served call, for the platform's trusted crash-stop signal
+    /// (`Served::lost`).
+    loss_event: bool,
     /// The boot's faults left to dump when a loss is described
     /// ([`crate::metal::fault_dump`]).
     faults: &'static crate::metal::fault_dump::Limiter,
@@ -538,6 +542,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             dropped: Dropped::default(),
             served: (0, Status::Ok),
             loss_described: false,
+            loss_event: false,
             faults: crate::metal::fault_dump::Limiter::boot(),
             pins_reported: false,
             staged_library: None,
@@ -1040,6 +1045,9 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             .into();
         if outcome.status == Status::DeviceLost && !self.stale(connection) {
             self.device.mark_lost();
+            // A loss of the device served now: the platform's crash-stop
+            // signal. A stale connection's refusal above is not one.
+            self.loss_event = true;
         }
         outcome
     }

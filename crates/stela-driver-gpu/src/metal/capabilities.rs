@@ -1824,7 +1824,7 @@ impl Derivation<'_> {
             bindless,
             ShaderFeatures::ARGUMENT_BUFFERS,
         ));
-        if tier1 && capacity && self.check(driver("argument buffers tier 2", capacity)) {
+        if tier1 && self.check(driver("argument buffers tier 2", capacity)) {
             ArgumentBuffersTier::Tier2
         } else {
             ArgumentBuffersTier::Tier1

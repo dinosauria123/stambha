@@ -760,12 +760,27 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // under lost-device cleanup, as `flush_pending_nulls` leaves them.
         if !self.lost {
             for index in first..first.saturating_add(written) {
-                let _ = self.null_descriptor(array, index);
+                if let Err(error) = self.null_descriptor(array, index) {
+                    // Restoring a null met a real loss: latch it so the
+                    // caller answers DeviceLost and no later rollback write
+                    // touches the lost device.
+                    if error == Error::DeviceLost {
+                        self.lost = true;
+                        break;
+                    }
+                }
             }
         }
         for index in first..first.saturating_add(total) {
             self.release_descriptor(array, index);
         }
+    }
+
+    /// The error a rollback answers: a device loss it observed supersedes
+    /// the original failure, so the service does not admit work on a lost
+    /// device.
+    fn rollback_error(&self, error: Error) -> Error {
+        if self.lost { Error::DeviceLost } else { error }
     }
 
     fn release_memory(&mut self, memory: Memory, bytes: u64) {

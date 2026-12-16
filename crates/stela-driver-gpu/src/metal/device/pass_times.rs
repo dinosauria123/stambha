@@ -144,9 +144,12 @@ pub fn note_conversion(decoded: bool, staged: bool, stamped: bool, texels: u32) 
     CONVERSION_TEXELS[index].fetch_add(u64::from(texels), Ordering::Relaxed);
 }
 
-/// Notes the last extended-range IOSurface pass that stored its planes:
-/// `surface` (zero when the guest named none), the plane addresses and rows,
-/// and what the pass loads, stores and considers current.
+/// Notes the last extended-range IOSurface pass *planned*: `surface` (zero
+/// when the guest named none), the plane addresses and rows the pass is to
+/// store into, and what it loads, stores and considers current. The
+/// destination is planned here; the encode fields of the report come from
+/// [`note_encode`] at the pass's end, so each group is labelled for what it
+/// is rather than read as one pass's pair.
 #[allow(clippy::too_many_arguments)]
 pub fn note_extended(
     surface: u32,
@@ -242,7 +245,8 @@ pub fn take_extended_line() -> alloc::string::String {
     alloc::format!(
         "decoded={decoded}/{decoded_texels} direct={direct}/{direct_texels} \
          copied={copied}/{copied_texels} stamped={stamped}/{stamped_texels} \
-         surface={surface} color={color:#x} alpha={alpha:#x} color_bpr={} alpha_bpr={} \
+         planned_surface={surface} planned_color={color:#x} planned_alpha={alpha:#x} \
+         planned_color_bpr={} planned_alpha_bpr={} \
          loads={} stores={} settled={} current={} copy={} encoding={} \
          encode_surface={encode_surface} encode_stores={} encode_conversions={} \
          encode_zero={encode_zero} last_buffer_imported={} last_buffer_bytes={}",

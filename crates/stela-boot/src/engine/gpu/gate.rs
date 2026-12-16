@@ -530,8 +530,9 @@ fn report(reason: &str) {
     static SEEN: Seen<512> = Seen::new();
     if let Some(dump) = reason.strip_prefix(fault_dump::PREFIX) {
         output::arguments(format_args!("GPU FAULT {dump}\n"));
-        // A lost GPU is the crash a dev boot stops at (`--stop-on-crash`).
-        crate::engine::session::note_crash();
+        // A dump is diagnostic data, whether the service made it or a guest
+        // sent it as a report: the crash stop is set from the trusted
+        // device-loss status in `served`, never from this text.
         if let Some(fault) = fault_dump::opening_fault(reason) {
             for line in gpu_fault::kernel_lines(fault, &FAULTS.kept(), FAULTS.seen()) {
                 output::arguments(format_args!("GPU FAULT {line}\n"));
@@ -847,6 +848,12 @@ static UNREACHED: AtomicU64 = AtomicU64::new(0);
 /// Counts a call the gate served: the PE that rang runs no guest code until
 /// it returns, so a call that holds the service long is guest time lost.
 fn served(served: Served) {
+    // A real device loss, the service's own trusted status, is the crash a
+    // dev boot stops at (`--stop-on-crash`). Guest-supplied report text
+    // cannot set it, and a stale connection's refusal is not a loss.
+    if served.lost {
+        crate::engine::session::note_crash();
+    }
     report_long_turn(&served);
     note_exit(&served);
     // A record out of reach names no operation and leaves the call closed.

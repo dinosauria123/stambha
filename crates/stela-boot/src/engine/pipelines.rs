@@ -48,11 +48,15 @@ const NAME: &str = "pipeline.bin";
 /// read-only file must not be written through raw block I/O, however the
 /// pack file's own budget or attributes stand.
 static WRITABLE: AtomicBool = AtomicBool::new(false);
-/// The placement record at the start of the handoff file: magic and the
-/// file's size; the commit's slot ([`SLOT_BYTES`], zeros for none) and the
-/// device's store follow.
-const PLACEMENT_MAGIC: [u8; 8] = *b"STLGPLC2";
-const PLACEMENT_BYTES: usize = 16;
+/// The placement record at the start of the handoff file: magic, the
+/// file's size and whether the file is writable; the commit's slot
+/// ([`SLOT_BYTES`], zeros for none) and the device's store follow. The
+/// loader's `WRITABLE` does not survive into the engine's pristine
+/// snapshot, so the permission travels here.
+const PLACEMENT_MAGIC: [u8; 8] = *b"STLGPLC3";
+const PLACEMENT_BYTES: usize = 24;
+/// The handoff's writable flag.
+const PLACEMENT_WRITABLE: usize = 16;
 /// The journal's domain; its kinds are `pipeline_store::kinds`.
 const DOMAIN: [u8; 8] = *b"PIPELINE";
 /// NIR pieces past which an update rewrites the NIR as one.
@@ -99,10 +103,8 @@ pub fn read() -> Option<Region> {
         // the volume marks read-only, even when the pack's write was given
         // up for its RAM budget alone.
         let info = file.get_boxed_info::<FileInfo>().ok()?;
-        WRITABLE.store(
-            !info.attribute().contains(FileAttribute::READ_ONLY),
-            Ordering::Release,
-        );
+        let writable = !info.attribute().contains(FileAttribute::READ_ONLY);
+        WRITABLE.store(writable, Ordering::Release);
         let size = info.file_size();
         let mut slots = vec![0; DATA_START as usize];
         let found =
@@ -135,6 +137,7 @@ pub fn read() -> Option<Region> {
         };
         region[..8].copy_from_slice(&PLACEMENT_MAGIC);
         region[8..16].copy_from_slice(&size.to_le_bytes());
+        region[PLACEMENT_WRITABLE] = u8::from(writable);
         region[PLACEMENT_BYTES..PLACEMENT_BYTES + slot.len()].copy_from_slice(&slot);
         region[PLACEMENT_BYTES + slot.len()..].copy_from_slice(&store);
         match &found {
@@ -209,6 +212,8 @@ pub fn install(contents: &'static [u8]) {
         return;
     }
     let size = u64::from_le_bytes(contents[8..16].try_into().expect("a size"));
+    // The loader's permission, which its own snapshot does not carry here.
+    WRITABLE.store(contents[PLACEMENT_WRITABLE] != 0, Ordering::Release);
     let slot = &contents[PLACEMENT_BYTES..head];
     let committed = (0..2).find_map(|index| Commit::decode(slot, index, DOMAIN, size));
     pipeline_store::set_heap_meter(super::gpu::gate::job_heap_rise);

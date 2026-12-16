@@ -991,7 +991,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     written as u32,
                     sampled_run,
                 );
-                return Err(error);
+                return Err(self.rollback_error(error));
             }
         }
         if storage.is_empty() {
@@ -1013,12 +1013,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // reaches the caller.
             if let Err(error) = self.poll() {
                 self.fail_run(HeapArray::SampledImages, sampled, sampled_run, sampled_run);
-                return Err(error);
+                return Err(self.rollback_error(error));
             }
             let _ = self.trim_recycled(0, 0);
             if let Err(error) = self.poll() {
                 self.fail_run(HeapArray::SampledImages, sampled, sampled_run, sampled_run);
-                return Err(error);
+                return Err(self.rollback_error(error));
             }
             first = self.descriptors.allocate_run(HeapArray::StorageImages, levels);
         }
@@ -1044,15 +1044,23 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     .write_descriptor(level, Descriptor::StorageImage(*view))
             {
                 self.fail_run(HeapArray::StorageImages, first, written as u32, levels);
-                for index in sampled..sampled.saturating_add(sampled_run) {
-                    let _ = self.null_descriptor(HeapArray::SampledImages, index);
+                if !self.is_lost() {
+                    for index in sampled..sampled.saturating_add(sampled_run) {
+                        if matches!(
+                            self.null_descriptor(HeapArray::SampledImages, index),
+                            Err(Error::DeviceLost)
+                        ) {
+                            self.mark_lost();
+                            break;
+                        }
+                    }
                 }
                 self.release_id(
                     ResourceId::new(sampled, NULL_DESCRIPTOR),
                     TEXTURE_ARRAYS,
                     sampled_run,
                 );
-                return Err(error);
+                return Err(self.rollback_error(error));
             }
         }
         Ok(ResourceId::texture(sampled, first, levels))
@@ -1207,7 +1215,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                             );
                         }
                         self.backend.destroy(Object::BufferView(view));
-                        return Err(error);
+                        return Err(self.rollback_error(error));
                     }
                 }
             } else {
@@ -1429,7 +1437,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                         .write_descriptor(index, Descriptor::SampledImage(*view))
                 {
                     self.fail_run(HeapArray::SampledImages, first, written as u32, 2);
-                    return Err(error);
+                    return Err(self.rollback_error(error));
                 }
             }
             let format = descriptor.pixel_format;
@@ -1691,7 +1699,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 for view in created {
                     self.backend.destroy(Object::ImageView(view));
                 }
-                return Err(error);
+                return Err(self.rollback_error(error));
             }
         }
         let texture = self.resources.textures.get_mut(id.0)?;
@@ -2704,6 +2712,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                         let restored =
                             self.null_descriptor(HeapArray::Samplers, float_index);
                         self.release_descriptor(HeapArray::Samplers, float_index);
+                        if matches!(&restored, Err(Error::DeviceLost)) {
+                            // The restoring null met a real loss: keep the
+                            // deferred sampler for lost-device cleanup and
+                            // answer the loss, not the allocation error.
+                            self.mark_lost();
+                        }
                         if restored.is_ok() {
                             self.backend.destroy(Object::Sampler(float));
                         } else {
@@ -2711,7 +2725,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                             self.deferred_samplers
                                 .push_back((release, alloc::vec![float]));
                         }
-                        return Err(error);
+                        return Err(self.rollback_error(error));
                     }
                 };
                 samplers.push(integer);
@@ -2720,6 +2734,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     Err(error) => {
                         let restored = self.null_descriptor(HeapArray::Samplers, float_index);
                         self.release_descriptor(HeapArray::Samplers, float_index);
+                        if matches!(&restored, Err(Error::DeviceLost)) {
+                            self.mark_lost();
+                        }
                         if restored.is_ok() {
                             for sampler in samplers {
                                 self.backend.destroy(Object::Sampler(sampler));
@@ -2728,7 +2745,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                             let release = self.release_now();
                             self.deferred_samplers.push_back((release, samplers));
                         }
-                        return Err(error);
+                        return Err(self.rollback_error(error));
                     }
                 }
             }
