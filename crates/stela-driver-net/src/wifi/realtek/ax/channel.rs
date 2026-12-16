@@ -954,5 +954,31 @@ pub fn set_channel<I: AxIo + ?Sized>(
     help_exit(io, chan, tx_en).map_err(switching)
 }
 
+/// The chip [`set_channel_variant`] switches, with the RTL8852BE's own
+/// inputs ([`super::channel_8852b::Chip8852b`]).
+#[derive(Debug)]
+pub enum ChannelChip<'a> {
+    Rtl8852C,
+    Rtl8852B(super::channel_8852b::Chip8852b<'a>),
+}
+
+/// [`set_channel`] for the chip `chip` names: the RTL8852CE's switch runs
+/// unchanged; the RTL8852BE's is [`super::channel_8852b::set_channel`], with
+/// the same steps, refusals and failure rules.
+pub fn set_channel_variant<I: AxIo + ?Sized>(
+    io: &mut I,
+    chan: &Chan,
+    inputs: &ChannelInputs<'_>,
+    power: TxPower<'_>,
+    chip: ChannelChip<'_>,
+) -> Result<(), ChannelError> {
+    match chip {
+        ChannelChip::Rtl8852C => set_channel(io, chan, inputs, power),
+        ChannelChip::Rtl8852B(mut b) => {
+            super::channel_8852b::set_channel(io, chan, inputs, power, &mut b)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

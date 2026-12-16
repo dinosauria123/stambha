@@ -1413,3 +1413,52 @@ fn an_ap_that_cannot_be_observed_is_left_out_and_its_sibling_takes_its_place() {
         Err(Refusal::InvalidAssignment)
     );
 }
+
+/// A Core Ultra 5 125H as its firmware lists it: eight efficiency cores
+/// first, then four performance cores of two threads, the boot processor on
+/// the third, then the two low-power cores. macOS's eight PEs took the boot
+/// processor and seven efficiency cores (0.6.5).
+#[test]
+fn performance_cores_the_firmware_lists_last_are_taken_first() {
+    let apics = [
+        0x0, 0x2, 0x4, 0x6, 0x8, 0xa, 0xc, 0xe, 0x10, 0x11, 0x18, 0x19, 0x20, 0x21, 0x28, 0x29,
+        0x40, 0x42,
+    ];
+    let listed = || -> Vec<Processor> {
+        apics
+            .iter()
+            .enumerate()
+            .map(|(number, &apic): (usize, &u32)| {
+                let mut processor = processor(number as u32, 0, apic >> 1 & 3, apic & 1);
+                processor.location.module = apic >> 3;
+                processor.apic_id = u64::from(apic);
+                processor
+            })
+            .collect()
+    };
+    let mut cores = listed();
+    cores[12].flags |= BSP;
+    let first = |cores: &[Processor]| -> Vec<u64> {
+        select(cores).unwrap()[..8]
+            .iter()
+            .map(|&index| cores[index].apic_id)
+            .collect()
+    };
+    assert_eq!(first(&cores), [0x20, 0x10, 0x18, 0x28, 0x0, 0x2, 0x4, 0x6]);
+    // The second threads come after every core's first, as before.
+    let all = select(&cores).unwrap();
+    assert_eq!(all.len(), 18);
+    assert!(all[14..].iter().all(|&index| cores[index].thread == 1));
+
+    // A performance core whose second thread is left out keeps its place.
+    cores[9].flags &= !HEALTHY;
+    assert_eq!(first(&cores), [0x20, 0x10, 0x18, 0x28, 0x0, 0x2, 0x4, 0x6]);
+
+    // With Hyper-Threading off nothing tells the cores apart: by location.
+    let mut single: Vec<_> = listed()
+        .into_iter()
+        .filter(|processor| processor.thread == 0)
+        .collect();
+    single[0].flags |= BSP;
+    assert_eq!(first(&single), [0x0, 0x2, 0x4, 0x6, 0x8, 0xa, 0xc, 0xe]);
+}

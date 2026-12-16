@@ -1121,6 +1121,47 @@ fn refused_frames_are_dropped_and_counted_while_valid_data_flows() {
     drop(link);
     assert_eq!(provider.load(Ordering::Relaxed), 1);
 }
+/// An AP's group traffic before message 3's GTK, as a Framework 13's MT7925
+/// heard it in a WPA3 network's 4-way handshake: each frame is dropped, and
+/// the handshake's answer goes out, where the answer failed with `NoKey` and
+/// the join with it.
+#[test]
+fn group_traffic_before_the_keys_never_fails_the_handshakes_answer() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let (mut link, model, join, bss, _) = setup_link();
+    associate(&mut link, &model, join, bss);
+    drop(drain_notices(&mut link));
+    incoming(&model, &data(true), Some((19, 2, 1)), false);
+    link.send_control(&control(), None).unwrap();
+    assert_eq!(link.rejected_frames(), 1);
+    finish_tx(&model);
+    link.service().unwrap();
+    incoming(&model, &data(true), Some((19, 2, 2)), false);
+    link.service().unwrap();
+    assert_eq!(link.rejected_frames(), 2);
+    // With the GTK the same traffic is data.
+    secure(&mut link);
+    incoming(&model, &data(true), Some((19, 2, 3)), false);
+    assert!(link.receive().unwrap().is_some());
+    assert_eq!(link.rejected_frames(), 2);
+    stop(&mut link, &model);
+}
+/// The same traffic while the station still authenticates.
+#[test]
+fn group_traffic_during_a_join_is_dropped_without_failing_service() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let (mut link, model, join, bss, _) = setup_link();
+    scan_join(&mut link, &model, join, bss);
+    incoming(&model, &data(true), Some((19, 2, 1)), false);
+    link.service().unwrap();
+    assert_eq!(link.rejected_frames(), 1);
+    assert_eq!(link.phase(), Phase::Joining);
+    stop(&mut link, &model);
+}
 #[test]
 fn a_refused_frame_never_holds_back_transmission() {
     if crate::test_process::isolate_model() {

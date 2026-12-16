@@ -213,15 +213,18 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Mac<'a, Q, B, O> {
             return Err(Box::new(self));
         };
         let started_us = self.country.board.scan.mcc.setup.options.clock.now_us();
+        let native = regulatory::NativeContext {
+            device: identity,
+            reset_epoch: identity,
+            firmware_epoch: identity,
+            policy_revision: revision,
+        };
+        let mut mac = self;
+        decide_world(&mut mac, native);
         Ok(Ax200Scan {
-            mac: self,
+            mac,
             phase: Ax200ScanPhase::NotStarted,
-            native: regulatory::NativeContext {
-                device: identity,
-                reset_epoch: identity,
-                firmware_epoch: identity,
-                policy_revision: revision,
-            },
+            native,
             scanner,
             users: Arc::new(()),
             scan_ticket: None,
@@ -242,7 +245,34 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Mac<'a, Q, B, O> {
         })
     }
 }
-impl<Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Scan<'_, Q, B, O> {
+/// A card whose answer allows no channel on any band listens on the world
+/// channels until a later answer ([`policy::WORLD_PASSIVE`]).
+fn decide_world<Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy>(
+    mac: &mut Ax200Mac<'_, Q, B, O>,
+    native: regulatory::NativeContext,
+) {
+    let none = mac.country.scan_policy_parts().is_some_and(|parts| {
+        policy::Hardware {
+            board: parts.board,
+            selection: parts.selection,
+            channels: parts.channels,
+            world: false,
+            native,
+        }
+        .allows_none()
+    });
+    if none {
+        mac.country.set_world_passive();
+    }
+}
+impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Scan<'a, Q, B, O> {
+    /// The scan stage as it would have started on a country answer that
+    /// marks no channel valid.
+    #[cfg(test)]
+    pub(in crate::wifi::intel::boot) fn start_on_an_answer_allowing_nothing(&mut self) {
+        self.mac.country.invalidate_channels();
+        decide_world(&mut self.mac, self.native);
+    }
     pub fn defer_country_updates(&mut self) {
         self.defer_country_updates = true;
     }
@@ -270,8 +300,12 @@ impl<Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Scan<'_, Q, B, O> {
             board: parts.board,
             selection: parts.selection,
             channels: parts.channels,
+            world: parts.world,
             native,
         };
+        if hardware.world_fallback() {
+            return policy::world_passive_channels();
+        }
         hardware
             .channels
             .iter()
@@ -312,6 +346,13 @@ impl<Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Scan<'_, Q, B, O> {
     /// restrictions give them, and the country's word on puncturing.
     pub fn regulated_channels(&mut self) -> Vec<(Channel, u32)> {
         let channels = self.channels();
+        if self.world_fallback() {
+            // Listened on only: NO_IR keeps every probe request off them.
+            return channels
+                .into_iter()
+                .map(|channel| (channel, regulatory::channel::NO_IR))
+                .collect();
+        }
         let Some(parts) = self.mac.country.scan_policy_parts() else {
             return Vec::new();
         };
@@ -339,6 +380,32 @@ impl<Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Scan<'_, Q, B, O> {
                 Some((channel, flags | whole))
             })
             .collect()
+    }
+    /// Whether the card's own answer allows no channel on any band, so that
+    /// the scan listens on [`policy::WORLD_PASSIVE`] alone.
+    pub fn world_fallback(&mut self) -> bool {
+        self.with_hardware(|hardware| hardware.world_fallback())
+            .unwrap_or(false)
+    }
+    /// The card's answer the channels come from (NVM bands and antennas,
+    /// LAR, its country's channel list, the selected country), for the log.
+    pub fn answer(&mut self) -> Option<alloc::string::String> {
+        self.with_hardware(|hardware| hardware.answer())
+    }
+    fn with_hardware<T>(
+        &mut self,
+        read: impl FnOnce(&policy::Hardware<'_, 'a, Q, B>) -> T,
+    ) -> Option<T> {
+        let native = self.native;
+        let parts = self.mac.country.scan_policy_parts()?;
+        let hardware = policy::Hardware {
+            board: parts.board,
+            selection: parts.selection,
+            channels: parts.channels,
+            world: parts.world,
+            native,
+        };
+        Some(read(&hardware))
     }
     /// The transmit and receive antennas the firmware and NVM both give.
     pub fn chains(&self) -> (u32, u32) {
@@ -684,6 +751,7 @@ impl<Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Scan<'_, Q, B, O> {
             board: parts.board,
             selection: parts.selection,
             channels: parts.channels,
+            world: parts.world,
             native: self.native,
         };
         let os = policy::Os {

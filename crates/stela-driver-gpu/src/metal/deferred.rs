@@ -55,6 +55,10 @@ pub type Made = Box<dyn Any + Send>;
 pub struct Job {
     pub key: [u8; 32],
     pub owner: Owner,
+    /// Its calls can go on without what it makes ([`COMPILING`]): a render
+    /// pipeline's compile. Every other job is waited for to its end, so it
+    /// runs beside long compiles.
+    pub passable: bool,
     run: Box<dyn FnOnce() -> Made + Send>,
 }
 
@@ -63,8 +67,14 @@ impl Job {
         Self {
             key,
             owner,
+            passable: false,
             run: Box::new(run),
         }
+    }
+
+    /// The job, [`Self::passable`] as given.
+    pub fn with_passable(self, passable: bool) -> Self {
+        Self { passable, ..self }
     }
 
     /// Runs the job. Jobs run one at a time, on the one compile stack,
@@ -374,6 +384,17 @@ pub const fn sets_aside(
     aside_free: bool,
 ) -> bool {
     matches!(owner, Owner::Backend) && after != 0 && ran >= after && queued && aside_free
+}
+
+/// Whether a call that ran again in the background at `tried`, and waits
+/// still, may at `now`: each run takes the service's turn, and what it
+/// waits for is not one it can go on without. A quarter of a second, with
+/// `after` [`BACKGROUND_AFTER_MILLIS`].
+pub const fn runs_again(tried: Option<u64>, now: u64, after: u64) -> bool {
+    match tried {
+        Some(tried) => now.saturating_sub(tried) >= after / 60,
+        None => true,
+    }
 }
 
 #[cfg(test)]

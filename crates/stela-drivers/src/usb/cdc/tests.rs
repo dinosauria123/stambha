@@ -49,6 +49,7 @@ fn poisoned_output_refuses_to_rewrite_the_active_dma_buffer() {
             id,
             binding: Binding {
                 model: Model::Ecm,
+                kind: (0x02, 0x06, 0x00),
                 control: 0,
                 data: 1,
                 alternate: 0,
@@ -71,6 +72,7 @@ fn poisoned_output_refuses_to_rewrite_the_active_dma_buffer() {
             connected: None,
             rx_dropped: 0,
             location: "poisoned model CDC".into(),
+            tethering: None,
         };
         assert!(net.transmit(&[1, 2, 3]).is_err());
         // The model leaves this TD hardware-owned but performs no
@@ -983,3 +985,354 @@ fn ecm_resets_a_failed_notification_endpoint_and_takes_later_notifications() {
 }
 
 pub(crate) mod generation;
+
+/// An Android phone's RNDIS tethering function, the class triple `kind`
+/// on its control interface (interrupt IN 0x81), and a CDC data interface
+/// whose only setting, alternate 0, has bulk IN 0x82 and OUT 0x02. With
+/// `union` false the Union descriptor is left out, as some RNDIS devices do.
+fn rndis_device(controller: &Shared, kind: (u8, u8, u8), union: bool) -> Device {
+    let mut bytes = model::ecm(42);
+    bytes[14..17].copy_from_slice(&[kind.0, kind.1, kind.2]);
+    // No Ethernet Networking descriptor, and no inactive data setting.
+    bytes.drain(43..52);
+    bytes[46] = 0;
+    bytes.drain(23..36);
+    if !union {
+        bytes.drain(18..23);
+    }
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at + 1] == ENDPOINT_DESCRIPTOR {
+            if bytes[at + 3] & 3 == 3 {
+                bytes[at + 2] = 0x81;
+            } else if bytes[at + 2] & 0x80 != 0 {
+                bytes[at + 2] = 0x82;
+            }
+        }
+        at += usize::from(bytes[at]);
+    }
+    let total = bytes.len() as u16;
+    bytes[2..4].copy_from_slice(&total.to_le_bytes());
+    let mut device = model::addressed_device(&controller.borrow(), vec![bytes]);
+    device.language = Some(LANGUAGE_EN_US);
+    device.manufacturer = Some("samsung".into());
+    device.product = Some("SM-G991B".into());
+    model::select(&mut device).unwrap();
+    device
+}
+
+const SEND: u8 = rndis::SEND_ENCAPSULATED_COMMAND;
+const GET: [u8; 8] = [
+    0xa1,
+    rndis::GET_ENCAPSULATED_RESPONSE,
+    0,
+    0,
+    0,
+    0,
+    0x01,
+    0x04,
+];
+
+fn completion(kind: u32, xid: u32, rest: &[u32]) -> Vec<u8> {
+    let mut words = vec![kind | rndis::MSG_COMPLETION, 0, xid, rndis::STATUS_SUCCESS];
+    words.extend_from_slice(rest);
+    words[1] = 4 * words.len() as u32;
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+fn query_answer(xid: u32, answer: &[u8]) -> Vec<u8> {
+    let mut bytes = completion(rndis::MSG_QUERY, xid, &[answer.len() as u32, 16]);
+    bytes.extend_from_slice(answer);
+    let length = bytes.len() as u32;
+    bytes[4..8].copy_from_slice(&length.to_le_bytes());
+    bytes
+}
+
+/// The phone's answers to INITIALIZE, the medium and address queries and
+/// the packet filter, as an Android phone's f_rndis gives them: its
+/// largest transfer 1580 bytes, an 802.3 medium.
+fn rndis_answers(model: &Rc<RefCell<CancelModel>>, mac: [u8; 6]) {
+    let mut model = model.borrow_mut();
+    for answer in [
+        completion(rndis::MSG_INIT, 1, &[1, 0, 1, 0, 1, 1580, 0, 0, 0]),
+        query_answer(2, &0u32.to_le_bytes()),
+        query_answer(3, &mac),
+        completion(rndis::MSG_SET, 4, &[]),
+    ] {
+        model.control_replies.push_back((GET, answer));
+    }
+}
+
+fn rndis_packet(frame: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0; rndis::HEADER + frame.len()];
+    rndis::encode(frame, &mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn rndis_phone_binds_over_its_control_channel_and_moves_packet_messages() {
+    use crate::net::{Link, Mac};
+    for kind in rndis::INTERFACES {
+        for union in [true, false] {
+            let mut dma = TestRegion::new(128 * 1024 * 8);
+            let (controller, model) = unconfigured_cancellation_controller_with_configurations(
+                &mut dma,
+                &[vec![9, 2, 9, 0, 0, 42, 0, 0x80, 50]],
+            );
+            rndis_answers(&model, [0x2a, 0x11, 0x22, 0x33, 0x44, 0x55]);
+            let shared = Rc::new(RefCell::new(controller));
+            let mut found = Found::default();
+            bind(
+                &shared,
+                rndis_device(&shared, kind, union),
+                &mut dma,
+                &mut found,
+            );
+            assert!(found.failures.is_empty(), "{:?}", found.failures);
+            assert_eq!(found.links.len(), 1);
+            assert!(model.borrow().control_replies.is_empty());
+            // SET_CONFIGURATION, then each command and its one poll; no
+            // MAC string, no SET_INTERFACE, no CDC packet filter.
+            let mut expected = vec![(setup(0, SET_CONFIGURATION, 42, 0, 0), Vec::new())];
+            for command in [
+                rndis::initialize(1, 1600),
+                rndis::query(2, rndis::OID_GEN_PHYSICAL_MEDIUM, 4),
+                rndis::query(3, rndis::OID_802_3_PERMANENT_ADDRESS, 48),
+                rndis::set(
+                    4,
+                    rndis::OID_GEN_CURRENT_PACKET_FILTER,
+                    rndis::DEFAULT_FILTER,
+                ),
+            ] {
+                expected.push((setup(0x21, SEND, 0, 0, command.len() as u16), command));
+                expected.push((GET, vec![0; 1025]));
+            }
+            let model_ref = model.borrow();
+            let seen: Vec<_> = model_ref
+                .setup
+                .iter()
+                .map(|(request, data)| {
+                    // An IN data stage is the buffer, not what was sent.
+                    (
+                        *request,
+                        if request[0] & 0x80 != 0 {
+                            vec![0; data.len()]
+                        } else {
+                            data.clone()
+                        },
+                    )
+                })
+                .collect();
+            assert_eq!(seen, expected);
+            drop(model_ref);
+            let link = &mut found.links[0];
+            assert_eq!(link.mac(), Mac([0x2a, 0x11, 0x22, 0x33, 0x44, 0x55]));
+            assert_eq!(link.tethering.as_deref(), Some("samsung SM-G991B"));
+            assert!(link.carrier());
+            let frame: Vec<u8> = (0..30).collect();
+            link.transmit(&frame).unwrap();
+            assert_eq!(model.borrow().outgoing, [rndis_packet(&frame)]);
+            // 44 + 84 bytes is two whole 64-byte packets: one zero byte
+            // follows, outside the message, and no zero-length packet.
+            let whole: Vec<u8> = (0..84).collect();
+            link.transmit(&whole).unwrap();
+            let mut padded = rndis_packet(&whole);
+            padded.push(0);
+            assert_eq!(model.borrow().outgoing[1], padded);
+            assert_eq!(model.borrow().outgoing.len(), 2);
+            // Frames above the phone's 1580-byte transfers are refused.
+            assert!(link.transmit(&[0; 1537]).is_err());
+            let first: Vec<u8> = (0..60).collect();
+            let second: Vec<u8> = (60..124).collect();
+            let mut batch = rndis_packet(&first);
+            batch.extend(rndis_packet(&second));
+            model.borrow_mut().push_acl(batch);
+            assert_eq!(link.receive().unwrap(), Some(first.clone()));
+            assert_eq!(link.receive().unwrap(), Some(second));
+            assert_eq!(link.receive().unwrap(), None);
+            // A damaged transfer is dropped and counted.
+            model.borrow_mut().push_acl(vec![7; 60]);
+            assert_eq!(link.receive().unwrap(), None);
+            assert_eq!(link.rx_dropped(), 1);
+            model.borrow_mut().push_acl(rndis_packet(&first));
+            assert_eq!(link.receive().unwrap(), Some(first));
+        }
+    }
+}
+
+#[test]
+fn rndis_phone_without_a_usable_address_gets_its_own_and_a_refusal_binds_nothing() {
+    use crate::net::Link;
+    let mut dma = TestRegion::new(128 * 1024 * 8);
+    let (controller, model) = unconfigured_cancellation_controller_with_configurations(
+        &mut dma,
+        &[vec![9, 2, 9, 0, 0, 42, 0, 0x80, 50]],
+    );
+    rndis_answers(&model, [0; 6]);
+    let shared = Rc::new(RefCell::new(controller));
+    let mut found = Found::default();
+    bind(
+        &shared,
+        rndis_device(&shared, (0xe0, 1, 3), true),
+        &mut dma,
+        &mut found,
+    );
+    assert!(found.failures.is_empty(), "{:?}", found.failures);
+    assert!(found.links[0].mac().is_valid());
+    // A phone refusing INITIALIZE is a failure, not a link, and its data
+    // never starts: no packet filter is set.
+    let mut dma = TestRegion::new(128 * 1024 * 8);
+    let (controller, model) = unconfigured_cancellation_controller_with_configurations(
+        &mut dma,
+        &[vec![9, 2, 9, 0, 0, 42, 0, 0x80, 50]],
+    );
+    let mut refused = completion(rndis::MSG_INIT, 1, &[]);
+    refused[12..16].copy_from_slice(&0xc000_0001u32.to_le_bytes());
+    model.borrow_mut().control_replies.push_back((GET, refused));
+    let shared = Rc::new(RefCell::new(controller));
+    let mut found = Found::default();
+    bind(
+        &shared,
+        rndis_device(&shared, (0xe0, 1, 3), true),
+        &mut dma,
+        &mut found,
+    );
+    assert!(found.links.is_empty());
+    assert_eq!(
+        found.failures[0].1,
+        BlockError::Unsupported("RNDIS request refused")
+    );
+    assert_eq!(model.borrow().setup.len(), 3);
+}
+
+/// A device taking 600-byte transfers binds, as Linux binds it with a lower
+/// MTU: a frame above its 556 is refused, a SYN either way carries a
+/// segment size that fits, and a ZTE modem's frames to a bogus destination
+/// come in to the link's own address.
+#[test]
+fn rndis_device_with_small_transfers_binds_and_lowers_segment_sizes() {
+    use crate::net::{Link, MAX_FRAME, Mac};
+    use crate::usb::cdc::rndis::tests::{segment, tcp_checksum};
+    let mut dma = TestRegion::new(128 * 1024 * 8);
+    let (controller, model) = unconfigured_cancellation_controller_with_configurations(
+        &mut dma,
+        &[vec![9, 2, 9, 0, 0, 42, 0, 0x80, 50]],
+    );
+    let mac = [0x2a, 0x11, 0x22, 0x33, 0x44, 0x55];
+    for answer in [
+        completion(rndis::MSG_INIT, 1, &[1, 0, 1, 0, 1, 600, 0, 0, 0]),
+        query_answer(2, &0u32.to_le_bytes()),
+        query_answer(3, &mac),
+        completion(rndis::MSG_SET, 4, &[]),
+    ] {
+        model.borrow_mut().control_replies.push_back((GET, answer));
+    }
+    let shared = Rc::new(RefCell::new(controller));
+    let mut device = rndis_device(&shared, (0xe0, 1, 3), true);
+    device.descriptor[8..10].copy_from_slice(&rndis::ZTE.to_le_bytes());
+    let mut found = Found::default();
+    bind(&shared, device, &mut dma, &mut found);
+    assert!(found.failures.is_empty(), "{:?}", found.failures);
+    let link = &mut found.links[0];
+    assert_eq!(link.mac(), Mac(mac));
+    // MSS 1460 in the SYN out becomes 502, its checksum right.
+    let options = [2, 4, 0x05, 0xb4];
+    link.transmit(&segment(false, 0x02, &options)).unwrap();
+    let sent = model.borrow().outgoing[0].clone();
+    let (frames, damaged) = rndis::decode(&sent);
+    assert!(!damaged);
+    let frame = frames[0];
+    assert_eq!(frame[frame.len() - 2..], 502u16.to_be_bytes());
+    assert_eq!(tcp_checksum(frame), 0);
+    // A frame the phone's transfer cannot carry is refused; one that fits
+    // goes out.
+    assert!(link.transmit(&[0; 557]).is_err());
+    assert!(link.transmit(&[0; MAX_FRAME]).is_err());
+    link.transmit(&[0; 556]).unwrap();
+    // The SYN-ACK in: its MSS lowered for the guest's segments out, and
+    // ZTE's bogus destination replaced by the link's address.
+    let mut syn_ack = segment(false, 0x12, &options);
+    syn_ack[..6].copy_from_slice(&[0x36, 0x4b, 0x50, 0xb7, 0xef, 0xda]);
+    model.borrow_mut().push_acl(rndis_packet(&syn_ack));
+    let received = link.receive().unwrap().unwrap();
+    assert_eq!(received[..6], mac);
+    assert_eq!(received[received.len() - 2..], 502u16.to_be_bytes());
+    assert_eq!(tcp_checksum(&received), 0);
+}
+
+/// The 2Wire HomePortal 1000SW answers each command only after its status
+/// endpoint's notification is read, which Linux reads before polling
+/// (`RNDIS_DRIVER_DATA_POLL_STATUS`): every command's notification is
+/// taken, and the device binds.
+#[test]
+fn rndis_device_polling_its_status_reads_a_notification_per_command() {
+    let mut dma = TestRegion::new(128 * 1024 * 8);
+    let (controller, model) = unconfigured_cancellation_controller_with_configurations(
+        &mut dma,
+        &[vec![9, 2, 9, 0, 0, 42, 0, 0x80, 50]],
+    );
+    rndis_answers(&model, [0x2a, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    // RESPONSE_AVAILABLE, one per command; the interrupt IN is DCI 3.
+    let available = vec![0xa1, 0x01, 0, 0, 0, 0, 0, 0];
+    model
+        .borrow_mut()
+        .extend_bulk(3, vec![available.clone(); 4]);
+    let shared = Rc::new(RefCell::new(controller));
+    let mut device = rndis_device(&shared, (0x02, 0x02, 0xff), true);
+    device.descriptor[8..12].copy_from_slice(&[0x30, 0x16, 0x42, 0x00]);
+    let mut found = Found::default();
+    bind(&shared, device, &mut dma, &mut found);
+    assert!(found.failures.is_empty(), "{:?}", found.failures);
+    assert_eq!(found.links.len(), 1);
+    assert!(
+        model
+            .borrow()
+            .incoming_bulk
+            .get(&3)
+            .is_none_or(|left| left.is_empty()),
+        "each command took its notification"
+    );
+}
+
+#[test]
+fn rndis_needs_its_status_endpoint() {
+    let mut dma = TestRegion::new(128 * 1024 * 8);
+    let (controller, _model) = unconfigured_cancellation_controller_with_configurations(
+        &mut dma,
+        &[vec![9, 2, 9, 0, 0, 42, 0, 0x80, 50]],
+    );
+    let controller = Rc::new(RefCell::new(controller));
+    let device = rndis_device(&controller, (0xe0, 1, 3), true);
+    let all = interfaces(&device.configuration);
+    assert!(matches!(
+        cdc::plan(&all[0], &all),
+        Ok(Plan::Ethernet(binding)) if binding.rndis()
+    ));
+    let mut control = all[0].clone();
+    control.endpoints.clear();
+    assert_eq!(
+        cdc::plan(&control, &all).err(),
+        Some("RNDIS interface without its status endpoint")
+    );
+}
+
+#[test]
+fn a_device_offering_both_keeps_standard_cdc_ethernet() {
+    // QEMU's usb-net: RNDIS first, CDC ECM second. Both are supported; the
+    // ECM configuration stays the one chosen, as before RNDIS.
+    let mut rndis = model::ecm(1);
+    rndis[14..17].copy_from_slice(&[2, 2, 0xff]);
+    let ecm = model::ecm(2);
+    let mut device = model::device(vec![rndis.clone(), ecm.clone()]);
+    model::select(&mut device).unwrap();
+    assert_eq!(device.configuration_value(), 2);
+    // A phone offering only RNDIS gets it.
+    let mut device = model::device(vec![rndis]);
+    model::select(&mut device).unwrap();
+    assert_eq!(device.configuration_value(), 1);
+    let all = interfaces(&device.configuration);
+    assert!(matches!(
+        cdc::plan(&all[0], &all),
+        Ok(Plan::Ethernet(binding)) if binding.rndis()
+    ));
+}

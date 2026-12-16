@@ -9,7 +9,7 @@ use stela_driver_base::stepped::until;
 
 const WFSYS: u32 = 0x7c000140;
 /// `mt792x_wfsys_reset`'s address on the MT7921 family, MT7902 among them.
-const WFSYS_MT7921: u32 = 0x18000140;
+pub(super) const WFSYS_MT7921: u32 = 0x18000140;
 const RESET_B: u32 = 1;
 const INIT_DONE: u32 = 1 << 4;
 
@@ -37,36 +37,37 @@ impl<I: BarIo> Control<I> {
         // also enters terminal quarantine before the first ownership request.
         self.initial_reset_attempted = true;
         self.dma_stopped = false;
-        let result = async {
-            self.modify(wfsys, RESET_B, 0)?;
-            until(self.clock.deadline(50_000)).await;
-            self.modify(wfsys, 0, RESET_B)?;
-            // __mt76_poll_msec(..., 500) uses tick=10. The donor's do/while
-            // performs 51 reads and sleeps after every failed read, including
-            // the final failure. Use the lower bound of usleep_range(10,20)ms.
-            for reads in 1..=51 {
-                let value = self.read_control(wfsys)?;
-                if value & INIT_DONE == INIT_DONE {
-                    return Ok(Observation {
-                        address: wfsys,
-                        value,
-                        reads,
-                    });
-                }
-                until(self.clock.deadline(10_000)).await;
-                if reads == 51 {
-                    return Err(Error::Timeout {
-                        address: wfsys,
-                        mask: INIT_DONE,
-                        expected: INIT_DONE,
-                        last: value,
-                    });
-                }
-            }
-            unreachable!("the final failed observation returns above")
-        }
-        .await;
+        let result = self.reset_wfsys(wfsys).await;
         self.finish(result)
+    }
+    /// `mt792x_wfsys_reset_default` at `wfsys`.
+    pub(super) async fn reset_wfsys(&mut self, wfsys: u32) -> Result<Observation, Error> {
+        self.modify(wfsys, RESET_B, 0)?;
+        until(self.clock.deadline(50_000)).await;
+        self.modify(wfsys, 0, RESET_B)?;
+        // __mt76_poll_msec(..., 500) uses tick=10. The donor's do/while
+        // performs 51 reads and sleeps after every failed read, including
+        // the final failure. Use the lower bound of usleep_range(10,20)ms.
+        for reads in 1..=51 {
+            let value = self.read_control(wfsys)?;
+            if value & INIT_DONE == INIT_DONE {
+                return Ok(Observation {
+                    address: wfsys,
+                    value,
+                    reads,
+                });
+            }
+            until(self.clock.deadline(10_000)).await;
+            if reads == 51 {
+                return Err(Error::Timeout {
+                    address: wfsys,
+                    mask: INIT_DONE,
+                    expected: INIT_DONE,
+                    last: value,
+                });
+            }
+        }
+        unreachable!("the final failed observation returns above")
     }
 }
 

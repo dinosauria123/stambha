@@ -23,6 +23,7 @@
 //! This module does not grant the BB pre-init, the PCI pre-init, the CMAC
 //! init, or firmware readiness.
 use super::io::{AxError, AxIo, clear32, field32, poll32, set32};
+use super::variant::Variant;
 
 // reg.h / mac.h (pinned rtw89).
 /// `R_AX_HCI_FUNC_EN_V1` (`reg.h:519`), the 8852C `hci_func_en_addr`
@@ -226,6 +227,184 @@ const _: () = {
 const _: () = assert!(HFC_PUB_GRP0 + HFC_PUB_GRP1 == HFC_PUB_MAX);
 /// `RTW89_DMA_CH_NUM`-bounded channel count `hfc_init` walks (`mac.c:1219`).
 const HFC_CH_COUNT: u32 = HFC_CH_CFG.len() as u32;
+
+/// The RTL8852BE's `.fifo_size` and `.dle_scc_rsvd_size` (`rtw8852b.c:948-950`):
+/// `dle_expected_used_size` (`mac.c:2058`) is the FIFO less the reserve for
+/// SCC, the whole FIFO for DLFW.
+const FIFO_BYTES_8852B: u32 = 196_608;
+const SCC_RSVD_8852B: u32 = 98_304;
+
+/// `rtw8852b_dle_mem_pcie[RTW89_QTA_DLFW]` (`rtw8852b.c:103-106`): `wde_size9
+/// = {64, 0, 1024}` (`mac.c:1742`), `ple_size8 = {128, 64, 960}` (`:1773`),
+/// `wde_qt4` (`:1797`) for both, `ple_qt13` (`:1839`) for both. QTA11 is
+/// never written on an RTL8852BE (`ple_quota_cfg_ax`, `mac.c:2211`).
+const DLFW_8852B: DleMem = DleMem {
+    wde: DleSize {
+        page: 64,
+        linked: 0,
+        unlinked: 1024,
+    },
+    ple: DleSize {
+        page: 128,
+        linked: 64,
+        unlinked: 960,
+    },
+    wde_min: [0; 4],
+    wde_max: [0; 4],
+    ple_min: [0, 0, 16, 48, 0, 0, 0, 0, 0, 0, 0, 0],
+    ple_max: [0, 0, 16, 48, 0, 0, 0, 0, 0, 0, 0, 0],
+};
+const _: () = assert!(DLFW_8852B.wde.bytes() + DLFW_8852B.ple.bytes() == FIFO_BYTES_8852B);
+
+/// `rtw8852b_dle_mem_pcie[RTW89_QTA_SCC]` (`rtw8852b.c:95-98`): `wde_size7 =
+/// {64, 510, 2}` (`mac.c:1737`), `ple_size6 = {128, 496, 16}` (`:1768`),
+/// `wde_qt7 = {446, 48, 0, 16}` (`:1804`) for both, `ple_qt18` (`:1845`, min)
+/// and `ple_qt58` (`:1869`, max).
+const SCC_8852B: DleMem = DleMem {
+    wde: DleSize {
+        page: 64,
+        linked: 510,
+        unlinked: 2,
+    },
+    ple: DleSize {
+        page: 128,
+        linked: 496,
+        unlinked: 16,
+    },
+    wde_min: [446, 48, 0, 16],
+    wde_max: [446, 48, 0, 16],
+    ple_min: [147, 0, 16, 20, 17, 13, 89, 0, 32, 14, 8, 0],
+    ple_max: [147, 0, 16, 20, 157, 13, 229, 0, 172, 14, 24, 0],
+};
+const _: () =
+    assert!(SCC_8852B.wde.bytes() + SCC_8852B.ple.bytes() == FIFO_BYTES_8852B - SCC_RSVD_8852B);
+
+/// `rtw8852b_hfc_chcfg_pcie` (`rtw8852b.c:21-35`), channels 0 to 11, all in
+/// group 0; ACH4 to ACH7, B1MGQ and B1HIQ are in `dma_ch_mask`.
+const HFC_CH_CFG_8852B: [(u32, u32, u32); 12] = [
+    (5, 341, 0),
+    (5, 341, 0),
+    (4, 342, 0),
+    (4, 342, 0),
+    (0, 0, 0),
+    (0, 0, 0),
+    (0, 0, 0),
+    (0, 0, 0),
+    (4, 342, 0),
+    (4, 342, 0),
+    (0, 0, 0),
+    (0, 0, 0),
+];
+/// `rtw8852b_hfc_pubcfg_pcie` (`rtw8852b.c:37-42`): `{grp0, grp1, pub_max,
+/// wp_thrd}`.
+const HFC_PUB_8852B: [u32; 4] = [446, 0, 446, 0];
+const _: () = assert!(HFC_PUB_8852B[0] + HFC_PUB_8852B[1] == HFC_PUB_8852B[2]);
+/// `rtw8852b_chip_info.dma_ch_mask` (`rtw8852b.c:1083-1085`): ACH4 to ACH7,
+/// B1MG and B1HI.
+const DMA_CH_MASK_8852B: u16 = 0x0CF0;
+
+/// `struct rtw89_page_regs` (`core.h`): the HCI flow-control registers.
+struct PageRegs {
+    hci_fc_ctrl: u32,
+    ch_page_ctrl: u32,
+    ach_page_ctrl: u32,
+    ach_page_info: u32,
+    pub_page_info3: u32,
+    pub_page_ctrl1: u32,
+    pub_page_ctrl2: u32,
+    pub_page_info1: u32,
+    pub_page_info2: u32,
+    wp_page_ctrl1: u32,
+    wp_page_ctrl2: u32,
+    wp_page_info1: u32,
+}
+
+/// What the DMAC steps read of `chip_info` or branch on `chip_id` for.
+struct DmacChip {
+    /// `chip->hci_func_en_addr`.
+    hci_func_en_addr: u32,
+    /// The RTL8852C's AXI DMA: `B_AX_H_AXIDMA_EN` in `hci_func_en_ax` and the
+    /// HAXI half of `dmac_func_pre_en_ax`.
+    axi_dma: bool,
+    dlfw: &'static DleMem,
+    scc: &'static DleMem,
+    /// `ple_quota_cfg_ax` writes QTA11 (`tx_rpt`) on the RTL8852C only.
+    ple_tx_rpt: bool,
+    page: PageRegs,
+    hfc_ch: &'static [(u32, u32, u32); 12],
+    /// `{grp0, grp1, pub_max, wp_thrd}`.
+    hfc_pub: [u32; 4],
+    dma_ch_mask: u16,
+    /// `rtw89_mac_preload_init` and `_patch_ss2f_path` run (not for
+    /// `rtw89_is_rtl885xb`).
+    preload_and_ss2f: bool,
+    /// `sec_eng_init_ax`'s RTL8852C branches: `UC_MGNT_DEC` and the TX timeout;
+    /// otherwise `TX_PARTIAL_MODE` is cleared.
+    sec_8852c: bool,
+}
+
+const RTL8852C_DMAC: DmacChip = DmacChip {
+    hci_func_en_addr: R_AX_HCI_FUNC_EN_V1,
+    axi_dma: true,
+    dlfw: &DLFW,
+    scc: &SCC,
+    ple_tx_rpt: true,
+    page: PageRegs {
+        hci_fc_ctrl: R_AX_HCI_FC_CTRL_V1,
+        ch_page_ctrl: R_AX_CH_PAGE_CTRL_V1,
+        ach_page_ctrl: R_AX_ACH0_PAGE_CTRL_V1,
+        ach_page_info: R_AX_ACH0_PAGE_INFO_V1,
+        pub_page_info3: R_AX_PUB_PAGE_INFO3_V1,
+        pub_page_ctrl1: R_AX_PUB_PAGE_CTRL1_V1,
+        pub_page_ctrl2: R_AX_PUB_PAGE_CTRL2_V1,
+        pub_page_info1: R_AX_PUB_PAGE_INFO1_V1,
+        pub_page_info2: R_AX_PUB_PAGE_INFO2_V1,
+        wp_page_ctrl1: R_AX_WP_PAGE_CTRL1_V1,
+        wp_page_ctrl2: R_AX_WP_PAGE_CTRL2_V1,
+        wp_page_info1: R_AX_WP_PAGE_INFO1_V1,
+    },
+    hfc_ch: &HFC_CH_CFG,
+    hfc_pub: [HFC_PUB_GRP0, HFC_PUB_GRP1, HFC_PUB_MAX, HFC_WP_THRD],
+    dma_ch_mask: 0,
+    preload_and_ss2f: true,
+    sec_8852c: true,
+};
+
+/// `rtw8852b_chip_info` and `rtw8852b_page_regs` (`rtw8852b.c:138-151`), the
+/// non-V1 registers of `reg.h:1086-1156`.
+const RTL8852B_DMAC: DmacChip = DmacChip {
+    hci_func_en_addr: 0x8380,
+    axi_dma: false,
+    dlfw: &DLFW_8852B,
+    scc: &SCC_8852B,
+    ple_tx_rpt: false,
+    page: PageRegs {
+        hci_fc_ctrl: 0x8A00,
+        ch_page_ctrl: 0x8A04,
+        ach_page_ctrl: 0x8A10,
+        ach_page_info: 0x8A50,
+        pub_page_info3: 0x8A8C,
+        pub_page_ctrl1: 0x8A90,
+        pub_page_ctrl2: 0x8A94,
+        pub_page_info1: 0x8A98,
+        pub_page_info2: 0x8A9C,
+        wp_page_ctrl1: 0x8AA0,
+        wp_page_ctrl2: 0x8AA4,
+        wp_page_info1: 0x8AA8,
+    },
+    hfc_ch: &HFC_CH_CFG_8852B,
+    hfc_pub: HFC_PUB_8852B,
+    dma_ch_mask: DMA_CH_MASK_8852B,
+    preload_and_ss2f: false,
+    sec_8852c: false,
+};
+
+const fn dmac_chip(variant: Variant) -> &'static DmacChip {
+    match variant {
+        Variant::Rtl8852C => &RTL8852C_DMAC,
+        Variant::Rtl8852B => &RTL8852B_DMAC,
+    }
+}
 // `chip->dma_ch_mask` of the 8852C is 0 (`rtw8852c.c:3288`), so `hfc_init`'s
 // `dma_ch_mask & BIT(ch)` skip (`mac.c:1220`, `:1237`) never fires and the
 // loops visit every channel.
@@ -311,6 +490,8 @@ const B_AX_APPEND_ICV: u32 = 1 << 1;
 const R_AX_SEC_DEBUG1: u32 = 0x9D1C;
 const B_AX_TX_TIMEOUT_SEL_MASK: u32 = 0x3 << 30;
 const AX_TX_TO_VAL: u32 = 0x2;
+/// `B_AX_TX_PARTIAL_MODE` (`reg.h:1852`).
+const B_AX_TX_PARTIAL_MODE: u32 = 1 << 11;
 
 /// `rtw89_mac_check_mac_en_ax(RTW89_MAC_0, RTW89_DMAC_SEL)` (`mac.c:62`).
 pub(super) fn check_dmac_en<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
@@ -323,21 +504,26 @@ pub(super) fn check_dmac_en<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError>
     Ok(())
 }
 
-/// `rtw89_mac_hci_func_en_ax`, 8852C branch (`mac.c:4208`).
-fn hci_func_en<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
+/// `rtw89_mac_hci_func_en_ax` (`mac.c:4208`).
+fn hci_func_en<I: AxIo + ?Sized>(io: &mut I, c: &DmacChip) -> Result<(), AxError> {
+    let base = B_AX_MAC_FUNC_EN | B_AX_DMAC_FUNC_EN | B_AX_DISPATCHER_EN | B_AX_PKT_BUF_EN;
     io.write32(
         R_AX_DMAC_FUNC_EN,
-        B_AX_MAC_FUNC_EN
-            | B_AX_DMAC_FUNC_EN
-            | B_AX_DISPATCHER_EN
-            | B_AX_PKT_BUF_EN
-            | B_AX_H_AXIDMA_EN,
+        if c.axi_dma {
+            base | B_AX_H_AXIDMA_EN
+        } else {
+            base
+        },
     )
 }
 
-/// `rtw89_mac_dmac_func_pre_en_ax`, 8852C PCIe branch (`mac.c:4222`).
-fn dmac_func_pre_en<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
+/// `rtw89_mac_dmac_func_pre_en_ax` (`mac.c:4222`), PCIe: the RTL8852C also
+/// sets up its AXI DMA; the RTL8852BE stops after the clock enable.
+fn dmac_func_pre_en<I: AxIo + ?Sized>(io: &mut I, c: &DmacChip) -> Result<(), AxError> {
     io.write32(R_AX_DMAC_CLK_EN, B_AX_DISPATCHER_CLK_EN)?;
+    if !c.axi_dma {
+        return Ok(());
+    }
 
     let mut val = io.read32(R_AX_HAXI_INIT_CFG1)?;
     val &= !(B_AX_DMA_MODE_MASK | B_AX_STOP_AXI_MST);
@@ -414,30 +600,43 @@ fn wde_quota_cfg<I: AxIo + ?Sized>(
     io.write32(R_AX_WDE_QTA4_CFG, qta_value(cpu_io, max_cpu_io))
 }
 
-/// `ple_quota_cfg_ax` (`mac.c:2193`): QTA0 to QTA11 in order.
-fn ple_quota_cfg<I: AxIo + ?Sized>(io: &mut I, mem: &DleMem) -> Result<(), AxError> {
-    for (i, (min, max)) in mem.ple_min.iter().zip(mem.ple_max).enumerate() {
+/// `ple_quota_cfg_ax` (`mac.c:2193`): QTA0 to QTA10 in order, and QTA11 on
+/// the RTL8852C.
+fn ple_quota_cfg<I: AxIo + ?Sized>(io: &mut I, mem: &DleMem, c: &DmacChip) -> Result<(), AxError> {
+    let count = if c.ple_tx_rpt { 12 } else { 11 };
+    for (i, (min, max)) in mem.ple_min.iter().zip(mem.ple_max).enumerate().take(count) {
         io.write32(R_AX_PLE_QTA0_CFG + 4 * i as u32, qta_value(*min, max))?;
     }
     Ok(())
 }
 
 /// `rtw89_mac_dle_init(mode, ext_mode)` (`mac.c:2274`) for the table `mem`.
-/// `ext_wcpu_min` is the extension mode's WDE wcpu minimum: `Some(60)` when
-/// DLFW is laid out ahead of SCC (`ext_cfg->wde_min_qt->wcpu`), `None` for
-/// SCC itself (`INVALID_QT_WCPU`). The size check of `mac.c:2318` is the
-/// `const` assert on each table.
+/// `ext_wcpu_min` is the extension mode's WDE wcpu minimum: SCC's when DLFW
+/// is laid out ahead of it (`ext_cfg->wde_min_qt->wcpu`), `None` for SCC
+/// itself (`INVALID_QT_WCPU`). The size check of `mac.c:2318` is the `const`
+/// assert on each table.
+#[cfg(test)]
 fn dle_init<I: AxIo + ?Sized>(
     io: &mut I,
     mem: &DleMem,
     ext_wcpu_min: Option<u32>,
+) -> Result<(), AxError> {
+    dle_init_chip(io, mem, ext_wcpu_min, &RTL8852C_DMAC)
+}
+
+/// [`dle_init`] for `c`, whose `ple_quota_cfg_ax` may stop at QTA10.
+fn dle_init_chip<I: AxIo + ?Sized>(
+    io: &mut I,
+    mem: &DleMem,
+    ext_wcpu_min: Option<u32>,
+    c: &DmacChip,
 ) -> Result<(), AxError> {
     check_dmac_en(io)?;
     dle_func_en(io, false)?;
     dle_clk_en(io)?;
     dle_mix_cfg(io, mem)?;
     wde_quota_cfg(io, mem, ext_wcpu_min)?;
-    ple_quota_cfg(io, mem)?;
+    ple_quota_cfg(io, mem, c)?;
     dle_func_en(io, true)?;
     // chk_dle_rdy_ax (`mac.c:2149`): read_poll_timeout(.., 1, 2000), WDE
     // first, then PLE.
@@ -447,7 +646,7 @@ fn dle_init<I: AxIo + ?Sized>(
 
 /// `preload_init_set_ax(RTW89_MAC_0, RTW89_QTA_SCC)` (`mac.c:2345`), reached
 /// through `rtw89_mac_preload_init` (`:2373`), which runs it for a PCIe
-/// RTL8852C (`is_qta_poh`).
+/// RTL8852C (`is_qta_poh`) and skips it for the RTL8852B family.
 pub(super) fn preload_init<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
     field32(
         io,
@@ -472,8 +671,13 @@ pub(super) fn preload_init<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> 
 
 /// `hfc_func_en_ax` (`mac.c:1178`): set or clear `HCI_FC_EN` by `en` and
 /// `HCI_FC_CH12_EN` by `h2c_en`.
-fn hfc_func_en<I: AxIo + ?Sized>(io: &mut I, en: bool, h2c_en: bool) -> Result<(), AxError> {
-    let mut val = io.read32(R_AX_HCI_FC_CTRL_V1)?;
+fn hfc_func_en<I: AxIo + ?Sized>(
+    io: &mut I,
+    c: &DmacChip,
+    en: bool,
+    h2c_en: bool,
+) -> Result<(), AxError> {
+    let mut val = io.read32(c.page.hci_fc_ctrl)?;
     if en {
         val |= B_AX_HCI_FC_EN;
     } else {
@@ -484,71 +688,69 @@ fn hfc_func_en<I: AxIo + ?Sized>(io: &mut I, en: bool, h2c_en: bool) -> Result<(
     } else {
         val &= !B_AX_HCI_FC_CH12_EN;
     }
-    io.write32(R_AX_HCI_FC_CTRL_V1, val)
+    io.write32(c.page.hci_fc_ctrl, val)
 }
 
 /// `rtw89_mac_hfc_init(rtwdev, true, false, true)` (`mac.c:1194`): only the
 /// `!en && h2c_en` early return, served by `hfc_h2c_cfg_ax` (`mac.c:1127`).
 /// `hfc_reset_param` does no register I/O.
-fn hfc_init_h2c_only<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
+fn hfc_init_h2c_only<I: AxIo + ?Sized>(io: &mut I, c: &DmacChip) -> Result<(), AxError> {
     check_dmac_en(io)?;
-    hfc_func_en(io, false, false)?;
+    hfc_func_en(io, c, false, false)?;
     io.write32(
-        R_AX_CH_PAGE_CTRL_V1,
+        c.page.ch_page_ctrl,
         (HFC_H2C_PREC_PAGES << B_AX_PREC_PAGE_CH12_MASK.trailing_zeros())
             & B_AX_PREC_PAGE_CH12_MASK,
     )?;
     field32(
         io,
-        R_AX_HCI_FC_CTRL_V1,
+        c.page.hci_fc_ctrl,
         B_AX_HCI_FC_CH12_FULL_COND_MASK,
         HFC_H2C_FULL_COND,
     )?;
-    hfc_func_en(io, false, true)
+    hfc_func_en(io, c, false, true)
 }
 
 /// `hfc_ch_ctrl` (`mac.c:972`) for `ch` in 0..12. Its `hfc_ch_cfg_chk`
 /// (`mac.c:926`) is the compile-time check on `HFC_CH_CFG`.
-fn hfc_ch_ctrl<I: AxIo + ?Sized>(io: &mut I, ch: u32) -> Result<(), AxError> {
+fn hfc_ch_ctrl<I: AxIo + ?Sized>(io: &mut I, c: &DmacChip, ch: u32) -> Result<(), AxError> {
     check_dmac_en(io)?;
-    let (min, max, grp) = HFC_CH_CFG[ch as usize];
+    let (min, max, grp) = c.hfc_ch[ch as usize];
     let val = (min << B_AX_MIN_PG_SHIFT)
         | (max << B_AX_MAX_PG_SHIFT)
         | if grp != 0 { B_AX_GRP } else { 0 };
-    io.write32(R_AX_ACH0_PAGE_CTRL_V1 + ch * 4, val)
+    io.write32(c.page.ach_page_ctrl + ch * 4, val)
 }
 
 /// `hfc_upd_ch_info` (`mac.c:1000`) for `ch` in 0..12: the page info read is
 /// the only register access, and nothing is kept from it.
-fn hfc_upd_ch_info<I: AxIo + ?Sized>(io: &mut I, ch: u32) -> Result<(), AxError> {
+fn hfc_upd_ch_info<I: AxIo + ?Sized>(io: &mut I, c: &DmacChip, ch: u32) -> Result<(), AxError> {
     check_dmac_en(io)?;
-    io.read32(R_AX_ACH0_PAGE_INFO_V1 + ch * 4).map(|_| ())
+    io.read32(c.page.ach_page_info + ch * 4).map(|_| ())
 }
 
 /// `hfc_pub_ctrl` (`mac.c:1027`); its `hfc_pub_cfg_chk` (`mac.c:961`) is the
 /// compile-time check on the group sizes.
-fn hfc_pub_ctrl<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
+fn hfc_pub_ctrl<I: AxIo + ?Sized>(io: &mut I, c: &DmacChip) -> Result<(), AxError> {
     check_dmac_en(io)?;
-    io.write32(
-        R_AX_PUB_PAGE_CTRL1_V1,
-        HFC_PUB_GRP0 | (HFC_PUB_GRP1 << B_AX_PUBPG_G1_SHIFT),
-    )?;
-    io.write32(R_AX_WP_PAGE_CTRL2_V1, HFC_WP_THRD & B_AX_13BIT_MASK)
+    let [grp0, grp1, _, wp_thrd] = c.hfc_pub;
+    io.write32(c.page.pub_page_ctrl1, grp0 | (grp1 << B_AX_PUBPG_G1_SHIFT))?;
+    io.write32(c.page.wp_page_ctrl2, wp_thrd & B_AX_13BIT_MASK)
 }
 
 /// `hfc_mix_cfg_ax` (`mac.c:1143`) with the SCC `hfc_param`. The two WP
 /// precisions are 0 and so are their full conditions.
-fn hfc_mix_cfg<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
+fn hfc_mix_cfg<I: AxIo + ?Sized>(io: &mut I, c: &DmacChip) -> Result<(), AxError> {
     io.write32(
-        R_AX_CH_PAGE_CTRL_V1,
+        c.page.ch_page_ctrl,
         (HFC_CH011_PREC & B_AX_PREC_PAGE_CH011_MASK)
             | ((HFC_H2C_PREC_PAGES << B_AX_PREC_PAGE_CH12_MASK.trailing_zeros())
                 & B_AX_PREC_PAGE_CH12_MASK),
     )?;
-    io.write32(R_AX_PUB_PAGE_CTRL2_V1, HFC_PUB_MAX & B_AX_13BIT_MASK)?;
-    io.write32(R_AX_WP_PAGE_CTRL1_V1, 0)?;
+    io.write32(c.page.pub_page_ctrl2, c.hfc_pub[2] & B_AX_13BIT_MASK)?;
+    io.write32(c.page.wp_page_ctrl1, 0)?;
 
-    let mut val = io.read32(R_AX_HCI_FC_CTRL_V1)?;
+    let mut val = io.read32(c.page.hci_fc_ctrl)?;
     val &= !(B_AX_HCI_FC_MODE_MASK
         | B_AX_HCI_FC_WD_FULL_COND_MASK
         | B_AX_HCI_FC_CH12_FULL_COND_MASK
@@ -559,25 +761,25 @@ fn hfc_mix_cfg<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
         & B_AX_HCI_FC_WD_FULL_COND_MASK;
     val |= (HFC_H2C_FULL_COND << B_AX_HCI_FC_CH12_FULL_COND_MASK.trailing_zeros())
         & B_AX_HCI_FC_CH12_FULL_COND_MASK;
-    io.write32(R_AX_HCI_FC_CTRL_V1, val)
+    io.write32(c.page.hci_fc_ctrl, val)
 }
 
 /// `hfc_upd_mix_info` (`mac.c:1108`) over `hfc_get_mix_info_ax`
 /// (`mac.c:1053`) and `hfc_pub_info_chk` (`mac.c:945`). Linux reads all ten
 /// registers into `hfc_param` in this order; only the public page counts and
 /// the `HCI_FC_EN` and `pub_max` read-backs are consulted afterwards.
-fn hfc_upd_mix_info<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
+fn hfc_upd_mix_info<I: AxIo + ?Sized>(io: &mut I, c: &DmacChip) -> Result<(), AxError> {
     check_dmac_en(io)?;
-    let info1 = io.read32(R_AX_PUB_PAGE_INFO1_V1)?;
-    io.read32(R_AX_PUB_PAGE_INFO3_V1)?;
-    let info2 = io.read32(R_AX_PUB_PAGE_INFO2_V1)?;
-    io.read32(R_AX_WP_PAGE_INFO1_V1)?;
-    let fc_ctrl = io.read32(R_AX_HCI_FC_CTRL_V1)?;
-    io.read32(R_AX_CH_PAGE_CTRL_V1)?;
-    let pub_ctrl2 = io.read32(R_AX_PUB_PAGE_CTRL2_V1)?;
-    io.read32(R_AX_WP_PAGE_CTRL1_V1)?;
-    io.read32(R_AX_WP_PAGE_CTRL2_V1)?;
-    io.read32(R_AX_PUB_PAGE_CTRL1_V1)?;
+    let info1 = io.read32(c.page.pub_page_info1)?;
+    io.read32(c.page.pub_page_info3)?;
+    let info2 = io.read32(c.page.pub_page_info2)?;
+    io.read32(c.page.wp_page_info1)?;
+    let fc_ctrl = io.read32(c.page.hci_fc_ctrl)?;
+    io.read32(c.page.ch_page_ctrl)?;
+    let pub_ctrl2 = io.read32(c.page.pub_page_ctrl2)?;
+    io.read32(c.page.wp_page_ctrl1)?;
+    io.read32(c.page.wp_page_ctrl2)?;
+    io.read32(c.page.pub_page_ctrl1)?;
 
     let g0_used = info1 & B_AX_13BIT_MASK;
     let g1_used = (info1 >> B_AX_G1_USE_PG_SHIFT) & B_AX_13BIT_MASK;
@@ -592,26 +794,40 @@ fn hfc_upd_mix_info<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
 }
 
 /// `rtw89_mac_hfc_init(rtwdev, true, true, true)` (`mac.c:1194`), the full
-/// path of `dmac_init_ax` (`mac.c:2521`) for the SCC `hfc_param`.
+/// path of `dmac_init_ax` (`mac.c:2521`) for the RTL8852C's SCC `hfc_param`.
+#[cfg(test)]
 pub(super) fn hfc_init<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
+    hfc_init_chip(io, &RTL8852C_DMAC)
+}
+
+/// [`hfc_init`] for `c`, skipping the channels of its `dma_ch_mask`
+/// (`mac.c:1220`, `:1237`).
+fn hfc_init_chip<I: AxIo + ?Sized>(io: &mut I, c: &DmacChip) -> Result<(), AxError> {
+    let used = |ch: &u32| c.dma_ch_mask & (1 << ch) == 0;
     check_dmac_en(io)?;
-    hfc_func_en(io, false, false)?;
-    for ch in 0..HFC_CH_COUNT {
-        hfc_ch_ctrl(io, ch)?;
+    hfc_func_en(io, c, false, false)?;
+    for ch in (0..HFC_CH_COUNT).filter(used) {
+        hfc_ch_ctrl(io, c, ch)?;
     }
-    hfc_pub_ctrl(io)?;
-    hfc_mix_cfg(io)?;
-    hfc_func_en(io, true, true)?;
+    hfc_pub_ctrl(io, c)?;
+    hfc_mix_cfg(io, c)?;
+    hfc_func_en(io, c, true, true)?;
     io.delay_us(10);
-    for ch in 0..HFC_CH_COUNT {
-        hfc_upd_ch_info(io, ch)?;
+    for ch in (0..HFC_CH_COUNT).filter(used) {
+        hfc_upd_ch_info(io, c, ch)?;
     }
-    hfc_upd_mix_info(io)
+    hfc_upd_mix_info(io, c)
 }
 
 /// `sta_sch_init_ax` (`mac.c:2425`), with `_patch_ss2f_path` (`:2414`), which
-/// the RTL8852C does not skip.
+/// the RTL8852C does not skip and the RTL8852B family does.
+#[cfg(test)]
 fn sta_sch_init<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
+    sta_sch_init_chip(io, &RTL8852C_DMAC)
+}
+
+/// [`sta_sch_init`] for `c`.
+fn sta_sch_init_chip<I: AxIo + ?Sized>(io: &mut I, c: &DmacChip) -> Result<(), AxError> {
     check_dmac_en(io)?;
     let ctrl = io.read8(R_AX_SS_CTRL)?;
     io.write8(R_AX_SS_CTRL, ctrl | B_AX_SS_EN)?;
@@ -625,6 +841,9 @@ fn sta_sch_init<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
     )?;
     set32(io, R_AX_SS_CTRL, B_AX_SS_WARM_INIT_FLG)?;
     clear32(io, R_AX_SS_CTRL, B_AX_SS_NONEMPTY_SS2FINFO_EN)?;
+    if !c.preload_and_ss2f {
+        return Ok(());
+    }
     field32(
         io,
         R_AX_SS2FINFO_PATH,
@@ -642,49 +861,77 @@ fn mpdu_proc_init<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
     io.write32(R_AX_CUT_AMSDU_CTRL, TRXCFG_MPDU_PROC_CUT_CTRL)
 }
 
-/// `sec_eng_init_ax` (`mac.c:2479`), RTL8852C on PCIe: `UC_MGNT_DEC` is set
-/// and `TX_PARTIAL_MODE` is left as found (cleared only for USB, `:2499`).
+/// `sec_eng_init_ax` (`mac.c:2479`) on PCIe: the RTL8852C sets `UC_MGNT_DEC`,
+/// leaves `TX_PARTIAL_MODE` as found and sets the TX timeout; the RTL8852B
+/// clears `TX_PARTIAL_MODE` and does neither.
+#[cfg(test)]
 fn sec_eng_init<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
+    sec_eng_init_chip(io, &RTL8852C_DMAC)
+}
+
+/// [`sec_eng_init`] for `c`.
+fn sec_eng_init_chip<I: AxIo + ?Sized>(io: &mut I, c: &DmacChip) -> Result<(), AxError> {
     check_dmac_en(io)?;
-    let ctrl = io.read32(R_AX_SEC_ENG_CTRL)?
+    let mut ctrl = io.read32(R_AX_SEC_ENG_CTRL)?
         | B_AX_CLK_EN_CGCMP
         | B_AX_CLK_EN_WAPI
         | B_AX_CLK_EN_WEP_TKIP
         | B_AX_SEC_TX_ENC
         | B_AX_SEC_RX_DEC
         | B_AX_MC_DEC
-        | B_AX_BC_DEC
-        | B_AX_UC_MGNT_DEC;
+        | B_AX_BC_DEC;
+    if c.sec_8852c {
+        ctrl |= B_AX_UC_MGNT_DEC;
+    } else {
+        ctrl &= !B_AX_TX_PARTIAL_MODE;
+    }
     io.write32(R_AX_SEC_ENG_CTRL, ctrl)?;
     let mpdu = io.read32(R_AX_SEC_MPDU_PROC)? | B_AX_APPEND_ICV | B_AX_APPEND_MIC;
     io.write32(R_AX_SEC_MPDU_PROC, mpdu)?;
+    if !c.sec_8852c {
+        return Ok(());
+    }
     field32(io, R_AX_SEC_DEBUG1, B_AX_TX_TIMEOUT_SEL_MASK, AX_TX_TO_VAL)
 }
 
 /// `dmac_init_ax(rtwdev, 0)` (`mac.c:2521`), RTL8852C on PCIe, with the SCC
 /// layout.
 pub fn init<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
-    dle_init(io, &SCC, None)?;
-    preload_init(io)?;
-    hfc_init(io)?;
-    sta_sch_init(io)?;
+    init_variant(io, Variant::Rtl8852C)
+}
+
+/// [`init`] for `variant`; the RTL8852BE has no preload step.
+pub fn init_variant<I: AxIo + ?Sized>(io: &mut I, variant: Variant) -> Result<(), AxError> {
+    let c = dmac_chip(variant);
+    dle_init_chip(io, c.scc, None, c)?;
+    if c.preload_and_ss2f {
+        preload_init(io)?;
+    }
+    hfc_init_chip(io, c)?;
+    sta_sch_init_chip(io, c)?;
     mpdu_proc_init(io)?;
-    sec_eng_init(io)
+    sec_eng_init_chip(io, c)
 }
 
 /// `rtw89_mac_ctrl_hci_dma_trx(true)` (`mac.h:1642`) then
 /// `rtw89_mac_dmac_pre_init` (`mac.c:4258`): the MAC side of
 /// `rtw89_mac_partial_init`, before the PCI pre-init and firmware download.
 pub fn pre_init<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
+    pre_init_variant(io, Variant::Rtl8852C)
+}
+
+/// [`pre_init`] for `variant`.
+pub fn pre_init_variant<I: AxIo + ?Sized>(io: &mut I, variant: Variant) -> Result<(), AxError> {
+    let c = dmac_chip(variant);
     set32(
         io,
-        R_AX_HCI_FUNC_EN_V1,
+        c.hci_func_en_addr,
         B_AX_HCI_TXDMA_EN | B_AX_HCI_RXDMA_EN,
     )?;
-    hci_func_en(io)?;
-    dmac_func_pre_en(io)?;
-    dle_init(io, &DLFW, Some(SCC.wde_min[1]))?;
-    hfc_init_h2c_only(io)
+    hci_func_en(io, c)?;
+    dmac_func_pre_en(io, c)?;
+    dle_init_chip(io, c.dlfw, Some(c.scc.wde_min[1]), c)?;
+    hfc_init_h2c_only(io, c)
 }
 
 #[cfg(test)]

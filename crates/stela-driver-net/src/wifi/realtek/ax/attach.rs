@@ -45,6 +45,7 @@ use super::io::AxIo;
 use super::live::{self, Live, StartError};
 use super::pci::Rings;
 use super::station::{self, Rtl8852c, Wifi};
+use super::variant::Variant;
 use crate::bus::dma::{mapping::DmaDomain, memory::PageSource};
 use crate::wifi::{
     network::Network,
@@ -86,16 +87,45 @@ pub enum AttachError {
 
 impl fmt::Display for AttachError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(f, Variant::Rtl8852C)
+    }
+}
+
+/// An [`AttachError`] as the boot log says it of `variant`'s chip
+/// ([`AttachError::named`]).
+pub struct NamedAttachError<'a> {
+    error: &'a AttachError,
+    variant: Variant,
+}
+
+impl fmt::Display for NamedAttachError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.write(f, self.variant)
+    }
+}
+
+impl AttachError {
+    /// This failure as it reads of `variant`'s chip: its [`fmt::Display`]
+    /// is the RTL8852CE's, and an RTL8852BE's names the RTL8852BE.
+    pub fn named(&self, variant: Variant) -> NamedAttachError<'_> {
+        NamedAttachError {
+            error: self,
+            variant,
+        }
+    }
+
+    fn write(&self, f: &mut fmt::Formatter<'_>, variant: Variant) -> fmt::Result {
+        let chip = variant.name();
         match self {
-            Self::NoRegulatoryDatabase => f.write_str("RTL8852CE: no regulatory database"),
+            Self::NoRegulatoryDatabase => write!(f, "{chip}: no regulatory database"),
             Self::Country(alpha2, error) => write!(
                 f,
-                "RTL8852CE: regulatory.db country {}: {error:?}",
+                "{chip}: regulatory.db country {}: {error:?}",
                 alpha2.escape_ascii()
             ),
             // "RTL8852CE bring-up: <step>: …".
-            Self::Start(error) => write!(f, "{error}"),
-            Self::Station(error) => write!(f, "RTL8852CE station: {error}"),
+            Self::Start(error) => write!(f, "{}", error.named(variant)),
+            Self::Station(error) => write!(f, "{chip} station: {error}"),
         }
     }
 }
@@ -173,6 +203,46 @@ pub unsafe fn attach_reporting<I: AxIo>(
     host: Host,
     inputs: Inputs,
 ) -> Result<Reported<I>, (AttachError, Returned<I>)> {
+    // SAFETY: the caller's contract, forwarded unchanged.
+    unsafe {
+        attach_reporting_variant(
+            io,
+            source,
+            domain,
+            cut,
+            firmware,
+            host,
+            inputs,
+            Variant::Rtl8852C,
+        )
+    }
+}
+
+/// [`attach_reporting`] for `variant`'s chip: [`live::start_variant`] in
+/// place of [`live::start`]. The RTL8852CE's runs unchanged; an RTL8852BE's
+/// is experimental, as no RTL8852BE has run here.
+///
+/// # Safety
+/// As for [`attach`], with `io` the register window of an RTL8852BE PCI
+/// requester for [`Variant::Rtl8852B`].
+#[expect(
+    clippy::result_large_err,
+    reason = "A failure hands the window and the rings back by value: the rings are never freed, as nothing proves the DMA stopped."
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "attach_reporting's inputs and the chip they are for."
+)]
+pub unsafe fn attach_reporting_variant<I: AxIo>(
+    io: I,
+    source: &dyn PageSource,
+    domain: Arc<dyn DmaDomain>,
+    cut: u8,
+    firmware: FirmwareFile<'_>,
+    host: Host,
+    inputs: Inputs,
+    variant: Variant,
+) -> Result<Reported<I>, (AttachError, Returned<I>)> {
     let Inputs {
         clock,
         database,
@@ -185,7 +255,18 @@ pub unsafe fn attach_reporting<I: AxIo>(
         Err(error) => return Err((AttachError::Country(alpha2, error), Some((io, None)))),
     };
     // SAFETY: the caller's contract is `start`'s, word for word.
-    let started = unsafe { live::start(io, source, domain, cut, firmware, host, network.country) };
+    let started = unsafe {
+        live::start_variant(
+            io,
+            source,
+            domain,
+            cut,
+            firmware,
+            host,
+            network.country,
+            variant,
+        )
+    };
     let live = match started {
         Ok(live) => live,
         Err(StartError { error, io, rings }) => {

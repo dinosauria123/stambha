@@ -63,10 +63,55 @@ pub fn admits(adapter: &Adapter) -> Result<(), &'static str> {
 }
 
 /// What i915's table says of `device`, if i915 is handed it ([`admits`]).
+/// With xe asked for by hand ([`set_xe_in_place`]), a device xe also takes
+/// is xe's instead ([`xe_in_place`]).
 pub fn handed(device: u16) -> Option<Platform> {
+    table_hands(device).filter(|_| !xe_in_place(device))
+}
+
+/// What i915's table says of `device`, if the table alone would hand i915
+/// the device: Linux's default choice, before `--intel-gpu-driver`. Haswell
+/// is admitted for its panel (ANV has no device for it).
+pub fn table_hands(device: u16) -> Option<Platform> {
     platform(device).filter(|platform| {
         !platform.forced && (platform.name == "HASWELL" || crate::anv::opens(device))
     })
+}
+
+/// `--intel-gpu-driver xe`: xe drives the devices i915 and xe both take.
+static XE_IN_PLACE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Has xe drive, from here on, every device both i915's table and xe take
+/// (`--intel-gpu-driver xe`), set by the boot before any GPU is claimed.
+pub fn set_xe_in_place(on: bool) {
+    XE_IN_PLACE.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the boot asked for xe by hand (`--intel-gpu-driver xe`).
+pub fn xe_asked() -> bool {
+    XE_IN_PLACE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether xe drives `device` in place of i915: asked for by hand, and xe
+/// takes the device ([`moves_to_xe`]).
+pub fn xe_in_place(device: u16) -> bool {
+    XE_IN_PLACE.load(core::sync::atomic::Ordering::Relaxed) && moves_to_xe(device)
+}
+
+/// Whether `--intel-gpu-driver xe` would move `device` from i915 to xe:
+/// i915's table hands it to i915 and xe takes it, its table holding the
+/// device with a GuC image (Tiger Lake to Meteor Lake, DG2). Ice Lake and
+/// older stay i915's.
+#[cfg(feature = "xe-port")]
+pub fn moves_to_xe(device: u16) -> bool {
+    table_hands(device).is_some()
+        && crate::xe::firmware(device).is_some_and(|files| files.guc.is_some())
+}
+
+/// Without xe in the image, no device moves to it.
+#[cfg(not(feature = "xe-port"))]
+pub fn moves_to_xe(_device: u16) -> bool {
+    false
 }
 
 /// The DMA mask i915 sets on the adapter. One outside its table is never
@@ -386,6 +431,33 @@ mod tests {
         for device in [0x56c0, 0x64a0, 0xe20b, 0xb080] {
             assert!(admits(&adapter(device)).is_err(), "{device:04x}");
         }
+    }
+
+    #[test]
+    #[cfg(feature = "xe-port")]
+    fn intel_gpu_driver_xe_moves_tiger_lake_to_meteor_lake_and_dg2_only() {
+        // Meteor Lake (volshebnuk's 7d55 and its siblings), Tiger Lake,
+        // Alder Lake, Raptor Lake and DG2 move; Skylake to Ice Lake, which
+        // xe does not take, stay.
+        for device in [0x7d55, 0x7d45, 0x7dd5, 0x9a49, 0x46a6, 0xa7a0, 0x56a0] {
+            assert!(table_hands(device).is_some(), "{device:04x}");
+            assert!(moves_to_xe(device), "{device:04x}");
+        }
+        for device in [0x1916, 0x5917, 0x3e9b, 0x8a56] {
+            assert!(table_hands(device).is_some(), "{device:04x}");
+            assert!(!moves_to_xe(device), "{device:04x}");
+        }
+        // Lunar Lake and later are xe's already; i915 has none.
+        assert!(!moves_to_xe(0x64a0));
+        // Every device that moves is one xe's table holds and xe binds.
+        for &(device, ..) in DEVICES {
+            if moves_to_xe(device) {
+                assert!(crate::xe::firmware(device).is_some(), "{device:04x}");
+            }
+        }
+        // The default moves nothing; this test sets no static.
+        assert!(!xe_in_place(0x7d55));
+        assert_eq!(handed(0x7d55), table_hands(0x7d55));
     }
 
     #[test]

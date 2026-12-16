@@ -439,6 +439,13 @@ fn a_probe_response_keeps_the_beacon_and_alone_is_no_join() {
             station::Error::Unsupported("no beacon heard yet, only a probe response")
         )))
     ));
+    // Nor does an SAE exchange start, whose association would be refused.
+    assert!(matches!(
+        driver.begin_external_authentication(only, profile(), None, 2, 1000),
+        Err(PolicyError::Client(Error::Station(
+            station::Error::Unsupported("no beacon heard yet, only a probe response")
+        )))
+    ));
     incoming(&model, &beacon, None, false);
     driver.poll(3, &Source).unwrap();
     let [(heard, scan::result::Kind::Beacon)] = kinds(&driver)[..] else {

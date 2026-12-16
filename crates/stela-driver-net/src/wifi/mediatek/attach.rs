@@ -113,6 +113,9 @@ pub struct Attached<C: 'static> {
     /// The firmware reported no valid station address, so the station took
     /// a random locally administered one, as `mt76_eeprom_override` does.
     pub random_address: bool,
+    /// What the chip read when it gave the driver ownership only after a
+    /// WLAN subsystem reset.
+    pub own_refusal: Option<control::OwnRefusal>,
 }
 
 /// `mt76_eeprom_override`: the firmware's station address when it is a
@@ -143,12 +146,15 @@ pub const BRING_UP_ATTEMPTS: u32 = 10;
 
 /// Whether a failed bring-up may succeed after a WLAN subsystem reset, as
 /// `mt7925_init_hardware` retries `__mt7925_init_hardware`. A function that
-/// stopped answering (`bus_hung`), missing firmware or regulatory input, or
+/// stopped answering (`bus_hung`), one that refused ownership before and
+/// after its own WLAN subsystem reset, missing firmware or regulatory input, or
 /// a refused chip never will.
 fn retryable(error: &AttachError) -> bool {
     match error {
         AttachError::Bootstrap(bootstrap::Error::Control(
-            control::Error::Unavailable { .. } | control::Error::Register(_),
+            control::Error::Unavailable { .. }
+            | control::Error::Register(_)
+            | control::Error::DriverOwnRefused { .. },
         )) => false,
         AttachError::Bootstrap(_) => true,
         _ => false,
@@ -212,6 +218,8 @@ pub struct Hardware<C: 'static> {
     /// The bring-up runs from station polls: every command waits at most the
     /// runtime bound.
     polled: bool,
+    /// The last ownership refusal a WLAN subsystem reset ended.
+    own_refusal: Option<control::OwnRefusal>,
 }
 
 impl<C: 'static> Hardware<C> {
@@ -239,7 +247,7 @@ impl<C: 'static> Hardware<C> {
     async fn attempt(&mut self, address: Option<Mac>) -> Result<BroughtUp<C>, AttachError> {
         let owner: Arc<dyn Any> = self.resource.clone();
         // SAFETY: `attach`'s contract holds for the kept window and owner.
-        let identity = unsafe {
+        let (identity, refusal) = unsafe {
             bootstrap::identify(
                 self.pci,
                 self.base,
@@ -250,6 +258,7 @@ impl<C: 'static> Hardware<C> {
             )
         }
         .await?;
+        self.own_refusal = refusal.or(self.own_refusal);
         let chip = identity.chip;
         // Both images load before the controller claims the function.
         let prepared = Requests::new(&identity)
@@ -492,10 +501,12 @@ pub unsafe fn attach<C: 'static>(
         entropy: inputs.entropy.clone(),
         failed: Vec::new(),
         polled: false,
+        own_refusal: None,
     };
     // The attach runs the same stepped bring-up a recovery steps through,
     // to completion.
     let up = block_on(hardware.bring_up(None))?;
+    let own_refusal = hardware.own_refusal;
     Ok(Attached {
         station: Station::new(
             up.link,
@@ -508,6 +519,7 @@ pub unsafe fn attach<C: 'static>(
         .with_recovery(Box::new(Recoverer::new(hardware))),
         firmware_domain_unused: up.firmware_domain_unused,
         random_address: up.random_address,
+        own_refusal,
     })
 }
 
@@ -574,6 +586,7 @@ mod tests {
             entropy: Arc::new(Fixed(1)),
             failed: Vec::new(),
             polled: true,
+            own_refusal: None,
         };
         // Never polled: only its size is read.
         let attempt = recovery(hardware, Mac([2, 0, 0, 0, 0, 1]));
@@ -636,8 +649,25 @@ mod tests {
             .unwrap(),
             4
         );
-        // A function that stopped answering, or missing inputs, end at once.
-        for error in [gone(), AttachError::NoChannel, AttachError::NoAddress] {
+        let refused = AttachError::Bootstrap(bootstrap::Error::Control(
+            control::Error::DriverOwnRefused {
+                before: control::OwnRefusal {
+                    lpctl: 4,
+                    misc: 3,
+                    aspm: false,
+                },
+                step: "driver own after the reset",
+                last: 4,
+            },
+        ));
+        // A function that stopped answering or refused ownership through its
+        // reset, or missing inputs, end at once.
+        for error in [
+            refused,
+            gone(),
+            AttachError::NoChannel,
+            AttachError::NoAddress,
+        ] {
             let mut error = Some(error);
             let mut tries = 0;
             assert!(

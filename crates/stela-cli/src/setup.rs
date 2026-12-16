@@ -53,6 +53,7 @@
 //! restore bundles. Every path takes `--dry-run`. A `stela.efi`
 //! whose mount interface (`stela_loader::mount_interface`) differs from this
 //! `stela`'s is refused.
+mod added;
 mod addresses;
 mod assets;
 mod bundle;
@@ -74,6 +75,7 @@ mod medium;
 mod ownership;
 #[cfg(unix)]
 pub(crate) use ownership::hand_to_invoker;
+mod journal;
 mod prepare;
 mod record;
 mod release;
@@ -155,7 +157,13 @@ const CHOOSER_SECONDS: u32 = 5;
 /// The startup choice that installs macOS onto a setup's one install.
 const INSTALL_CHOICE: &str = "Install macOS";
 /// The startup choice that updates a setup's one install in place.
-const UPDATE_CHOICE: &str = "Update macOS";
+const UPDATE_CHOICE: &str = "Update macOS, keep my files";
+/// Why this release refuses every change of the stick's macOS (`update
+/// --macos`, the home menu's switch, finishing a switch): the update in
+/// place it prepares (its update restore and undo journal) did not pass its
+/// end-to-end test, so it waits for a later version.
+const MACOS_UPDATE_NOT_READY: &str = "Updating macOS from the stick isn't ready yet. It's coming \
+                                      in a later version. Your stick was not changed.";
 thread_local! {
     /// Whether several plugged-in sticks hold Stela, so that a command a
     /// message names must name its stick.
@@ -700,6 +708,9 @@ struct Environment<'a> {
     /// The Mac models setup presents ([`SUPPORTED_MODELS`]); tests add
     /// their synthetic images' model.
     models: &'a [(&'a str, &'a str)],
+    /// Whether the stick's macOS may be changed ([`MACOS_UPDATE_NOT_READY`]):
+    /// off in this release; tests of the update code turn it on.
+    macos_updates: bool,
 }
 
 impl Environment<'_> {
@@ -1093,6 +1104,7 @@ impl Request {
             bundle_revision: stela_loader::boot_bundle::REVISION,
             builds: builds::SUPPORTED,
             models: SUPPORTED_MODELS,
+            macos_updates: false,
         };
         let _mounted = Mounted::hold(environment.host);
         closed(environment.ui, self.act(&environment))
@@ -1228,6 +1240,17 @@ impl Request {
         let action = std::mem::take(&mut self.action);
         #[cfg(test)]
         tests::DISPATCHED.with_borrow_mut(|done| done.push(tests::command_of(&action)));
+        // Refused before the stick is read or changed: `update --macos`
+        // would update Stambha first.
+        let changes_macos = match &action {
+            Action::UpdateOs => true,
+            Action::UpdateStela => self.macos.is_some(),
+            _ => false,
+        };
+        ensure!(
+            environment.macos_updates || !changes_macos,
+            MACOS_UPDATE_NOT_READY
+        );
         match action {
             Action::Create => return self.create(environment),
             Action::Status => return doctor::status(environment, &self.usb, self.full),

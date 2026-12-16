@@ -594,3 +594,164 @@ fn real_8852c_fw_2_txpwr_2g_ch1_us() {
         "82f54cc1bc88773b6ef8a6da68b2f5bc6078c47614e5797109ee13d153ad9772"
     );
 }
+
+// ---- the RTL8852BE's rtw8852bx_set_txpwr (rtw8852b_common.c:1367-1377) ----
+
+/// The RTL8852B's DFIR words (rtw8852b_common.c:1283-1291) as whole-word
+/// read-modify-writes of BB 0x2300..0x231C from zero.
+fn dfir_8852b(param: [u32; 8]) -> Vec<Op> {
+    param
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &v)| rmw(0x12300 + 4 * i as u32, v))
+        .collect()
+}
+
+/// The generic AX parts of `set_txpwr` around the chip's TX shape, as the
+/// RTL8852C's functions write them, then `rtw8852bx_set_txpwr_diff`'s zero
+/// reference: the trace `set_txpwr_8852b` must give.
+fn txpwr_8852b_want(t: &TxPowerTables, regds: Regds, c: &Chan, shape: &[Op]) -> Vec<Op> {
+    let mut m = RegisterModel::new();
+    set_txpwr_byrate(&mut m, t, c).unwrap();
+    set_txpwr_offset(&mut m, t, c).unwrap();
+    let mut want = m.trace.clone();
+    want.extend_from_slice(shape);
+    let mut m = RegisterModel::new();
+    set_txpwr_limit(&mut m, t, regds, c).unwrap();
+    set_txpwr_limit_ru(&mut m, t, regds, c).unwrap();
+    dm::set_txpwr_ctrl(&mut m).unwrap();
+    want.extend(m.trace);
+    want
+}
+
+#[test]
+fn set_txpwr_8852b_2g_writes_its_dfir_and_triangular_shape() {
+    let mut t = TxPowerTables::default();
+    t.byr[0][0].ofdm[0] = 0x30;
+    t.lmt_2ghz[0][0][1][0][FCC_U8 as usize][0] = 0x40;
+    // CCK index 0 (flat) and OFDM index 2 at FCC on 2.4 GHz.
+    t.tx_shape_lmt[0][1][FCC_U8 as usize][0] = 2;
+    let c = chan(HwBand::G2, 1);
+    let mut m = RegisterModel::new();
+    set_txpwr_8852b(&mut m, &t, FCC, &c).unwrap();
+    let mut shape = dfir_8852b([
+        0x023D_23FF,
+        0x0029_B354,
+        0x000F_C1C8,
+        0x00FD_B053,
+        0x00F8_6F9A,
+        0x06FA_EF92,
+        0x00FE_5FCC,
+        0x00FF_DFF5,
+    ]);
+    shape.extend(rmw(0x14494, 0x0200_0000));
+    assert_eq!(m.trace, txpwr_8852b_want(&t, FCC, &c, &shape));
+    // No SAR ceiling, no TSSI bandedge, no DAC compensation.
+    for reg in [0x156CC, 0x176CC, 0xD94C, 0x158F8] {
+        assert!(!m.trace.contains(&Op::R32(reg)), "{reg:x}");
+    }
+
+    // CCK index 1 is sharp; channel 14 is sharp_14 whatever the index.
+    t.tx_shape_lmt[0][0][FCC_U8 as usize][0] = 1;
+    let mut m = RegisterModel::new();
+    set_txpwr_8852b(&mut m, &t, FCC, &c).unwrap();
+    assert_eq!(m.get32(0x12300), 0x023D_83FF);
+    assert_eq!(m.get32(0x12314), 0x06F9_9F83);
+    let mut m = RegisterModel::new();
+    set_txpwr_8852b(&mut m, &t, FCC, &chan(HwBand::G2, 14)).unwrap();
+    assert_eq!(m.get32(0x12300), 0x023B_13FF);
+    assert_eq!(m.get32(0x12314), 0x0602_D011);
+}
+
+#[test]
+fn set_txpwr_8852b_5g_has_no_dfir() {
+    let mut t = TxPowerTables::default();
+    t.tx_shape_lmt[1][1][FCC_U8 as usize][0] = 3;
+    t.lmt_5ghz[0][1][2][0][FCC_U8 as usize][0] = 0x3C;
+    let c = chan(HwBand::G5, 36);
+    let mut m = RegisterModel::new();
+    set_txpwr_8852b(&mut m, &t, FCC, &c).unwrap();
+    let shape = rmw(0x14494, 0x0300_0000);
+    assert_eq!(m.trace, txpwr_8852b_want(&t, FCC, &c, &shape));
+}
+
+#[test]
+fn set_txpwr_8852b_refuses_an_unbuilt_channel() {
+    let t = TxPowerTables::default();
+    let mut m = RegisterModel::new();
+    let bad = Chan {
+        channel: 200,
+        ..chan(HwBand::G5, 36)
+    };
+    assert!(set_txpwr_8852b(&mut m, &t, FCC, &bad).is_err());
+    assert!(m.trace.is_empty());
+}
+
+#[test]
+fn rtl8852c_set_txpwr_is_untouched_by_the_8852b_port() {
+    // The RTL8852C's still ends with its SAR ceiling on both paths.
+    let t = TxPowerTables::default();
+    let mut m = RegisterModel::new();
+    set_txpwr(&mut m, &t, FCC, &chan(HwBand::G2, 1)).unwrap();
+    assert_eq!(m.trace.last(), Some(&Op::W32(0x176CC, 0x7E)));
+}
+
+/// The RTL8852BE's file for RFE type `rfe` at the US regd: its tables are
+/// read through the same element walk as the RTL8852CE's.
+fn real_8852b_tables(rfe: u8) -> (TxPowerTables, Regds) {
+    use crate::wifi::realtek::ax::{regd::select, txpwr_tables::tx_power_tables};
+    let root = std::path::PathBuf::from(std::env::var("STELA_REALTEK_WIFI_IMAGES").unwrap());
+    let b = std::fs::read(root.join("rtw89/rtw8852b_fw-2.bin")).unwrap();
+    assert_eq!(b.len(), 1_554_594);
+    let t = tx_power_tables(&b, 0, rfe).unwrap();
+    let (regds, alpha2) = select(t.regd_map(), Some(*b"US"), None);
+    assert_eq!(alpha2, *b"US");
+    (t, regds)
+}
+
+#[test]
+#[ignore = "oracle: STELA_REALTEK_WIFI_IMAGES"]
+fn real_8852b_fw_2_txpwr_is_sane_on_2g_ch1_and_5g_ch36() {
+    let (t, regds) = real_8852b_tables(1);
+    assert_eq!(regds, FCC);
+    // The file's TX power elements are all the default RFE type's, so every
+    // RFE type reads the same tables (fw.c:1199-1206).
+    assert!(t.taken.iter().all(|k| k.is_some_and(|k| k.rfe_type == 0)));
+    assert_eq!(real_8852b_tables(51).0.taken, t.taken);
+    let pinned = [([38, 31, 38, 29], [40, 40]), ([39, 34, 39, 35], [40, 40])];
+    for (c, want) in [chan(HwBand::G2, 1), chan(HwBand::G5, 36)]
+        .into_iter()
+        .zip(pinned)
+    {
+        let ch = ch_idx(&c);
+        let regd = regds.txpwr(c.band);
+        // 20 MHz OFDM and MCS limits for one and two TX paths, non-BF, in
+        // MAC units (0.5 dB), and the OFDM and MCS0 by-rate powers.
+        let lmt: Vec<i8> = [(0, RS_OFDM), (1, RS_OFDM), (0, RS_MCS), (1, RS_MCS)]
+            .into_iter()
+            .map(|(nt, rs)| read_limit(&t, regd, c.band, BW_20, nt, rs, 0, ch))
+            .collect();
+        let byr = [
+            read_byrate(&t, c.band, RS_OFDM, 0, 0),
+            read_byrate(&t, c.band, RS_MCS, 0, 0),
+        ];
+        // FCC: 19 and 19.5 dBm OFDM on one path, the by-rate 20 dBm.
+        assert_eq!(lmt, want.0, "{c:?}");
+        assert_eq!(byr, want.1, "{c:?}");
+        // Every limit is a real power: 5 to 31.5 dBm, and two paths' are
+        // no higher than one's.
+        for &v in &lmt {
+            assert!((10..=63).contains(&v), "{c:?} {lmt:?}");
+        }
+        assert!(lmt[1] <= lmt[0] && lmt[3] <= lmt[2], "{c:?} {lmt:?}");
+        for &v in &byr {
+            assert!((0..=63).contains(&v), "{c:?} {byr:?}");
+        }
+        // The whole write runs, with the limit words carrying the limits.
+        let mut m = RegisterModel::new();
+        set_txpwr_8852b(&mut m, &t, regds, &c).unwrap();
+        let lmt_words = words(&m, 0xD2EC, 0xD338);
+        assert_eq!(lmt_words.len(), 20);
+        assert_eq!(lmt_words[1].1 as u8 as i8, lmt[0]);
+    }
+}

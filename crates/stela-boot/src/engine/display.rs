@@ -1414,6 +1414,7 @@ impl Scanout for GopScanout {
         let mut kept_sampled = 0u64;
         let mut kept_nonblack = 0u64;
         let mut kept_first = None;
+        #[cfg(feature = "nvk")]
         let full = damage
             .as_ref()
             .map_or(true, |rows| rows.start == 0 && rows.end >= height);

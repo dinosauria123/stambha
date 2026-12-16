@@ -143,23 +143,27 @@ use super::bb::BbGain;
 use super::bringup::{self, BringUpError, Calibrated, FirmwareFile, Host, Running};
 use super::c2h::{BCNFLTR_BEACON_LOSS, BcnFltr, C2h, SCAN_END};
 use super::chan::{Chan, frequency};
-use super::channel::{self, ChannelError, ChannelInputs, TxPower};
+use super::channel::{self, ChannelChip, ChannelError, ChannelInputs, TxPower};
+use super::channel_8852b::Chip8852b;
 use super::command::{Parked, Session};
 use super::core_tail;
 use super::dm::Dig;
 use super::efuse::RxGain;
 use super::h2c::{H2c, ScanChannel};
+use super::h2creg::H2cReg;
 use super::io::{AxError, AxIo, poll32};
 use super::keys::{self, KeyCam};
-use super::pci::{Rings, TX_DONE, TxChannel, TxPools, WD_HEAD_BYTES, releases};
+use super::pci::{Rings, TX_DONE, TxChannel, TxPools, WdHead, releases};
 use super::receive::{Event, MAX_PENDING, Mode, Received, Tag};
 use super::regd::Regds;
+use super::rfk_8852b::{self, Rfk8852b};
 use super::scan::{self, EdccaBak, ScanEnd, ScanError, hw_band, wifi_band};
 use super::station::chip::{
     self, Association, Chip, Data, HardwareKey, Incoming, Management, Token,
 };
 use super::txd::{self, RateCaps, TxSec};
 use super::txpwr_tables::TxPowerTables;
+use super::variant::{PowerInputs, Variant};
 use super::vif;
 use crate::Mac;
 use crate::bus::dma::{mapping::DmaDomain, memory::PageSource};
@@ -256,6 +260,8 @@ pub const BA_WITHOUT_ASSOCIATION: AxError =
 /// An RTL8852CE that [`start`] left running (M3 spec S3.1).
 pub struct Live<I: AxIo> {
     io: I,
+    /// What the power-off reads of the efuse.
+    power: PowerInputs,
     rings: Rings,
     pools: TxPools,
     h2c: H2c,
@@ -269,6 +275,15 @@ pub struct Live<I: AxIo> {
     offset_base: i8,
     tables: TxPowerTables,
     regds: (Regds, [u8; 2]),
+    /// The RTL8852BE's channel switch inputs beyond the RTL8852CE's: its
+    /// `rssi_base`, its phycap gain compensation, and the firmware register
+    /// mailbox's counters its scheduler pauses carry on.
+    rssi_base: i8,
+    gain_comp: Option<[[i8; 5]; 2]>,
+    h2creg: H2cReg,
+    /// The RTL8852BE's per-channel calibration state; `None` on the
+    /// RTL8852CE.
+    rfk: Option<Rfk8852b>,
     /// The channel the last switch set.
     chan: Chan,
     /// The channel context's chandef, which a scan's restore returns to:
@@ -432,6 +447,51 @@ pub unsafe fn leave_ips<I: AxIo + ?Sized>(
     unsafe { vif::init(io, session, mac) }.map_err(at("vif init"))
 }
 
+/// [`leave_ips`] for the chip `chip` names: the RTL8852CE's runs unchanged.
+/// The RTL8852BE's runs the same three steps with its own parts:
+/// [`core_tail::run_variant`] (no BA CAM H2Cs), its channel switch
+/// ([`channel::set_channel_variant`], `rtw8852b_set_channel` and
+/// `rtw8852bx_set_txpwr` between its help's halves), then [`vif::init`],
+/// whose default CMAC table H2C the session's [`H2c`] builds for the
+/// RTL8852BE (`H2C_FUNC_MAC_CCTLINFO_UD` with its TX path). Between the
+/// switch and the vif init, `__rtw89_set_channel`'s first switch runs
+/// `rtw8852b_rfk_band_changed` ([`rfk_8852b::band_switched`], its TSSI
+/// scan, which turns TSSI on) on `rfk`, its failure kept there.
+///
+/// # Safety
+/// [`leave_ips`]'s contract.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "leave_ips's inputs, the chip they are for and its calibration state."
+)]
+pub unsafe fn leave_ips_variant<I: AxIo + ?Sized>(
+    io: &mut I,
+    session: &mut Session<'_>,
+    mac: [u8; 6],
+    chan: &Chan,
+    inputs: &ChannelInputs<'_>,
+    power: TxPower<'_>,
+    chip: ChannelChip<'_>,
+    rfk: Option<&mut Rfk8852b>,
+) -> Result<(), ScanError> {
+    let b = match chip {
+        ChannelChip::Rtl8852C => {
+            // SAFETY: the caller's contract, forwarded unchanged.
+            return unsafe { leave_ips(io, session, mac, chan, inputs, power) };
+        }
+        b @ ChannelChip::Rtl8852B(_) => b,
+    };
+    let at = |step: &'static str| move |error: AxError| ScanError { step, error };
+    // SAFETY: the caller's contract is `core_tail::run_variant`'s.
+    unsafe { core_tail::run_variant(io, session, Variant::Rtl8852B) }.map_err(at("core start"))?;
+    channel::set_channel_variant(io, chan, inputs, power, b).map_err(|e| at(e.step)(e.error))?;
+    if let Some(rfk) = rfk {
+        rfk_8852b::band_switched(io, rfk, chan);
+    }
+    // SAFETY: as above, `vif::init`'s.
+    unsafe { vif::init(io, session, mac) }.map_err(at("vif init"))
+}
+
 /// Bring an RTL8852CE of cut `cut` up on `firmware` for `host` and keep it
 /// running (M3 spec S2-S3): the bring-up through `rtw89_phy_dm_init`
 /// ([`super::bringup::bring_up`]'s steps 1-14, with the file's TX power
@@ -461,6 +521,52 @@ pub unsafe fn leave_ips<I: AxIo + ?Sized>(
     reason = "A failure hands the window and the rings back by value: the rings are never freed, as nothing proves the DMA stopped."
 )]
 pub unsafe fn start<I: AxIo>(
+    io: I,
+    source: &dyn PageSource,
+    domain: Arc<dyn DmaDomain>,
+    cut: u8,
+    firmware: FirmwareFile<'_>,
+    host: Host,
+    network_country: Option<[u8; 2]>,
+) -> Result<Live<I>, StartError<I>> {
+    // SAFETY: the caller's contract, forwarded unchanged.
+    unsafe {
+        start_variant(
+            io,
+            source,
+            domain,
+            cut,
+            firmware,
+            host,
+            network_country,
+            Variant::Rtl8852C,
+        )
+    }
+}
+
+/// [`start`] for `variant`'s chip, [`leave_ips_variant`] in place of
+/// [`leave_ips`]. The RTL8852BE's live chip then runs every operation with
+/// its own formats and registers: its TX heads and address info, RX
+/// descriptor, PPDU status and element channels, the scan start's and
+/// restore's registers, its association CMAC table and UL-TB read, its
+/// keys without a DCTL, its BA CAM and its firmware's feature versions.
+/// Its per-channel calibrations run as Linux runs them: the TSSI scan after
+/// each switch that changes the band ([`rfk_8852b::band_switched`]), the
+/// scan notifies around each firmware scan ([`rfk_8852b::scan_notify`]),
+/// and `rtw8852b_rfk_channel` (RX DCK, IQK, TSSI, DPK) when a BSSID is set
+/// ([`Live::set_bssid`]). The RTL8852CE runs none of them.
+///
+/// # Safety
+/// [`start`]'s contract.
+#[expect(
+    clippy::result_large_err,
+    reason = "A failure hands the window and the rings back by value: the rings are never freed, as nothing proves the DMA stopped."
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "start's inputs and the chip they are for."
+)]
+pub unsafe fn start_variant<I: AxIo>(
     mut io: I,
     source: &dyn PageSource,
     domain: Arc<dyn DmaDomain>,
@@ -468,6 +574,7 @@ pub unsafe fn start<I: AxIo>(
     firmware: FirmwareFile<'_>,
     host: Host,
     network_country: Option<[u8; 2]>,
+    variant: Variant,
 ) -> Result<Live<I>, StartError<I>> {
     let pools_domain = domain.clone();
     // SAFETY: the caller's contract is `power_up`'s, word for word.
@@ -480,6 +587,7 @@ pub unsafe fn start<I: AxIo>(
             firmware,
             host,
             network_country,
+            variant,
         )
     };
     let (calibrated, mut rings) = match up {
@@ -488,13 +596,19 @@ pub unsafe fn start<I: AxIo>(
     };
     let Calibrated {
         running,
+        power: power_inputs,
         mut h2c,
         gain,
         rx_gain,
         offset_base,
         tables,
         regds,
+        rssi_base,
+        gain_comp,
+        mut h2creg,
+        mut rfk,
     } = calibrated;
+    let variant = rings.variant();
     // Every failure from here on follows the calibration, so it keeps RF
     // 0x18 as the bring-up's do.
     let failed = |step: &'static str, error: AxError| BringUpError {
@@ -514,12 +628,30 @@ pub unsafe fn start<I: AxIo>(
     let left = match Chan::new20(BOOT_CHANNEL.band, BOOT_CHANNEL.channel) {
         Ok(chan) => {
             let mut session = Session::new(&mut rings, &mut h2c, BOOT_CHANNEL);
+            let chip = match variant {
+                Variant::Rtl8852C => ChannelChip::Rtl8852C,
+                Variant::Rtl8852B => ChannelChip::Rtl8852B(Chip8852b {
+                    gain_comp,
+                    rssi_base,
+                    h2creg: &mut h2creg,
+                }),
+            };
             // SAFETY: the caller's contract is `leave_ips`'s: `power_up`
             // programmed these rings through this window with a
             // `pci::pre_init` that succeeded, and its OFLD_CFG wait and radio
             // steps submitted and polled on them since.
-            let left =
-                unsafe { leave_ips(&mut io, &mut session, running.mac, &chan, &inputs, power) };
+            let left = unsafe {
+                leave_ips_variant(
+                    &mut io,
+                    &mut session,
+                    running.mac,
+                    &chan,
+                    &inputs,
+                    power,
+                    chip,
+                    rfk.as_mut(),
+                )
+            };
             left.map(|()| (chan, session.park()))
         }
         Err(error) => Err(ScanError {
@@ -538,7 +670,7 @@ pub unsafe fn start<I: AxIo>(
     let ((chan, mut parked), pools) = match left {
         Ok(left) => left,
         Err(error) => {
-            bringup::shut_down(&mut io, &rings, host);
+            bringup::shut_down(&mut io, &rings, host, power_inputs);
             return Err(StartError {
                 error,
                 io,
@@ -550,6 +682,7 @@ pub unsafe fn start<I: AxIo>(
     parked.rx.set_tag(tag_of(&chan));
     Ok(Live {
         io,
+        power: power_inputs,
         rings,
         pools,
         h2c,
@@ -561,6 +694,10 @@ pub unsafe fn start<I: AxIo>(
         offset_base,
         tables,
         regds,
+        rssi_base,
+        gain_comp,
+        h2creg,
+        rfk,
         chan,
         home: chan,
         scan: None,
@@ -629,6 +766,50 @@ fn chan_of(channel: Channel) -> Result<Chan, AxError> {
         return Err(NOT_20);
     }
     Ok(chan)
+}
+
+/// The RTL8852BE's per-channel calibrations for [`Chip::diagnostic`]: the
+/// TSSI mode, then the last `rtw8852b_rfk_channel` once one ran (each
+/// path's IQK and DPK outcome, the TSSI alignment, the poll timeouts and a
+/// mailbox failure), and a TSSI error once one came. Nothing names an
+/// address.
+fn rfk_line(rfk: &Rfk8852b) -> String {
+    let flag = |b: bool| if b { 1 } else { 0 };
+    let mode = rfk.tssi_mode();
+    let mut line = format!(", tssi {}{}", flag(mode[0]), flag(mode[1]));
+    match &rfk.last {
+        None => {}
+        Some(Err(error)) => line.push_str(&format!(", rfk failed: {error}")),
+        Some(Ok(r)) => {
+            let iqk_ok = |p: usize| {
+                let q = r.iqk.paths[p];
+                flag(!(q.lok_fail || q.tx_fail || q.rx_fail))
+            };
+            line.push_str(&format!(
+                ", rfk ch{} iqk {}{} timeouts {} tssi aligned {}{} dpk {}{} txagc {:#x}/{:#x}",
+                r.channel,
+                iqk_ok(0),
+                iqk_ok(1),
+                r.iqk.timeouts,
+                flag(r.tssi.aligned[0]),
+                flag(r.tssi.aligned[1]),
+                flag(r.dpk.path_ok[0]),
+                flag(r.dpk.path_ok[1]),
+                r.dpk.txagc[0],
+                r.dpk.txagc[1],
+            ));
+            if r.dpk.one_shot_timeouts != 0 {
+                line.push_str(&format!(" dpk timeouts {}", r.dpk.one_shot_timeouts));
+            }
+            if let Some(error) = r.sch_error() {
+                line.push_str(&format!(" sch: {error}"));
+            }
+        }
+    }
+    if let Some(error) = rfk.tssi_error {
+        line.push_str(&format!(", tssi failed: {error}"));
+    }
+    line
 }
 
 /// A failure of `step` as [`Chip`] reports it.
@@ -776,9 +957,21 @@ impl<I: AxIo> Live<I> {
             tables: &self.tables,
             regds: self.regds.0,
         };
-        if let Err(failed) = channel::set_channel(&mut self.io, chan, &inputs, power) {
+        let chip = match self.rings.variant() {
+            Variant::Rtl8852C => ChannelChip::Rtl8852C,
+            Variant::Rtl8852B => ChannelChip::Rtl8852B(Chip8852b {
+                gain_comp: self.gain_comp,
+                rssi_base: self.rssi_base,
+                h2creg: &mut self.h2creg,
+            }),
+        };
+        let switched = channel::set_channel_variant(&mut self.io, chan, &inputs, power, chip);
+        if let Err(failed) = switched {
             self.power_off();
             return Err(failed);
+        }
+        if let Some(rfk) = self.rfk.as_mut() {
+            rfk_8852b::band_switched(&mut self.io, rfk, chan);
         }
         self.chan = *chan;
         self.home = *chan;
@@ -814,9 +1007,16 @@ impl<I: AxIo> Live<I> {
         self.idle()?;
         self.unconnected()?;
         scan::check_list(list)?;
-        scan::check_firmware(self.running.firmware)?;
+        scan::check_firmware_variant(self.running.firmware, self.rings.variant())?;
         let mac = self.running.mac;
         let budget_us = scan::scan_budget_us(list.len());
+        // `rtw89_core_scan_start`'s `rtw89_chip_rfk_scan(true)` for the
+        // RTL8852BE (`rtw8852b_tssi_default_txagc`, nothing while TSSI is
+        // on), here before `hw_scan_start`'s TSF sync off rather than after
+        // it: neither touches the other's registers.
+        if let Some(rfk) = self.rfk.as_mut() {
+            rfk_8852b::scan_notify(&mut self.io, &mut self.h2creg, rfk, &self.chan, true);
+        }
         let mut dig = self.dig;
         let started = self.holding(|io, session, held| {
             // SAFETY: the caller's contract is `start`'s, which
@@ -1044,6 +1244,13 @@ impl<I: AxIo> Live<I> {
             unsafe { scan::hw_scan_complete(io, session, mac, edcca, &mut dig, held) }
         });
         self.dig = dig;
+        // `rtw89_core_scan_complete`'s `rtw89_chip_rfk_scan(false)` for the
+        // RTL8852BE (the TSSI offsets reset and the band's alignment
+        // reloaded), here after `hw_scan_complete` rather than between its
+        // address CAM and EDCCA: neither touches the other's registers.
+        if let (Ok(Ok(())), Some(rfk)) = (&completed, self.rfk.as_mut()) {
+            rfk_8852b::scan_notify(&mut self.io, &mut self.h2creg, rfk, &self.chan, false);
+        }
         match completed {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
@@ -1075,11 +1282,31 @@ impl<I: AxIo> Live<I> {
         }
         let mac = self.running.mac;
         let mut dig = self.dig;
-        let done = self.holding(|io, session, held| {
+        let chan = self.chan;
+        let mut h2creg = self.h2creg;
+        let mut rfk = self.rfk.take();
+        let done = self.holding(|io, session, held| match rfk.as_mut() {
             // SAFETY: the caller's contract is `start`'s, which `set_bssid`'s
             // is, for the live chip's own window and rings.
-            unsafe { assoc::set_bssid(io, session, mac, bssid, &mut dig, held) }
+            None => unsafe { assoc::set_bssid(io, session, mac, bssid, &mut dig, held) },
+            Some(rfk) => {
+                let mut rfk_channel =
+                    |io: &mut I, session: &mut Session<'_>, held: &mut dyn FnMut(Event<'_>)| {
+                        // rtw8852b_rfk_channel: a calibration that fails is
+                        // kept for the diagnostic and the join goes on.
+                        rfk_8852b::rfk_channel_kept(io, &mut h2creg, rfk, &chan);
+                        let packet = session.h2c.rf_ntfy_mcc(chan.channel);
+                        // SAFETY: as above, `send`'s.
+                        unsafe { session.send(io, packet, held) }.map(|_| ())
+                    };
+                // SAFETY: as above.
+                unsafe {
+                    assoc::set_bssid_then(io, session, mac, bssid, &mut dig, held, &mut rfk_channel)
+                }
+            }
         });
+        self.rfk = rfk;
+        self.h2creg = h2creg;
         self.dig = dig;
         self.done(done)?;
         self.bssid = Some(bssid);
@@ -1124,7 +1351,7 @@ impl<I: AxIo> Live<I> {
     /// [`Live::finish_association`] leave it to their caller's later polls.
     pub unsafe fn associate(&mut self, inputs: &AssocInputs) -> Result<(), AxError> {
         self.associable(inputs)?;
-        let features = Features::of(self.running.firmware);
+        let features = Features::of_variant(self.running.firmware, self.rings.variant());
         let mut dig = self.dig;
         let done = self.holding(|io, session, held| {
             // SAFETY: the caller's contract is `start`'s, which `associate`'s
@@ -1174,7 +1401,7 @@ impl<I: AxIo> Live<I> {
     /// [`start`]'s contract, still holding for this chip.
     pub unsafe fn begin_association(&mut self, inputs: &AssocInputs) -> Result<u64, AxError> {
         self.associable(inputs)?;
-        let features = Features::of(self.running.firmware);
+        let features = Features::of_variant(self.running.firmware, self.rings.variant());
         let mut dig = self.dig;
         let begun = self.holding(|io, session, held| {
             // SAFETY: the caller's contract is `start`'s, which
@@ -1280,7 +1507,7 @@ impl<I: AxIo> Live<I> {
         let mut cam = core::mem::take(&mut self.keys);
         let mut agreements = core::mem::take(&mut self.ba);
         self.rx_stats.forget();
-        let features = Features::of(self.running.firmware);
+        let features = Features::of_variant(self.running.firmware, self.rings.variant());
         let mac = self.running.mac;
         let band = self.chan.band;
         let done = self.holding(|io, session, sink| {
@@ -1576,7 +1803,8 @@ impl<I: AxIo> Live<I> {
         if self.scan.is_some() {
             return Ok(None);
         }
-        let (ch, head) = txd::management(bytes, self.chan.band, basic)?;
+        let variant = self.rings.variant();
+        let (ch, head) = txd::management_variant(bytes, self.chan.band, basic, variant)?;
         // SAFETY: the caller's contract is `submit`'s, word for word.
         unsafe { self.submit(ch, &head, bytes) }
     }
@@ -1588,7 +1816,9 @@ impl<I: AxIo> Live<I> {
     /// `core.c:1145-1146`; neither before), and `sec`, the hardware key a
     /// Protected frame goes under (`rtw89_core_tx_update_sec_key`), whose
     /// CCMP header [`txd::strip_ccmp`] removed. The key's CAM entry is the
-    /// caller's to have installed ([`Chip::transmit_data`] checks it).
+    /// caller's to have installed ([`Chip::transmit_data`] checks it). On
+    /// the RTL8852BE both heads are its own ([`txd::management_variant`],
+    /// [`txd::data_variant`]) and a Protected frame keeps its CCMP header.
     ///
     /// # Safety
     /// [`start`]'s contract, still holding for this chip.
@@ -1619,7 +1849,9 @@ impl<I: AxIo> Live<I> {
                 ldpc: false,
             },
         };
-        let (ch, head) = txd::data(bytes, tid, eapol, self.chan.band, supported, caps, sec)?;
+        let band = self.chan.band;
+        let variant = self.rings.variant();
+        let (ch, head) = txd::data_variant(bytes, tid, eapol, band, supported, caps, sec, variant)?;
         // SAFETY: the caller's contract is `submit`'s, word for word.
         unsafe { self.submit(ch, &head, bytes) }
     }
@@ -1633,7 +1865,7 @@ impl<I: AxIo> Live<I> {
     unsafe fn submit(
         &mut self,
         ch: TxChannel,
-        head: &[u8; WD_HEAD_BYTES],
+        head: &WdHead,
         bytes: &[u8],
     ) -> Result<Option<Token>, AxError> {
         // SAFETY: the caller's contract; `start` installed the pools for
@@ -1641,7 +1873,7 @@ impl<I: AxIo> Live<I> {
         let queued = unsafe {
             self.rings
                 .txq(&mut self.pools, ch)
-                .submit(&mut self.io, head, bytes)
+                .submit_head(&mut self.io, head, bytes)
         }?;
         match queued {
             Some(page) => {
@@ -1793,7 +2025,7 @@ impl<I: AxIo> Live<I> {
         if self.scan.is_none() {
             sink(Incoming::BeaconLost);
         }
-        let features = Features::of(self.running.firmware);
+        let features = Features::of_variant(self.running.firmware, self.rings.variant());
         if !features.beacon_filter {
             return Ok(());
         }
@@ -1833,7 +2065,7 @@ impl<I: AxIo> Live<I> {
     /// later call is refused with [`POWERED_OFF`], and a scan, a BSSID, an
     /// association, the agreements and the keys are gone with the firmware.
     fn power_off(&mut self) {
-        bringup::shut_down(&mut self.io, &self.rings, self.host);
+        bringup::shut_down(&mut self.io, &self.rings, self.host, self.power);
         self.off = true;
         self.scan = None;
         self.bssid = None;
@@ -1913,11 +2145,12 @@ impl<I: AxIo> Live<I> {
             rings,
             pools,
             host,
+            power,
             off,
             ..
         } = self;
         if !off {
-            bringup::shut_down(&mut io, &rings, host);
+            bringup::shut_down(&mut io, &rings, host, power);
         }
         (io, rings, pools)
     }
@@ -1934,6 +2167,12 @@ impl<I: AxIo> Live<I> {
 impl<I: AxIo> Chip for Live<I> {
     fn mac(&self) -> Mac {
         Mac(self.running.mac)
+    }
+
+    /// The chip's `hw_sec_hdr`: the RTL8852CE's (rtw8852c.c:3211) inserts
+    /// the CCMP header, the RTL8852BE's (rtw8852b.c:1004) does not.
+    fn inserts_security_header(&self) -> bool {
+        self.rings.variant() == Variant::Rtl8852C
     }
 
     /// [`Live::service`].
@@ -2141,6 +2380,9 @@ impl<I: AxIo> Chip for Live<I> {
         let dropped = self.rx_stats.dropped();
         if dropped != 0 {
             line.push_str(&format!(", pn dropped {dropped}"));
+        }
+        if let Some(rfk) = &self.rfk {
+            line.push_str(&rfk_line(rfk));
         }
         if self.off {
             line.push_str(", powered off");

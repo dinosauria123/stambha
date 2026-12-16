@@ -2362,6 +2362,66 @@
   },
   {
     "package": "stela-driver-net",
+    "test": "real_8852b_fw_2_bb_init_runs_its_tables",
+    "source": "crates/stela-driver-net/src/wifi/realtek/ax/bb/tests.rs",
+    "kind": "oracle",
+    "inputs": [
+      "STELA_REALTEK_WIFI_IMAGES"
+    ],
+    "reason": "requires STELA_REALTEK_WIFI_IMAGES from pinned linux-firmware"
+  },
+  {
+    "package": "stela-driver-net",
+    "test": "real_8852b_fw_2_calibrates_with_its_own_nctl_table",
+    "source": "crates/stela-driver-net/src/wifi/realtek/ax/phy/tests.rs",
+    "kind": "oracle",
+    "inputs": [
+      "STELA_REALTEK_WIFI_IMAGES"
+    ],
+    "reason": "requires STELA_REALTEK_WIFI_IMAGES from pinned linux-firmware"
+  },
+  {
+    "package": "stela-driver-net",
+    "test": "real_8852b_fw_2_carries_every_phy_table_a_then_b",
+    "source": "crates/stela-driver-net/src/wifi/realtek/ax/phy/tests.rs",
+    "kind": "oracle",
+    "inputs": [
+      "STELA_REALTEK_WIFI_IMAGES"
+    ],
+    "reason": "requires STELA_REALTEK_WIFI_IMAGES from pinned linux-firmware"
+  },
+  {
+    "package": "stela-driver-net",
+    "test": "real_8852b_fw_2_carries_the_tracking_deltas",
+    "source": "crates/stela-driver-net/src/wifi/realtek/ax/rfk_8852b/tssi/tests.rs",
+    "kind": "oracle",
+    "inputs": [
+      "STELA_REALTEK_WIFI_IMAGES"
+    ],
+    "reason": "requires STELA_REALTEK_WIFI_IMAGES from pinned linux-firmware"
+  },
+  {
+    "package": "stela-driver-net",
+    "test": "real_8852b_fw_2_rf_tables_fit_one_page_per_path",
+    "source": "crates/stela-driver-net/src/wifi/realtek/ax/radio/tests.rs",
+    "kind": "oracle",
+    "inputs": [
+      "STELA_REALTEK_WIFI_IMAGES"
+    ],
+    "reason": "requires STELA_REALTEK_WIFI_IMAGES from pinned linux-firmware"
+  },
+  {
+    "package": "stela-driver-net",
+    "test": "real_8852b_fw_2_txpwr_is_sane_on_2g_ch1_and_5g_ch36",
+    "source": "crates/stela-driver-net/src/wifi/realtek/ax/txpwr/tests.rs",
+    "kind": "oracle",
+    "inputs": [
+      "STELA_REALTEK_WIFI_IMAGES"
+    ],
+    "reason": "requires STELA_REALTEK_WIFI_IMAGES from pinned linux-firmware"
+  },
+  {
+    "package": "stela-driver-net",
     "test": "real_8852c_fw_2_gain_error_2g_uses_the_firmware_table",
     "source": "crates/stela-driver-net/src/wifi/realtek/ax/channel/tests.rs",
     "kind": "oracle",

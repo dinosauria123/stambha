@@ -90,11 +90,13 @@
 //! channel switch. Nor `ieee80211_regulatory_limit_wmm_params` on the
 //! defaults [`associate`] and [`leave`] program: the station layer limits
 //! the AP's parameters, which [`associate`] takes as given.
+use super::bb;
 use super::chan::HwBand;
 use super::command::Session;
 use super::dm::Dig;
 use super::io::{AxError, AxIo, clear32};
 use super::receive::Event;
+use super::variant::Variant;
 use super::vif::{self, MAC_ID, NET_TYPE_INFRA, NET_TYPE_NO_LINK, PORT};
 use crate::wifi::station::phy::AccessCategory;
 
@@ -387,6 +389,19 @@ impl Features {
             loss_count_v1: firmware >= (0, 27, 128, 0),
         }
     }
+
+    /// [`Features::of`] for `variant`'s chip: the RTL8852BE's
+    /// `BEACON_FILTER` comes with 0.29.29.7 and `BEACON_LOSS_COUNT_V1` with
+    /// 0.29.29.15 (`fw.c:875-876`).
+    pub fn of_variant(firmware: (u8, u8, u8, u8), variant: Variant) -> Self {
+        match variant {
+            Variant::Rtl8852C => Self::of(firmware),
+            Variant::Rtl8852B => Self {
+                beacon_filter: firmware >= (0, 29, 29, 7),
+                loss_count_v1: firmware >= (0, 29, 29, 15),
+            },
+        }
+    }
 }
 
 /// What the association programs (M3 spec S10), as mac80211 holds it at
@@ -469,6 +484,10 @@ const B_AX_BFMEE_NDPA_EN: u32 = 0x7;
 /// `rtw89_mac_mu_gid_addr_ax` (`mac.c:4489-4493`, `reg.h:2178-2189`): the
 /// two position enables, then the four positions.
 const GID_TABLE: [u32; 6] = [0xC080, 0xC084, 0xC070, 0xC074, 0xC078, 0xC07C];
+/// `R_DCFO_OPT` and `B_TXSHAPE_TRIANGULAR_CFG` [25:24] (`reg.h:9513-9515`),
+/// a BB register.
+const R_DCFO_OPT: u32 = 0x4494;
+const B_TXSHAPE_TRIANGULAR_CFG: u32 = 0x0300_0000;
 
 /// `rtw89_conf_tx` (`mac80211.c:479-486`), each AC in mac80211's order:
 /// one EDCA H2C for `params` with the slot `short_slot` gives on `band`.
@@ -559,7 +578,37 @@ pub unsafe fn set_bssid<I: AxIo + ?Sized>(
         .addr_cam_with(&AddrCam::with_bssid(mac, bssid), MAC_ID, PORT);
     // SAFETY: the caller's contract is `send`'s, word for word.
     unsafe { session.send(io, packet, sink) }?;
-    dig.suspend(io)
+    dig.suspend_variant(io, session.rings().variant())
+}
+
+/// What [`set_bssid_then`] runs between the address CAM and DIG's suspend:
+/// the window, the command session and the sink of what its sends drain.
+pub type StaAddHook<'s, I> =
+    dyn FnMut(&mut I, &mut Session<'_>, &mut dyn FnMut(Event<'_>)) -> Result<(), AxError> + 's;
+
+/// [`set_bssid`] with `rfk_channel` run where `rtw89_core_sta_link_add`
+/// runs `rtw89_chip_rfk_channel` (core.c:5763-5765): after the address CAM,
+/// before DIG's suspend. The RTL8852BE's station takes it
+/// (`rtw8852b_rfk_channel`); the RTL8852CE's runs [`set_bssid`] unchanged.
+///
+/// # Safety
+/// As [`set_bssid`].
+pub unsafe fn set_bssid_then<I: AxIo + ?Sized>(
+    io: &mut I,
+    session: &mut Session<'_>,
+    mac: [u8; 6],
+    bssid: [u8; 6],
+    dig: &mut Dig,
+    sink: &mut dyn FnMut(Event<'_>),
+    rfk_channel: &mut StaAddHook<'_, I>,
+) -> Result<(), AxError> {
+    let packet = session
+        .h2c
+        .addr_cam_with(&AddrCam::with_bssid(mac, bssid), MAC_ID, PORT);
+    // SAFETY: the caller's contract is `send`'s, word for word.
+    unsafe { session.send(io, packet, sink) }?;
+    rfk_channel(io, session, sink)?;
+    dig.suspend_variant(io, session.rings().variant())
 }
 
 /// The association (M3 spec S10; see the module documentation), in Linux's
@@ -627,12 +676,20 @@ pub unsafe fn associate_begin<I: AxIo + ?Sized>(
     let packet = session.h2c.ra(MAC_ID, &ra_info(&assoc.peer, band));
     // SAFETY: as above.
     unsafe { session.send(io, packet, sink) }?;
+    let variant = session.rings().variant();
+    if variant == Variant::Rtl8852B {
+        // `rtw89_phy_ul_tb_assoc`: the RTL8852BE has
+        // `ul_tb_waveform_ctrl` (rtw8852b.c:1004), so it reads the
+        // triangular TX shape into the vif's `def_tri_idx` for the UL-TB
+        // tracking, which is not ported; only the read reaches the chip.
+        bb::read32_mask(io, R_DCFO_OPT, B_TXSHAPE_TRIANGULAR_CFG)?;
+    }
     if features.beacon_filter {
         let packet = session.h2c.bcn_fltr(MAC_ID, true, features.loss_count_v1);
         // SAFETY: as above.
         unsafe { session.send(io, packet, sink) }?;
     }
-    dig.resume(io, false)?;
+    dig.resume_variant(io, false, variant)?;
     vif::port_function_on(io)
 }
 

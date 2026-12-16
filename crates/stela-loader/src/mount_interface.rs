@@ -66,8 +66,9 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// So do the fork's `--tlbi-keep on|off` and `--tlbi-verify-check`,
 /// hand-written opt-ins that keep the ITLB's contexts across a TLBI of
 /// everything and check what they keep: no line setup writes holds them.
-/// So does the fork's `--gpu-aspm off|firmware`, a hand-written opt-in that
-/// turns the GPU links' ASPM off at the claim: no line setup writes holds it.
+/// So does the fork's `--gpu-aspm off|firmware`, a hand-written option that
+/// turns the GPU links' ASPM off at the claim, or keeps it on a PC that
+/// turns it off unasked: no line setup writes holds it.
 /// So does the fork's `--core-trial`, a hand-written read-only boot of a
 /// USB bundle on RAM-backed disks: no line setup writes holds it.
 /// So do the fork's `--hle` and `--hle-off ID[,ID...]`, hand-written
@@ -81,11 +82,16 @@ pub const MARKER_BYTES: usize = MAGIC.len() + 4 * FIELDS;
 /// line setup writes holds it.
 /// So does the fork's `--i915-guc auto|off`, a hand-written override that
 /// starts i915 without its GuC: no line setup writes holds it.
+/// So does the fork's `--intel-gpu-driver auto|i915|xe`, a hand-written
+/// experiment that has xe drive an Intel GPU i915 drives by default: no line
+/// setup writes holds it.
 /// So does the fork's `--audio`, a hand-written opt-in that gives the guest
 /// a USB speaker on its native hub: no line setup writes holds it.
 /// So does the fork's `--refill-cap N`, a hand-written A/B setting of the
 /// pages the engine walks again after a guest's TLBI of everything: no
 /// line setup writes holds it.
+/// So does the fork's `--no-cpu-balanced`, a hand-written option that keeps
+/// a low-power Intel laptop's cores at full speed: no line setup writes holds it.
 pub const OPTIONS_REVISION: u32 = 13;
 
 /// The startup choices, beside `stela.cfg` on the ESP.
@@ -278,6 +284,10 @@ pub const INSTALL_OPTION: &str = "--install";
 /// The install restores with the inventory's Update identity, over the
 /// installed system and keeping its data, instead of erasing the target.
 pub const UPDATE_RESTORE_OPTION: &str = "--update-restore";
+/// The stick holds an undo journal for a macOS update in place. While one
+/// is unfinished the Mac's containers are sealed, so a boot that finds
+/// no installed system there does not take it for a disk without one.
+pub const UNDO_JOURNAL_OPTION: &str = "--undo-journal";
 
 /// One startup choice.
 #[derive(Debug, Clone, PartialEq, Eq)]

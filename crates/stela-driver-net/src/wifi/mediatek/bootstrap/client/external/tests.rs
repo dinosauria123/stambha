@@ -754,7 +754,7 @@ fn rx_rejects_wrong_peer_channel_algorithm_transaction_and_short_fixed_fields() 
     incoming(&model, &protected, Some((1, 0, 1)), false);
     assert!(matches!(
         client.poll(1, &Source, &mut Policy(true)),
-        Err(Error::WrongPhase)
+        Err(Error::NoKey)
     ));
     let mut frame = response(0xb0, &[3, 0, 1, 0, 0xff, 0xff, 0]);
     frame[10] ^= 2;

@@ -360,12 +360,13 @@ impl Awaited {
 }
 
 /// `H2C_HDR_CAT` [1:0], `H2C_HDR_CLASS` [7:2] and `H2C_HDR_FUNC` [15:8] of
-/// the FWCMD header after a CH12 packet's 16-byte descriptor, and the
-/// header's second word with its REC_ACK (b14) and DONE_ACK (b15) requests
-/// (`fw.h:4673-4683`), as `H2c::packet_with` lays them out.
-fn h2c_header(bytes: &[u8]) -> Option<(u8, u8, u8, u32)> {
-    let hdr0 = u32::from_le_bytes(bytes.get(16..20)?.try_into().ok()?);
-    let hdr1 = u32::from_le_bytes(bytes.get(20..24)?.try_into().ok()?);
+/// the FWCMD header after a CH12 packet's descriptor of `desc` bytes (16 on
+/// the RTL8852CE, 24 on the RTL8852BE, [`super::fwdl::descriptor_len`]),
+/// and the header's second word with its REC_ACK (b14) and DONE_ACK (b15)
+/// requests (`fw.h:4673-4683`), as `H2c::packet_with` lays them out.
+fn h2c_header(bytes: &[u8], desc: usize) -> Option<(u8, u8, u8, u32)> {
+    let hdr0 = u32::from_le_bytes(bytes.get(desc..desc + 4)?.try_into().ok()?);
+    let hdr1 = u32::from_le_bytes(bytes.get(desc + 4..desc + 8)?.try_into().ok()?);
     Some((
         (hdr0 & 0x3) as u8,
         ((hdr0 >> 2) & 0x3F) as u8,
@@ -483,10 +484,11 @@ impl<'r> Session<'r> {
     /// H2Cs from `h2c`, with a receiver tagging frames with `tag` until the
     /// firmware reports a channel.
     pub fn new(rings: &'r mut Rings, h2c: &'r mut H2c, tag: Tag) -> Self {
+        let rx = Receiver::new_variant(tag, rings.variant());
         Self {
             rings,
             h2c,
-            rx: Receiver::new(tag),
+            rx,
             ledger: Ledger::default(),
             awaited: None,
             rxq_hw: 0,
@@ -675,9 +677,10 @@ impl<'r> Session<'r> {
         sink: &mut dyn FnMut(Event<'_>),
     ) -> Result<u8, CommandError> {
         let (seq, bytes) = packet;
-        let (h_cat, h_class, h_func, hdr1) = h2c_header(&bytes).ok_or(CommandError::Submit(
-            AxError::Dma("CH12 packet without an H2C header"),
-        ))?;
+        let desc = super::fwdl::descriptor_len(self.rings.variant());
+        let (h_cat, h_class, h_func, hdr1) = h2c_header(&bytes, desc).ok_or(
+            CommandError::Submit(AxError::Dma("CH12 packet without an H2C header")),
+        )?;
         let asks = |bit: u32, missing: &'static str| {
             if hdr1 & bit == 0 {
                 Err(CommandError::Submit(AxError::Dma(missing)))

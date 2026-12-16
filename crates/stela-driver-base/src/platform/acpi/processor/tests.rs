@@ -12,6 +12,14 @@ fn madt(entries: &[&[u8]]) -> Vec<u8> {
 }
 
 #[test]
+fn the_capabilities_are_linuxs_c_state_bits_and_native_hwp_interrupts() {
+    assert_eq!(capabilities(false, false), 0x001a);
+    assert_eq!(capabilities(true, false), 0x031a);
+    assert_eq!(capabilities(true, true), 0x131a);
+    assert_eq!(capabilities(false, true), 0x101a);
+}
+
+#[test]
 fn madt_maps_processor_ids_and_device_uids_to_enabled_apics() {
     let table = madt(&[
         // Processor Local APIC: ID 1 -> APIC 2, enabled; ID 3 disabled.

@@ -315,6 +315,12 @@ impl Link for Pch {
     fn mac(&self) -> Mac {
         self.link.mac()
     }
+    fn adopts_station(&self) -> bool {
+        self.link.adopts_station()
+    }
+    fn adopt_station(&mut self, mac: Mac) -> bool {
+        self.link.adopt_station(mac)
+    }
     fn carrier(&mut self) -> bool {
         self.link.carrier()
     }

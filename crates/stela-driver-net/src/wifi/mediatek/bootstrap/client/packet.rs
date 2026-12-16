@@ -401,9 +401,12 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
         }
         let mut security = SecurityStatus::default();
         if header.protected() {
-            if !matches!(s.phase, Phase::Associated)
-                || s.format_generation != Some(s.peer_generation)
-            {
+            // The AP's group traffic reaches a station still joining, which
+            // holds no key for it.
+            if !matches!(s.phase, Phase::Associated) {
+                return Err(Error::NoKey);
+            }
+            if s.format_generation != Some(s.peer_generation) {
                 return Err(Error::WrongPhase);
             }
             let (p, ptk, gtk) = Self::link_of(s, d.wcid)?;

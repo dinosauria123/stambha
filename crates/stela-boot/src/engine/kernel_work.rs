@@ -706,7 +706,10 @@ impl KernelWork {
         // SAFETY: owned 'static closure/result, pinned runtime and
         // static monomorphized callback code. On error the owned box stays
         // kept; Executor also quarantines uncertain continuation frames.
-        unsafe { runtime.call_foreground(owned_call::<F, T>, call.cast(), deadline) }
+        // No Linux task runs meanwhile: its thread's start or exit borrows
+        // the execution scope only `dispatch_linux` enters
+        // (`with_linux_process`), and stopped the boot without one.
+        unsafe { runtime.call_foreground_alone(owned_call::<F, T>, call.cast(), deadline) }
             .map_err(Error::Work)?;
         // SAFETY: allocation remains owned; the callback ticket completed.
         if !unsafe { &*call }.complete.load(Ordering::Acquire) {

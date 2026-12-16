@@ -38,6 +38,9 @@ pub struct NativeMemory {
     generation: AtomicU64,
     catalogs: AtomicUsize,
     runs: runs::Arenas,
+    /// The heap room a new arena of Linux's pages leaves the heap's own
+    /// allocations at least ([`Self::keep_room`]); zero for none.
+    keep: AtomicUsize,
 }
 
 /// The Linux page arenas' state, for the heap report.
@@ -72,6 +75,7 @@ impl NativeMemory {
             generation: AtomicU64::new(0),
             catalogs: AtomicUsize::new(0),
             runs: runs::Arenas::new(),
+            keep: AtomicUsize::new(0),
         }
     }
 
@@ -238,6 +242,24 @@ impl NativeMemory {
         }
     }
 
+    /// Linux's pages take more of the heap only while `bytes` of it stay
+    /// free beside them: a new arena, or a run from the heap itself, that
+    /// would leave the heap less room ([`Heap::room`]) is refused as an
+    /// exhausted heap, while the arenas already held still give their free
+    /// runs. Where an integrated GPU's share and the heap are one pool
+    /// (`host_memory::page_bound`), the GPU's allocations so fail before
+    /// the engine's own. Zero, as at start, holds nothing back.
+    pub fn keep_room(&self, bytes: usize) {
+        self.keep.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Whether the heap may give Linux's pages `bytes` more and keep the
+    /// room [`Self::keep_room`] asks.
+    fn leaves_room(&self, bytes: usize) -> bool {
+        let keep = self.keep.load(Ordering::Relaxed);
+        keep == 0 || self.heap.room() >= bytes.saturating_add(keep)
+    }
+
     /// A zeroed write-back run of `1 << order` pages aligned to its size, as
     /// Linux's page allocator gives one: from an arena ([`runs`]), or from
     /// the heap itself when no arena can be had.
@@ -248,6 +270,7 @@ impl NativeMemory {
         let bytes = PAGE << order;
         match self.arena_run(order) {
             Ok(Some(pages)) => Ok(pages),
+            Ok(None) if !self.leaves_room(bytes) => Err(MemoryError::OutOfMemory),
             Ok(None) => {
                 self.runs.fallbacks.fetch_add(1, Ordering::Relaxed);
                 self.allocate(bytes, bytes, CacheAttribute::WriteBack)
@@ -286,6 +309,9 @@ impl NativeMemory {
         let (base, page) = match found {
             Some(found) => found,
             None => {
+                if !self.leaves_room(arena_bytes) {
+                    return Err(MemoryError::OutOfMemory);
+                }
                 let Some(mut buddy) = runs::Buddy::new() else {
                     return Ok(None);
                 };

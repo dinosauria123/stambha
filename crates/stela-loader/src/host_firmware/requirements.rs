@@ -42,6 +42,28 @@ pub struct Request {
 }
 
 impl Request {
+    /// What the boot log adds to `HOST FIRMWARE MISSING` for this file:
+    /// nothing where setup pins a source (`pinned`), else why no USB has it.
+    /// A Broadcom USB Bluetooth patch (`.hcd`) is optional: Linux's btbcm
+    /// goes on without one ("BCM: Patch ... not found"), and so does the
+    /// driver here, on the firmware in the chip's ROM. linux-firmware ships
+    /// almost none of them, so setup has no source to pin.
+    pub fn missing_note(&self, pinned: bool) -> &'static str {
+        if pinned {
+            ""
+        } else if self.optional() {
+            " (optional: Bluetooth runs on the chip's own firmware without it; \
+             linux-firmware has no copy)"
+        } else {
+            " (no pinned source)"
+        }
+    }
+
+    /// Whether the device runs without this file ([`Self::missing_note`]).
+    pub fn optional(&self) -> bool {
+        self.target.driver == "broadcom-bluetooth-usb-patchram"
+    }
+
     pub fn view(&self) -> Requirement<'_> {
         Requirement {
             name: &self.name,
@@ -305,6 +327,28 @@ impl Provider for RecordingProvider<'_> {
 mod tests {
     use super::*;
     use stela_driver_core::firmware::{Catalog, ErrorKind};
+    /// Anto's BCM4350C5 (0a5c:6412) asked for two `.hcd` names no source
+    /// has, while its Bluetooth ran: the log says the patch is optional.
+    #[test]
+    fn a_broadcom_bluetooth_patch_is_named_optional() {
+        let patch = Request::capture(Requirement {
+            name: "brcm/BCM4350C5-0a5c-6412.hcd",
+            target: Target {
+                driver: "broadcom-bluetooth-usb-patchram",
+                hardware: "usb:0a5c:6412:0112",
+                revision: "hci-07-16a7",
+                board: None,
+            },
+            minimum_bytes: 1,
+        })
+        .unwrap();
+        assert!(patch.missing_note(false).starts_with(" (optional: "));
+        assert_eq!(patch.missing_note(true), "");
+        assert!(patch.optional());
+        let other = Request::capture(request()).unwrap();
+        assert_eq!(other.missing_note(false), " (no pinned source)");
+        assert_eq!(other.missing_note(true), "");
+    }
     fn request() -> Requirement<'static> {
         Requirement {
             name: "rtl_nic/rtl8168e-3.fw",

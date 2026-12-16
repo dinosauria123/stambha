@@ -2975,3 +2975,124 @@ fn every_bring_up_line_names_its_subsystem_once() {
         assert_eq!(err.to_string(), line);
     }
 }
+
+#[test]
+fn quiesce_variant_runs_the_rtl8852ces_quiesce_unchanged() {
+    for state in [0x000, 0x100, 0x200, 0x300, u32::MAX] {
+        let mut io = quiet(state);
+        let mut want = quiet(state);
+        assert_eq!(
+            quiesce_variant(&mut io, Variant::Rtl8852C, 2),
+            quiesce(&mut want),
+            "{state:#x}"
+        );
+        assert_eq!(io.writes(), want.writes(), "{state:#x}");
+    }
+}
+
+#[test]
+fn quiesce_variant_stops_an_rtl8852be_through_its_own_registers() {
+    // Off: nothing is written; LPS and the undefined state are refused.
+    let mut io = quiet(0x000);
+    assert_eq!(quiesce_variant(&mut io, Variant::Rtl8852B, 1), Ok(false));
+    assert!(io.writes().is_empty());
+    for (state, field) in [(0x200, 2), (0x300, 3)] {
+        let mut io = quiet(state);
+        assert_eq!(
+            quiesce_variant(&mut io, Variant::Rtl8852B, 1),
+            Err(AxError::MacPowerState(field))
+        );
+        assert!(io.writes().is_empty(), "{state:#x}");
+    }
+    let mut io = quiet(u32::MAX);
+    assert_eq!(
+        quiesce_variant(&mut io, Variant::Rtl8852B, 1),
+        Err(AxError::AllOnes { register: 0x03F0 })
+    );
+    // On: its PCIe DMA stop, then its power-off and the scoreboard.
+    let mut io = quiet(0x100);
+    let got = quiesce_variant(&mut io, Variant::Rtl8852B, 1);
+    let mut expected = quiet(0x100);
+    let inputs = PowerInputs {
+        cut: 1,
+        ..PowerInputs::default()
+    };
+    let want = pci::stop_dma_variant(&mut expected, Variant::Rtl8852B)
+        .and_then(|()| power::power_switch_off_variant(&mut expected, Variant::Rtl8852B, inputs))
+        .map(|()| true);
+    assert_eq!(got, want);
+    assert_eq!(got, Ok(true));
+    assert_eq!(io.writes(), expected.writes());
+    assert_eq!(io.writes().last(), Some(&Op::W8(0x00AF, 0x80)));
+    let mut c = quiet(0x100);
+    quiesce(&mut c).unwrap();
+    assert_ne!(io.writes(), c.writes());
+}
+
+#[test]
+fn a_report_and_a_failure_name_the_chip_they_are_for() {
+    assert_eq!(Variant::Rtl8852C.name(), "RTL8852CE");
+    assert_eq!(Variant::Rtl8852B.name(), "RTL8852BE");
+    use crate::wifi::realtek::identity::Chip;
+    assert_eq!(Variant::of_chip(Chip::Rtl8852C), Some(Variant::Rtl8852C));
+    assert_eq!(Variant::of_chip(Chip::Rtl8852B), Some(Variant::Rtl8852B));
+    assert_eq!(Variant::of_chip(Chip::Rtl8822C), None);
+    assert_eq!(Variant::of_chip(Chip::Rtl8821C), None);
+    let error = BringUpError {
+        earlier: Earlier::First {
+            tries: 5,
+            error: AxError::Clock,
+        },
+        ..BringUpError::new("firmware download", AxError::FirmwareFile("x"))
+    };
+    let c = error.to_string();
+    assert!(
+        c.starts_with("RTL8852CE bring-up: firmware download: x (first of 5"),
+        "{c}"
+    );
+    assert_eq!(error.named(Variant::Rtl8852C).to_string(), c);
+    assert_eq!(
+        error.named(Variant::Rtl8852B).to_string(),
+        c.replacen("RTL8852CE", "RTL8852BE", 1)
+    );
+    let running = Running {
+        cut: 1,
+        firmware: (0, 29, 29, 7),
+        mac: MAC,
+        secure_boot: false,
+        mac_init: true,
+        ltr: true,
+        bacam_reset_timed_out: true,
+        h2c: acked(true, true),
+        phy: None,
+        rfk: None,
+        rf18: None,
+        scan: None,
+    };
+    let c = running.to_string();
+    assert!(c.starts_with("RTL8852CE firmware running: cut 1, "), "{c}");
+    assert_eq!(running.named(Variant::Rtl8852C).to_string(), c);
+    assert_eq!(
+        running.named(Variant::Rtl8852B).to_string(),
+        c.replacen("RTL8852CE", "RTL8852BE", 1)
+    );
+    use crate::wifi::realtek::ax::attach::AttachError;
+    for (error, b) in [
+        (
+            AttachError::NoRegulatoryDatabase,
+            "RTL8852BE: no regulatory database",
+        ),
+        (
+            AttachError::Start(BringUpError::new("quiesce", AxError::MacPowerState(3))),
+            "RTL8852BE bring-up: quiesce: the MAC power state reads 3, which rtw89 does not \
+             define; Bus Master stays off",
+        ),
+    ] {
+        assert_eq!(error.named(Variant::Rtl8852B).to_string(), b);
+        assert_eq!(
+            error.named(Variant::Rtl8852C).to_string(),
+            error.to_string()
+        );
+        assert_eq!(error.to_string(), b.replacen("RTL8852BE", "RTL8852CE", 1));
+    }
+}

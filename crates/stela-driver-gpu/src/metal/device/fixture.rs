@@ -589,7 +589,7 @@ impl Backend for MockBackend {
             // Longer ones have keys of their own, to wait side by side.
             let key = if steps > 40 { steps as u8 } else { 2 };
             self.jobs
-                .push(stepped_job(key, Owner::Backend, steps, pause));
+                .push(stepped_job(key, Owner::Backend, steps, pause).with_passable(steps > 40));
             return Err(crate::metal::compiler::DEFERRED);
         }
         if let Some(lock) = &self.deferring

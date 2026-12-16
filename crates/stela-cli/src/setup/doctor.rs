@@ -31,8 +31,8 @@
 //! becomes a request again (`installed::bundle_repair_again`), so it runs
 //! at the install's next start.
 use super::{
-    CHOICES_PATH, Environment, LOADER_PATH, Record, Reported, Request, apply_install, bundle,
-    check_bundle_revision, describe_install, ecid::Ecid, fix, host::Host, installed,
+    CHOICES_PATH, Environment, LOADER_PATH, Record, Reported, Request, added, apply_install,
+    bundle, check_bundle_revision, describe_install, ecid::Ecid, fix, host::Host, installed,
     interrupted_text, machines, plan_install, publish, read_record, revision_mismatch, sources,
     state, update, write_record,
 };
@@ -204,22 +204,25 @@ fn efi_status(environment: &Environment<'_>, record: &Record, report: &mut Repor
     }
     let repair = report.fix("repair");
     let options = fs::read_to_string(record.esp.join("EFI/stela/stela.cfg")).unwrap_or_default();
-    match record.options_text() {
-        Ok(expected) if options != expected => report.problem(format!(
-            "the stick's boot settings differ from its setup: {repair}"
-        )),
-        Ok(_) => {}
+    let choices = fs::read_to_string(record.esp.join(CHOICES_PATH)).ok();
+    // What the user added to either file is no problem, unless this Stambha
+    // does not take it.
+    match added::settings(record, Some(&options), choices.as_deref()) {
+        Ok(expected) => {
+            if !added::same_options(&options, &expected.options) {
+                report.problem(format!(
+                    "the stick's boot settings differ from its setup: {repair}"
+                ));
+            }
+            if !added::same_choices(choices.as_deref(), expected.choices.as_deref()) {
+                report.problem(format!(
+                    "the startup choices differ from the stick's setup: {repair}"
+                ));
+            }
+        }
         Err(error) => report.problem(format!(
             "the stick's boot settings cannot be written: {error:#}"
         )),
-    }
-    let choices = fs::read_to_string(record.esp.join(CHOICES_PATH)).ok();
-    match record.choices_text() {
-        Ok(expected) if choices != expected => report.problem(format!(
-            "the startup choices differ from the stick's setup: {repair}"
-        )),
-        Ok(_) => {}
-        Err(error) => report.problem(format!("the startup choices: {error:#}")),
     }
 }
 
@@ -1151,6 +1154,9 @@ fn repair_steps(environment: &Environment<'_>, command: &Request) -> Result<Stri
         text,
         "  settings       the boot settings and startup choices as set up"
     )?;
+    super::record::settings(&record)?
+        .added
+        .describe(&mut text)?;
     for line in requested.lines() {
         writeln!(text, "  firmware       {line}")?;
     }

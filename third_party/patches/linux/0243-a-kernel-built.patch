@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garvit Surana <251430630+garvitsurana271@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 13:40:37 +0000
+Subject: [PATCH] fix(xe): a kernel built with CONFIG_STELA takes a VM's ASID
+ with a blocking allocation, and says the size and flags of a managed buffer
+ xe could not create
+
+xe_vm_create stores a client's VM in asid_to_vm with GFP_NOWAIT. The first
+store needs an xarray node; Linux's slab grows its cache for one, Stela's
+serves a nonblocking request only from a slot it already holds, so with
+every slot in use the VM, and with it Mesa's device, failed with -ENOMEM.
+usm.lock is a rw_semaphore and Stela's allocator never reclaims, so the
+store may sleep there: it asks with GFP_KERNEL. Lunar Lake, Panther Lake
+and Battlemage have ASIDs.
+
+xe_managed_bo_create_pin_map says a failure's size and flags, which tell
+its caller: on Lunar Lake (8086:64a0) a refused uncached mapping of the
+GuC's page fault queue said only "GuC init failed with -12".
+---
+ drivers/gpu/drm/xe/xe_bo.c | 6 +++++-
+ drivers/gpu/drm/xe/xe_vm.c | 8 +++++++-
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/xe/xe_bo.c b/drivers/gpu/drm/xe/xe_bo.c
+index f4c5151d..4cf4bfaa 100644
+--- a/drivers/gpu/drm/xe/xe_bo.c
++++ b/drivers/gpu/drm/xe/xe_bo.c
+@@ -2963,8 +2963,12 @@ struct xe_bo *xe_managed_bo_create_pin_map(struct xe_device *xe, struct xe_tile
+ 
+ 	KUNIT_STATIC_STUB_REDIRECT(xe_managed_bo_create_pin_map, xe, tile, size, flags);
+ 	bo = xe_bo_create_pin_map_novm(xe, tile, size, ttm_bo_type_kernel, flags, true);
+-	if (IS_ERR(bo))
++	if (IS_ERR(bo)) {
++		if (IS_ENABLED(CONFIG_STELA))
++			drm_err(&xe->drm, "managed buffer of %zu bytes, flags %#x: error %ld\n",
++				size, flags, PTR_ERR(bo));
+ 		return bo;
++	}
+ 
+ 	ret = devm_add_action_or_reset(xe->drm.dev, __xe_bo_unpin_map_no_vm, bo);
+ 	if (ret)
+diff --git a/drivers/gpu/drm/xe/xe_vm.c b/drivers/gpu/drm/xe/xe_vm.c
+index 84ced696..0a789c07 100644
+--- a/drivers/gpu/drm/xe/xe_vm.c
++++ b/drivers/gpu/drm/xe/xe_vm.c
+@@ -1792,7 +1792,13 @@ struct xe_vm *xe_vm_create(struct xe_device *xe, u32 flags, struct xe_file *xef)
+ 		down_write(&xe->usm.lock);
+ 		err = xa_alloc_cyclic(&xe->usm.asid_to_vm, &asid, vm,
+ 				      XA_LIMIT(1, XE_MAX_ASID - 1),
+-				      &xe->usm.next_asid, GFP_NOWAIT);
++				      &xe->usm.next_asid,
++				      /*
++				       * Stela's slab never grows a cache for
++				       * GFP_NOWAIT; its allocator reclaims
++				       * nothing that could take usm.lock.
++				       */
++				      IS_ENABLED(CONFIG_STELA) ? GFP_KERNEL : GFP_NOWAIT);
+ 		up_write(&xe->usm.lock);
+ 		if (err < 0)
+ 			goto err_close;

@@ -287,6 +287,8 @@ pub(super) struct Client {
     held: [VecDeque<Held>; 16],
     /// TIDs with an added or requested queue.
     requested: u16,
+    /// TIDs whose queue takes frames.
+    flowing: u16,
     session: Session,
     /// A management exchange's frame awaits its TX response.
     exchange: bool,
@@ -320,6 +322,8 @@ pub(super) struct Client {
     /// The way down finished: the keeper retires the peer.
     left: bool,
     reported: Vec<&'static str>,
+    /// The channel lines [`Client::note_channels`] gave, each once a boot.
+    noted_channels: Vec<String>,
     /// When the rules' last change comes to bear on the links.
     grace_ends: Option<u64>,
     bluetooth: coexistence::Bluetooth,
@@ -347,6 +351,7 @@ impl Client {
             fifos: None,
             held: core::array::from_fn(|_| VecDeque::new()),
             requested: 1 << MANAGEMENT_TID,
+            flowing: 0,
             session: Session::Off,
             exchange: false,
             admitted: None,
@@ -370,8 +375,38 @@ impl Client {
             leaving: false,
             left: false,
             reported: Vec::new(),
+            noted_channels: Vec::new(),
             grace_ends: None,
             bluetooth: coexistence::Bluetooth::default(),
+        }
+    }
+
+    /// Name, once a scan stage starts, the channels the card's answer gives
+    /// on each band and that answer; and, when it gives none, that the scans
+    /// listen on the world channels instead.
+    pub(super) fn note_channels(&mut self, answer: Option<String>, world: bool) {
+        let count = |band| {
+            self.channels
+                .iter()
+                .filter(|(channel, _)| channel.band == band)
+                .count()
+        };
+        let mut line = format!(
+            "iwlwifi: scan channels 2.4/5/6 GHz={}/{}/{} ({})",
+            count(Band::Ghz2),
+            count(Band::Ghz5),
+            count(Band::Ghz6),
+            answer.as_deref().unwrap_or("no country step"),
+        );
+        if world {
+            line.push_str(
+                "; no channel allowed by the card's answer: scanning world channels passively \
+                 (2.4 GHz 1-11, 5 GHz 36-48)",
+            );
+        }
+        if !self.noted_channels.contains(&line) {
+            self.noted_channels.push(line.clone());
+            self.events.push_back(keeper::Event::Notice(line));
         }
     }
 
@@ -406,6 +441,17 @@ impl Client {
         self.leaving = false;
     }
 
+    /// Whether `ethernet` waits for the next service, as a frame behind
+    /// `ieee80211_stop_queue` does: its TID's queue takes frames, but holds
+    /// [`MAX_HELD`] before it. A TID without a queue yet drops its oldest.
+    fn backed_up(&self, ethernet: &[u8]) -> bool {
+        let Some(context) = &self.context else {
+            return false;
+        };
+        let tid = data::data_tid(context, None, None, ethernet).unwrap_or(MANAGEMENT_TID);
+        self.flowing & 1 << tid != 0 && self.held[usize::from(tid)].len() >= MAX_HELD
+    }
+
     fn reset(&mut self) {
         self.steps.clear();
         self.outbox.clear();
@@ -414,6 +460,7 @@ impl Client {
         self.amsdu = (0, 0);
         self.held.iter_mut().for_each(VecDeque::clear);
         self.requested = 1 << MANAGEMENT_TID;
+        self.flowing = 0;
         self.session = Session::Off;
         self.exchange = false;
         self.admitted = None;
@@ -1567,6 +1614,7 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
             if !queue.has_queue(tid) {
                 continue;
             }
+            self.client.flowing |= 1 << tid;
             while self.client.waiting.is_none() && queue.space(tid) != 0 {
                 let Some(held) = self.client.held[usize::from(tid)].pop_front() else {
                     break;
@@ -1768,6 +1816,36 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
         Ok(identity)
     }
 
+    /// `iwl_mvm_mld_vif_cfg_changed_station` once the association is over: the
+    /// MAC is no longer associated and the smart FIFO is off, both before the
+    /// AP's station goes. Firmware 77 of an AX201 asserts (0x20002b00) at the
+    /// next power command of a MAC left associated without its station.
+    fn disassociation(&self, queue: &mut Queue<Q, B>) -> Vec<(command::Id, Vec<u8>)> {
+        let Some(context) = &self.client.context else {
+            return Vec::new();
+        };
+        let firmware = queue.firmware();
+        let negotiated = context.negotiated();
+        let mac = MacState {
+            address: self.address,
+            he: negotiated.he.is_some(),
+            eht: negotiated.eht.is_some(),
+            aid: None,
+            high_priority: false,
+            emlsr: None,
+            protected_twt: protected_twt(firmware, context),
+        };
+        let version = version_of(firmware, commands::MAC_CONFIG);
+        let mut steps = alloc::vec![(commands::MAC_CONFIG, commands::mac_config(version, mac))];
+        if !firmware.supports_api(SMART_FIFO_OFFLOAD) {
+            steps.push((
+                commands::SMART_FIFO,
+                crate::wifi::intel::radio::smart_fifo_off(),
+            ));
+        }
+        steps
+    }
+
     /// The chain's way down, once its last commands finished.
     #[expect(
         clippy::result_large_err,
@@ -1845,7 +1923,10 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
             self.run_steps(queue)?;
             return Ok(false);
         }
-        queue.begin_remove_station().map_err(Error::Queue)?;
+        let disassociation = self.disassociation(queue);
+        queue
+            .begin_remove_station(disassociation)
+            .map_err(Error::Queue)?;
         Ok(true)
     }
 
@@ -2191,6 +2272,9 @@ impl<Q: BootIo, B: BiosIo> Link for Wifi<Q, B> {
     fn transmit(&mut self, frame: &[u8]) -> Result<(), LinkError> {
         if !self.client.port_open {
             return Err(LinkError::NoCarrier);
+        }
+        if self.client.backed_up(frame) {
+            return Err(LinkError::Busy);
         }
         self.send(frame, TxClass::Data)
             .map_err(|error| match error {

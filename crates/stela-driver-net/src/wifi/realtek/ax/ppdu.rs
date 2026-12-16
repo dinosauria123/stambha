@@ -27,6 +27,7 @@
 //! DMA, no queueing of frames and no channel tag: pairing and delivery
 //! belong to the scan receiver.
 use super::rx::RxDesc;
+use super::variant::Variant;
 
 /// `RTW89_MAX_PPDU_CNT` (`core.h:843`).
 pub const MAX_PPDU_CNT: u8 = 8;
@@ -54,6 +55,16 @@ const MAC_INFO_SIZE: usize = 8;
 const MAC_INFO_USR_SIZE: usize = 4;
 const MAC_RX_CNT_SIZE: usize = 96;
 const PPDU_MAX_USR: usize = 8;
+/// The RTL8852BE's `ppdu_max_usr` (rtw8852b.c:1022).
+const PPDU_MAX_USR_8852B: usize = 4;
+/// `RTW89_PHYSTS_IE00_CMN_CCK` (`phy.h:236`), `RTW89_PHY_STS_IE00_W0_RPL`
+/// and `RTW89_PHY_STS_IE01_W0_RSSI_AVG_FD` (`txrx.h:601`, `:630`), and
+/// `RTW89_HW_RATE_OFDM6` (`core.h:349`).
+const IE00_CMN_CCK: u8 = 0;
+const IE00_W0_RPL_SHIFT: u32 = 7;
+const IE00_W0_RPL: u32 = 0x1FF;
+const IE01_W0_RSSI_AVG_FD_SHIFT: u32 = 8;
+const HW_RATE_OFDM6: u8 = 4;
 /// `RTW89_RXINFO_W0_USR_NUM`, `_RX_CNT_VLD` and `RTW89_RXINFO_W1_PLCP_LEN`
 /// (`txrx.h:448-458`).
 const RXINFO_W0_USR_NUM: u32 = 0xF;
@@ -131,11 +142,11 @@ fn le32(b: &[u8], at: usize) -> Option<u32> {
 /// `rtw89_core_rx_process_mac_ppdu` returns `-EINVAL`. Linux reads w0 and
 /// w1 without a length check, but any payload shorter than 8 bytes puts the
 /// status past the end, so refusing it changes nothing.
-fn mac_info_end(payload: &[u8]) -> Option<usize> {
+fn mac_info_end(payload: &[u8], max_usr: usize) -> Option<usize> {
     let w0 = le32(payload, 0)?;
     let w1 = le32(payload, 4)?;
     let usr_num = (w0 & RXINFO_W0_USR_NUM) as usize;
-    if usr_num > PPDU_MAX_USR {
+    if usr_num > max_usr {
         return None;
     }
     let mut at = MAC_INFO_SIZE + usr_num * MAC_INFO_USR_SIZE;
@@ -157,8 +168,19 @@ fn mac_info_end(payload: &[u8]) -> Option<usize> {
 /// header included). Returns whether it completed; IE01 sets `chan_idx` on
 /// the way. Every IE length is a multiple of 8 and so is `sts.len()`, so the
 /// header read at `pos < end` always has 4 bytes; a short read fails all
-/// the same.
-fn walk(sts: &[u8], hdr_2_en: bool, to_self: bool, chan_idx: &mut u8) -> bool {
+/// the same. With `rpl` (the RTL8852BE's walk) the IEs
+/// `rtw89_core_process_phy_status_ie` accepts (A1-matched, or IE01) also
+/// set `rpl.avg` as `rtw89_core_parse_phy_status_ie00` and `_ie01` do
+/// (`core.c:2124-2172`): an IE00's `RPL` `[15:7]` halved, an IE01's
+/// `RSSI_AVG_FD` `[15:8]` when `rpl.rate` is OFDM6 or above and the status
+/// is A1-matched (`txrx.h:601`, `:630`).
+fn walk(
+    sts: &[u8],
+    hdr_2_en: bool,
+    to_self: bool,
+    chan_idx: &mut u8,
+    mut rpl: Option<&mut Rpl>,
+) -> bool {
     let end = sts.len();
     let mut pos = PHY_STS_HDR_LEN;
     if hdr_2_en {
@@ -188,6 +210,13 @@ fn walk(sts: &[u8], hdr_2_en: bool, to_self: bool, chan_idx: &mut u8) -> bool {
         } else if ie == IE09_FTR_0 && to_self {
             ie09 = true;
         }
+        if let Some(rpl) = rpl.as_deref_mut() {
+            if ie == IE00_CMN_CCK && to_self {
+                rpl.avg = (((w0 >> IE00_W0_RPL_SHIFT) & IE00_W0_RPL) >> 1) as u8;
+            } else if ie == IE01_CMN_OFDM && to_self && rpl.rate >= u16::from(HW_RATE_OFDM6) {
+                rpl.avg = (w0 >> IE01_W0_RSSI_AVG_FD_SHIFT) as u8;
+            }
+        }
     }
     true
 }
@@ -197,9 +226,29 @@ fn walk(sts: &[u8], hdr_2_en: bool, to_self: bool, chan_idx: &mut u8) -> bool {
 /// follows in Linux whatever the outcome (`core.c:4083-4085`) is the
 /// caller's.
 pub fn parse(desc: &RxDesc, payload: &[u8]) -> PhyPpdu {
+    parse_with(desc, payload, PPDU_MAX_USR, false)
+}
+
+/// [`parse`] for `variant`'s chip: the RTL8852CE's unchanged. The
+/// RTL8852BE's `ppdu_max_usr` is 4 (rtw8852b.c:1022), and its
+/// `convert_rpl_to_rssi` (`__rtw8852bx_convert_rpl_to_rssi`,
+/// rtw8852b_common.c:1985-1996, called once the walk completed,
+/// `core.c:2353`) adds `rpl_avg - rssi_avg` (in `u8`, wrapping) to both
+/// paths' RSSI and makes `rpl_avg` the average, where `rpl_avg` is the
+/// walk's IE00 or IE01 value or else 0 (the `phy_ppdu` is zeroed,
+/// `core.c:4062-4070`). `rtw8852bx_query_ppdu` then reads them as the
+/// RTL8852CE's does.
+pub fn parse_variant(desc: &RxDesc, payload: &[u8], variant: Variant) -> PhyPpdu {
+    match variant {
+        Variant::Rtl8852C => parse(desc, payload),
+        Variant::Rtl8852B => parse_with(desc, payload, PPDU_MAX_USR_8852B, true),
+    }
+}
+
+fn parse_with(desc: &RxDesc, payload: &[u8], max_usr: usize, convert: bool) -> PhyPpdu {
     let mut ppdu = PhyPpdu::default();
     let start = if desc.mac_info_valid {
-        match mac_info_end(payload) {
+        match mac_info_end(payload, max_usr) {
             Some(at) => at,
             None => return ppdu,
         }
@@ -225,9 +274,29 @@ pub fn parse(desc: &RxDesc, payload: &[u8]) -> PhyPpdu {
     // (`core.c:2318-2320`).
     if w0 & HDR_W0_IE_MAP >= CCK_PKT {
         let hdr_2_en = w0 & HDR_W0_HDR_2_EN != 0;
-        ppdu.valid = walk(sts, hdr_2_en, desc.a1_match, &mut ppdu.chan_idx);
+        if convert {
+            let mut rpl = Rpl {
+                avg: 0,
+                rate: desc.data_rate,
+            };
+            let to_self = desc.a1_match;
+            ppdu.valid = walk(sts, hdr_2_en, to_self, &mut ppdu.chan_idx, Some(&mut rpl));
+            if ppdu.valid {
+                let delta = rpl.avg.wrapping_sub(ppdu.rssi_avg);
+                ppdu.rssi = ppdu.rssi.map(|r| r.wrapping_add(delta));
+                ppdu.rssi_avg = rpl.avg;
+            }
+        } else {
+            ppdu.valid = walk(sts, hdr_2_en, desc.a1_match, &mut ppdu.chan_idx, None);
+        }
     }
     ppdu
+}
+
+/// The RTL8852BE walk's `phy_ppdu->rpl_avg` and the `rate` it is read under.
+struct Rpl {
+    avg: u8,
+    rate: u16,
 }
 
 fn key(desc: &RxDesc, rx_status: bool) -> RateKey {

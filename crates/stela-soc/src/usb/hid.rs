@@ -48,8 +48,18 @@
 use super::{BusPeer, Function, Reply, Token, control::Stall};
 use crate::Result;
 use alloc::{collections::VecDeque, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 use stela_contracts::refuse;
 use stela_drivers::input::{Input, POINTER_MAX};
+
+/// Whether the guest has yet to read a press or a release of the pointer.
+static BUTTONS: AtomicBool = AtomicBool::new(false);
+
+/// Whether the guest has yet to read a press or a release given its
+/// absolute pointer, for `dcp::host_cursor`'s clicks.
+pub fn buttons_waiting() -> bool {
+    BUTTONS.load(Ordering::Relaxed)
+}
 
 const EP0_PACKET: usize = 64;
 const KEYBOARD_ENDPOINT: u8 = 0x81;
@@ -325,6 +335,8 @@ pub struct Peripheral {
     /// The pointer's newest report is a move, which a later move may stand
     /// for while it is queued.
     pointer_moving: bool,
+    /// The pointer buttons of the last report the guest read.
+    buttons_read: u8,
     mouse_buttons: u8,
 }
 
@@ -354,6 +366,7 @@ impl Peripheral {
             x: 0,
             y: 0,
             pointer_moving: false,
+            buttons_read: 0,
             mouse_buttons: 0,
         }
     }
@@ -442,6 +455,7 @@ impl Peripheral {
                 self.pointer_moving = false;
                 let report = self.pointer_report(0, 0).to_vec();
                 self.queue(POINTER, report);
+                self.note_buttons();
             }
             Input::Wheel(detents) => {
                 if detents == i8::MIN {
@@ -518,6 +532,16 @@ impl Peripheral {
         if self.configuration != 0 {
             self.interfaces[interface].push(report);
         }
+    }
+
+    /// Whether a queued pointer report changes the buttons the guest read.
+    fn buttons_wait(&self) -> bool {
+        let mut queue = self.interfaces[POINTER].queue.iter();
+        queue.any(|report| report[0] != self.buttons_read)
+    }
+
+    fn note_buttons(&self) {
+        BUTTONS.store(self.buttons_wait(), Ordering::Relaxed);
     }
 
     fn keyboard_report(&self) -> [u8; KEYBOARD_REPORT] {
@@ -762,6 +786,10 @@ impl Peripheral {
         let Some(report) = self.interfaces[n].queue.pop_front() else {
             return Reply::Nak;
         };
+        if n == POINTER {
+            self.buttons_read = report[0];
+            self.note_buttons();
+        }
         let report = self.report(n, report);
         let length = report.len().min(buffer.len());
         buffer[..length].copy_from_slice(&report[..length]);
@@ -792,6 +820,7 @@ impl BusPeer for Peripheral {
         self.configuration = 0;
         self.control = Control::Idle;
         self.interfaces = interfaces();
+        self.note_buttons();
         Ok(())
     }
 

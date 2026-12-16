@@ -35,9 +35,14 @@ pub struct Kernel {
     /// the claim's reset (nouveau's GPUs, Intel's discrete GPUs), the
     /// driver's probe where the function has no function-local reset
     /// (amdgpu, `amdgpu_device_need_reset_on_init`), or the driver's probe
-    /// alone, whatever reset the function offers (Intel's integrated GPU,
-    /// which i915 and xe take as firmware left it, as on Linux).
+    /// alone, whatever reset the function offers (Intel's integrated GPU and
+    /// AMD's Picasso, which their drivers take as firmware left them, as on
+    /// Linux).
     pub takeover: fn(&Adapter) -> crate::cold::Takeover,
+    /// Whether the firmware's picture on the adapter, kept, shows the frames
+    /// of a discrete GPU beside it better than this driver does
+    /// ([`crate::selection::Driven::keeps_picture`]).
+    pub keeps_picture: fn(&Adapter) -> bool,
     /// The address bits of the DMA mask the driver sets on this device; a
     /// mapping past it is refused, not truncated.
     pub dma_bits: fn(&Adapter) -> u8,
@@ -265,6 +270,7 @@ pub static NVIDIA: GpuStack = GpuStack {
         // nouveau maps BAR1 a buffer at a time (`nouveau_ttm_io_mem_reserve`).
         aperture: None,
         takeover: |_| crate::cold::Takeover::Claim,
+        keeps_picture: |_| false,
         // The Turing-and-later MMUs' `dma_bits` (`nvkm/subdev/mmu/tu102.c`
         // 47, `gh100.c` 52), which `nvkm_device_pci_new` sets as the mask.
         dma_bits: |_| 47,
@@ -304,7 +310,8 @@ pub static AMD: GpuStack = GpuStack {
         registers: crate::amdgpu::registers,
         // `amdgpu_ttm_init`: `ioremap_wc(aper_base, visible_vram_size)`, BAR 0.
         aperture: Some(0),
-        takeover: |_| crate::cold::Takeover::DriverWithoutFunctionReset,
+        takeover: crate::amdgpu::takeover,
+        keeps_picture: crate::amdgpu::keeps_picture,
         // The mask the device's memory controller block sets
         // (`gmc_v*_0.c`), or the narrowest of those IP discovery chooses.
         dma_bits: crate::amdgpu::dma_bits,
@@ -376,6 +383,7 @@ pub static INTEL: GpuStack = GpuStack {
         // `xe_vram.c`: `devm_ioremap_wc(io_start, io_size)` of LMEMBAR, BAR 2.
         aperture: Some(2),
         takeover: crate::xe::takeover,
+        keeps_picture: |_| false,
         // The platform's `dma_mask_size` (`xe_pci.c`), which
         // `xe_set_dma_info` sets as the mask.
         dma_bits: crate::xe::dma_bits,
@@ -451,6 +459,7 @@ pub static INTEL_I915: GpuStack = GpuStack {
         // CONFIG_HAVE_ATOMIC_IOMAP.
         aperture: Some(2),
         takeover: crate::i915::takeover,
+        keeps_picture: |_| false,
         // The platform's `dma_mask_size` (`i915_pci.c`), which
         // `i915_set_dma_info` sets as the mask.
         dma_bits: crate::i915::dma_bits,
@@ -1119,7 +1128,7 @@ mod tests {
         // GPUs are reset by the claim.
         use crate::cold::{Reset, Takeover, plan};
         let flr = Some(crate::bus::pci::ResetMethod::FunctionLevel);
-        for device in [0x13c0, 0x1636, 0x744c] {
+        for device in [0x13c0, 0x15dd, 0x1636, 0x744c] {
             let gpu = Adapter {
                 device,
                 ..adapter(0x1002)
@@ -1135,6 +1144,20 @@ mod tests {
             );
         }
         assert_eq!((NVIDIA.kernel.takeover)(&adapter(0x10de)), Takeover::Claim);
+        // Picasso (Ryzen 5 3400G, Ryzen 7 3750H) offers FLR, and its PSP
+        // loads no firmware after one: the claim gives it none.
+        let picasso = Adapter {
+            device: 0x15d8,
+            ..adapter(0x1002)
+        };
+        let takeover = (AMD.kernel.takeover)(&picasso);
+        assert_eq!(takeover, Takeover::Driver);
+        for (bus, translated) in [(false, false), (true, true)] {
+            assert_eq!(
+                plan(flr, takeover, bus, translated),
+                Ok(Some(Reset::Driver))
+            );
+        }
     }
 
     /// Intel's integrated GPU, at 00:02.0, is never reset by the claim,

@@ -5,6 +5,7 @@
 #include <linux/delay.h>
 #include <linux/hrtimer.h>
 #include <linux/jiffies.h>
+#include <linux/processor.h>
 #include <linux/sched.h>
 #include <linux/timekeeping.h>
 #include <linux/timer.h>
@@ -204,4 +205,10 @@ void stela_linux_timer_test_spinner(void)
 	while (time_before_eq(jiffies, end))
 		(void)ktime_get();
 	assert(time_after(jiffies, start + HZ / 10) && !irqs_disabled());
+	/* And through cpu_relax() alone, as i2c-algo-bit's sclhi() waits on a
+	 * clock wire that never rises. */
+	end = jiffies + HZ / 20;
+	while (time_before_eq(jiffies, end))
+		cpu_relax();
+	assert(time_after(jiffies, start + 3 * HZ / 20) && !irqs_disabled());
 }

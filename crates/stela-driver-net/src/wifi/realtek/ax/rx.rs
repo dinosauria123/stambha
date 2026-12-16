@@ -15,6 +15,7 @@
 //! read. Only FS && LS single-segment buffers are framed. It reads no
 //! register and grants no DMA.
 use super::io::AxError;
+use super::variant::Variant;
 
 const RXBD_FS: u32 = 1 << 15;
 const RXBD_LS: u32 = 1 << 14;
@@ -86,6 +87,14 @@ fn le32(b: &[u8], at: usize) -> Option<u32> {
 /// Parse one RXQ buffer: offset = 4 + 16|32 + drv_info * 8, payload =
 /// `WRITE_SIZE - offset` bytes, capped at `RPKT_LEN`.
 pub fn parse(buffer: &[u8]) -> Result<RxBuffer<'_>, AxError> {
+    parse_variant(buffer, Variant::Rtl8852C)
+}
+
+/// [`parse`] for `variant`'s chip. Both run `rtw89_core_query_rxdesc`
+/// (rtw8852b.c:887, rtw8852c.c:3102), which differs only in `BW`: every
+/// chip but the RTL8852C reads `AX_RXD_BW_MASK`, d1 `[31:30]`
+/// (`core.c:4122-4125`, `txrx.h:366-367`).
+pub fn parse_variant(buffer: &[u8], variant: Variant) -> Result<RxBuffer<'_>, AxError> {
     let info = le32(buffer, 0).ok_or(TOO_SHORT)?;
     if info & RXBD_FS == 0 || info & RXBD_LS == 0 {
         return Ok(RxBuffer::Segment);
@@ -116,7 +125,10 @@ pub fn parse(buffer: &[u8]) -> Result<RxBuffer<'_>, AxError> {
         ppdu_cnt: ((d1 >> 4) & 0x7) as u8,
         data_rate: ((d1 >> 16) & 0x1FF) as u16,
         gi_ltf: ((d1 >> 25) & 0x7) as u8,
-        bw: (d1 >> 29) as u8,
+        bw: match variant {
+            Variant::Rtl8852C => (d1 >> 29) as u8,
+            Variant::Rtl8852B => (d1 >> 30) as u8,
+        },
         free_run: d2,
         a1_match: d3 & 1 != 0,
         sw_dec: d3 & (1 << 1) != 0,

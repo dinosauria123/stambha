@@ -251,10 +251,12 @@ impl Service {
             output::arguments(format_args!("POWER native shutdown: {mode:?}\n"));
             match mode {
                 Shutdown::Forced => {
+                    super::update::guest_stopped();
                     self.stop();
                     self.power.power_off();
                 }
                 Shutdown::Restart => {
+                    super::update::guest_stopped();
                     self.stop();
                     self.power.restart();
                 }

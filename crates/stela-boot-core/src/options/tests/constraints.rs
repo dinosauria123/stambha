@@ -8,13 +8,6 @@ fn complete_records_report_the_named_constraint() {
         preboot: Some(target.clone()),
         ..System::default()
     };
-    let install = System {
-        bundle: true,
-        storage: Some(target.clone()),
-        nor: Some(target.clone()),
-        install: Some(String::from("install.json")),
-        ..System::default()
-    };
     let examples = [
         (
             System {
@@ -62,14 +55,6 @@ fn complete_records_report_the_named_constraint() {
             System {
                 development_restore: true,
                 ..System::default()
-            },
-            Constraint::DevelopmentRestore,
-        ),
-        (
-            System {
-                development_restore: true,
-                update_restore: true,
-                ..install.clone()
             },
             Constraint::DevelopmentRestore,
         ),
@@ -152,4 +137,20 @@ fn first_failed_constraint_and_resolution_phase_remain_ordered() {
             "{line}"
         );
     }
+}
+
+#[test]
+fn an_update_restore_may_keep_the_development_board() {
+    let target: Target = DISK.parse().unwrap();
+    let mut options = System {
+        bundle: true,
+        storage: Some(target.clone()),
+        nor: Some(target),
+        install: Some(String::from("install.json")),
+        update_restore: true,
+        ..System::default()
+    };
+    assert_eq!(options.check(), Ok(()));
+    options.development_restore = true;
+    assert_eq!(options.check(), Ok(()));
 }

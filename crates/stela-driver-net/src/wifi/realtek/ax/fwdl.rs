@@ -24,8 +24,17 @@
 //! `R_AX_WCPU_FW_CTRL`, kept in the error), any H2C after the download, or
 //! anything past the firmware's own ready status: no C2H, scan or radio
 //! state.
-use super::io::{AxError, AxIo, Polled, clear32, field16, poll_sample_atomic, set32};
+use super::io::{AxError, AxIo, Polled, clear32, field16, field32, poll_sample_atomic, set32};
+
+/// `R_AX_SEC_CTRL` and its IDMEM size field, which `rtw89_mac_enable_cpu_ax`
+/// sets to 2 on the RTL8852B family (`reg.h:354-355`, `mac.c:4190-4192`).
+const R_AX_SEC_CTRL: u32 = 0x0C00;
+const B_AX_SEC_IDMEM_SIZE_CONFIG_MASK: u32 = 0x0003_0000;
+const SEC_IDMEM_SIZE_885XB: u32 = 0x2;
+/// `B_AX_APB_WRAP_EN` of `R_AX_PLATFORM_ENABLE` (`reg.h:145`).
+const B_AX_APB_WRAP_EN: u32 = 1 << 2;
 use super::pci::{Ch12, FWCMD_SLOT_BYTES};
+use super::variant::Variant;
 use crate::wifi::realtek::firmware::{AxImage, AxSection};
 use alloc::vec::Vec;
 
@@ -117,12 +126,61 @@ pub(super) fn descriptor(pkt_size: usize, rx_type: u32) -> [u8; TXDESC_BYTES] {
     d
 }
 
+/// The RTL8852BE's FWCMD descriptor, `h2c_desc_size` =
+/// `sizeof(struct rtw89_txwd_body)` (`rtw8852b.c:1057`, `core.h:1095`):
+/// `rtw89_core_fill_txdesc` with `rtw89_core_tx_update_h2c_info`'s
+/// `ch_dma = RTW89_DMA_H2C` and no WD info. Body dword0 carries the channel
+/// [19:16] and `FW_DL` [20], dword2 `TXPKT_SIZE` [13:0] (`txrx.h:72-92`).
+const TXWD_BODY_BYTES: usize = 24;
+const TXWD_BODY0_FW_DL: u32 = 1 << 20;
+const TXWD_BODY0_CHANNEL_DMA_SHIFT: u32 = 16;
+const TXWD_BODY2_TXPKT_SIZE: u32 = 0x3FFF;
+/// `RTW89_DMA_H2C`.
+const DMA_H2C: u32 = 12;
+const _: () = assert!(TXWD_BODY_BYTES + CHUNK <= FWCMD_SLOT_BYTES);
+
+/// The length of the FWCMD descriptor [`descriptor_for`] gives `variant`:
+/// 16 bytes for the RTL8852CE, 24 for the RTL8852BE.
+pub(super) const fn descriptor_len(variant: Variant) -> usize {
+    match variant {
+        Variant::Rtl8852C => TXDESC_BYTES,
+        Variant::Rtl8852B => TXWD_BODY_BYTES,
+    }
+}
+
+/// The FWCMD descriptor `variant` puts before a CH12 packet of `pkt_size`
+/// bytes: [`descriptor`] for the RTL8852CE, the 24-byte TXWD body for the
+/// RTL8852BE.
+pub(super) fn descriptor_for(variant: Variant, pkt_size: usize, rx_type: u32) -> Vec<u8> {
+    match variant {
+        Variant::Rtl8852C => descriptor(pkt_size, rx_type).to_vec(),
+        Variant::Rtl8852B => {
+            let fw_dl = if rx_type == RX_TYPE_FWDL {
+                TXWD_BODY0_FW_DL
+            } else {
+                0
+            };
+            let dword0 = DMA_H2C << TXWD_BODY0_CHANNEL_DMA_SHIFT | fw_dl;
+            let dword2 = pkt_size as u32 & TXWD_BODY2_TXPKT_SIZE;
+            let mut d = alloc::vec![0; TXWD_BODY_BYTES];
+            d[..4].copy_from_slice(&dword0.to_le_bytes());
+            d[8..12].copy_from_slice(&dword2.to_le_bytes());
+            d
+        }
+    }
+}
+
 /// The CH12 packet of `__rtw89_fw_download_hdr` for a v0 image: the FWCMD
 /// descriptor (type H2C), the FWCMD header of `rtw89_h2c_pkt_set_hdr_fwdl`
 /// (MAC / FWDL / FWHDR_DL, H2C sequence `seq`, total length = header +
 /// 8), then the image header without its dynamic part and with W7`[15:0]` =
 /// 2020 (`__rtw89_fw_download_tweak_hdr_v0`).
 pub fn header_packet(image: &AxImage<'_>, seq: u8) -> Vec<u8> {
+    header_packet_for(Variant::Rtl8852C, image, seq)
+}
+
+/// [`header_packet`] behind `variant`'s FWCMD descriptor.
+pub fn header_packet_for(variant: Variant, image: &AxImage<'_>, seq: u8) -> Vec<u8> {
     let header = image.header_packet();
     let len = FWCMD_HDR_BYTES + header.len();
     let hdr0 = H2C_CAT_MAC
@@ -131,8 +189,8 @@ pub fn header_packet(image: &AxImage<'_>, seq: u8) -> Vec<u8> {
         | FWCMD_TYPE_H2C << 16
         | u32::from(seq) << 24;
     let hdr1 = len as u32 & H2C_HDR_TOTAL_LEN;
-    let mut packet = Vec::with_capacity(TXDESC_BYTES + len);
-    packet.extend_from_slice(&descriptor(len, RX_TYPE_H2C));
+    let mut packet = Vec::with_capacity(TXWD_BODY_BYTES + len);
+    packet.extend_from_slice(&descriptor_for(variant, len, RX_TYPE_H2C));
     packet.extend_from_slice(&hdr0.to_le_bytes());
     packet.extend_from_slice(&hdr1.to_le_bytes());
     packet.extend_from_slice(&header);
@@ -143,9 +201,17 @@ pub fn header_packet(image: &AxImage<'_>, seq: u8) -> Vec<u8> {
 /// of at most `CHUNK` bytes in order, each behind a FWCMD descriptor of
 /// type FWDL and no FWCMD header. An empty section sends nothing.
 pub fn chunk_packets<'a>(section: &AxSection<'a>) -> impl Iterator<Item = Vec<u8>> + use<'a> {
-    section.bytes.chunks(CHUNK).map(|chunk| {
-        let mut packet = Vec::with_capacity(TXDESC_BYTES + chunk.len());
-        packet.extend_from_slice(&descriptor(chunk.len(), RX_TYPE_FWDL));
+    chunk_packets_for(Variant::Rtl8852C, section)
+}
+
+/// [`chunk_packets`] behind `variant`'s FWCMD descriptor.
+pub fn chunk_packets_for<'a>(
+    variant: Variant,
+    section: &AxSection<'a>,
+) -> impl Iterator<Item = Vec<u8>> + use<'a> {
+    section.bytes.chunks(CHUNK).map(move |chunk| {
+        let mut packet = Vec::with_capacity(TXWD_BODY_BYTES + chunk.len());
+        packet.extend_from_slice(&descriptor_for(variant, chunk.len(), RX_TYPE_FWDL));
         packet.extend_from_slice(chunk);
         packet
     })
@@ -172,18 +238,34 @@ pub unsafe fn download<I: AxIo + ?Sized>(
     ch12: &mut Ch12<'_>,
     image: &AxImage<'_>,
 ) -> Result<(), AxError> {
+    // SAFETY: the caller's contract, forwarded unchanged.
+    unsafe { download_variant(io, ch12, image, Variant::Rtl8852C) }
+}
+
+/// [`download`] for `variant`: the RTL8852BE's packets carry its TXWD body,
+/// its watchdog is stopped by the APB wrapper and its IDMEM size is set
+/// before the WCPU starts (`rtw89_is_rtl885xb` in `mac.c:4131`, `:4190`).
+///
+/// # Safety
+/// [`download`]'s contract.
+pub unsafe fn download_variant<I: AxIo + ?Sized>(
+    io: &mut I,
+    ch12: &mut Ch12<'_>,
+    image: &AxImage<'_>,
+    variant: Variant,
+) -> Result<(), AxError> {
     // rtw89_fw_hdr_parser ran when the image was parsed; take its sections
     // before touching the chip.
     let sections = image
         .sections()
         .map_err(|_| AxError::Firmware("image sections unreadable"))?;
-    let header = header_packet(image, H2C_SEQ_AT_DOWNLOAD);
+    let header = header_packet_for(variant, image, H2C_SEQ_AT_DOWNLOAD);
     if header.len() > FWCMD_SLOT_BYTES {
         return Err(AxError::Firmware("header packet longer than a CH12 slot"));
     }
 
-    disable_cpu(io)?;
-    enable_cpu(io)?;
+    disable_cpu(io, variant)?;
+    enable_cpu(io, variant)?;
     // rtw89_fw_download_suit: rtw89_fwdl_secure_idmem_share_mode_ax returns
     // at once with secure boot off; the RTL8922A malloc write is not ours.
     path_ready(io, B_AX_H2C_PATH_RDY)?;
@@ -195,7 +277,7 @@ pub unsafe fn download<I: AxIo + ?Sized>(
     io.write32(R_AX_HALT_C2H_CTRL, 0)?;
     // rtw89_fw_download_main; an AX chip skips the per-suit ready check.
     for section in &sections {
-        for packet in chunk_packets(section) {
+        for packet in chunk_packets_for(variant, section) {
             // SAFETY: the caller's `Ch12::submit` contract, forwarded.
             unsafe { ch12.submit(io, &packet) }?;
         }
@@ -206,7 +288,7 @@ pub unsafe fn download<I: AxIo + ?Sized>(
 }
 
 /// `rtw89_mac_disable_cpu_ax` (`mac.c:4146`).
-fn disable_cpu<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
+fn disable_cpu<I: AxIo + ?Sized>(io: &mut I, variant: Variant) -> Result<(), AxError> {
     clear32(io, R_AX_PLATFORM_ENABLE, B_AX_WCPU_EN)?;
     clear32(
         io,
@@ -214,14 +296,19 @@ fn disable_cpu<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
         B_AX_WCPU_FWDL_EN | u32::from(B_AX_H2C_PATH_RDY | B_AX_FWDL_PATH_RDY),
     )?;
     clear32(io, R_AX_SYS_CLK_CTRL, B_AX_CPU_CLK_EN)?;
-    // rtw89_disable_fw_watchdog (mac.c:4127), the non-885xB branch.
-    mem_write(io, R_AX_WDT_CTRL, WDT_CTRL_ALL_DIS)?;
-    let status = mem_read(io, R_AX_WDT_STATUS)?;
-    mem_write(
-        io,
-        R_AX_WDT_STATUS,
-        (status | B_AX_FS_WDT_INT) & !B_AX_FS_WDT_INT_MSK,
-    )?;
+    // rtw89_disable_fw_watchdog (mac.c:4127).
+    if variant == Variant::Rtl8852B {
+        clear32(io, R_AX_PLATFORM_ENABLE, B_AX_APB_WRAP_EN)?;
+        set32(io, R_AX_PLATFORM_ENABLE, B_AX_APB_WRAP_EN)?;
+    } else {
+        mem_write(io, R_AX_WDT_CTRL, WDT_CTRL_ALL_DIS)?;
+        let status = mem_read(io, R_AX_WDT_STATUS)?;
+        mem_write(
+            io,
+            R_AX_WDT_STATUS,
+            (status | B_AX_FS_WDT_INT) & !B_AX_FS_WDT_INT_MSK,
+        )?;
+    }
     clear32(io, R_AX_PLATFORM_ENABLE, B_AX_PLATFORM_EN)?;
     set32(io, R_AX_PLATFORM_ENABLE, B_AX_PLATFORM_EN)
 }
@@ -240,7 +327,7 @@ fn mem_read<I: AxIo + ?Sized>(io: &mut I, offset: u32) -> Result<u32, AxError> {
 }
 
 /// `rtw89_mac_enable_cpu_ax(rtwdev, 0, dlfw = true, _)` (`mac.c:4161`).
-fn enable_cpu<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
+fn enable_cpu<I: AxIo + ?Sized>(io: &mut I, variant: Variant) -> Result<(), AxError> {
     if io.read32(R_AX_PLATFORM_ENABLE)? & B_AX_WCPU_EN != 0 {
         // -EFAULT.
         return Err(AxError::Firmware("WCPU already enabled"));
@@ -262,7 +349,14 @@ fn enable_cpu<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
         | (RTW89_FWDL_INITIAL_STATE << B_AX_WCPU_FWDL_STS_MASK.trailing_zeros());
     ctrl |= B_AX_WCPU_FWDL_EN;
     io.write32(R_AX_WCPU_FW_CTRL, ctrl)?;
-    // R_AX_SEC_CTRL idmem size: 885xB only.
+    if variant == Variant::Rtl8852B {
+        field32(
+            io,
+            R_AX_SEC_CTRL,
+            B_AX_SEC_IDMEM_SIZE_CONFIG_MASK,
+            SEC_IDMEM_SIZE_885XB,
+        )?;
+    }
     field16(io, R_AX_BOOT_REASON, B_AX_BOOT_REASON_MASK, 0)?;
     set32(io, R_AX_PLATFORM_ENABLE, B_AX_WCPU_EN)
     // dlfw: no mdelay(5) and ready check here.

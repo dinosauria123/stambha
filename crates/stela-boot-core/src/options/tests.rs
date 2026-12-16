@@ -86,6 +86,36 @@ fn a_laptop_takes_its_features_unless_laptop_off_and_the_option_round_trips() {
 }
 
 #[test]
+fn intel_gpu_driver_takes_auto_i915_or_xe_and_the_option_round_trips() {
+    use crate::intel_driver::Choice;
+    let plain = System::parse("--system").unwrap();
+    assert_eq!(plain.intel_gpu_driver, None);
+    assert_eq!(plain.intel_gpu_driver(), Choice::Auto);
+    assert_eq!(plain.to_string(), "--system");
+    for (text, choice) in [
+        ("--system --intel-gpu-driver auto", Choice::Auto),
+        ("--system --intel-gpu-driver i915", Choice::I915),
+        ("--system --intel-gpu-driver xe", Choice::Xe),
+        ("--system --i915-guc off --intel-gpu-driver xe", Choice::Xe),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert_eq!(options.intel_gpu_driver(), choice);
+        assert_eq!(options.to_string(), text);
+    }
+    for (text, error) in [
+        ("--system --intel-gpu-driver", Error::IntelGpuDriver),
+        ("--system --intel-gpu-driver XE", Error::IntelGpuDriver),
+        ("--system --intel-gpu-driver nouveau", Error::IntelGpuDriver),
+        (
+            "--system --intel-gpu-driver xe --intel-gpu-driver i915",
+            Error::DuplicateIntelGpuDriver,
+        ),
+    ] {
+        assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
 fn i915_guc_takes_auto_off_or_on_and_the_option_round_trips() {
     use crate::intel_guc::Setting;
     let plain = System::parse("--system").unwrap();
@@ -256,7 +286,7 @@ fn the_tlbi_keep_is_off_unless_asked_for_and_its_check_needs_it() {
 #[test]
 fn a_gpu_link_keeps_the_firmwares_aspm_unless_gpu_aspm_turns_it_off() {
     let plain = System::parse("--system").unwrap();
-    assert_eq!(plain.gpu_aspm(), GpuAspm::Firmware);
+    assert_eq!(plain.gpu_aspm(None), GpuAspm::Firmware);
     assert_eq!(plain.gpu_aspm, None);
     assert_eq!(plain.to_string(), "--system");
     for (text, aspm) in [
@@ -265,7 +295,9 @@ fn a_gpu_link_keeps_the_firmwares_aspm_unless_gpu_aspm_turns_it_off() {
         ("--system --acpi-hardware --gpu-aspm off", GpuAspm::Off),
     ] {
         let options = System::parse(text).unwrap();
-        assert_eq!(options.gpu_aspm(), aspm);
+        assert_eq!(options.gpu_aspm(None), aspm);
+        // The line wins on a PC whose links go without it by default.
+        assert_eq!(options.gpu_aspm(Some("a PC")), aspm);
         assert_eq!(options.to_string(), text);
     }
     for (text, error) in [
@@ -277,6 +309,23 @@ fn a_gpu_link_keeps_the_firmwares_aspm_unless_gpu_aspm_turns_it_off() {
         ),
     ] {
         assert_eq!(System::parse(text).err(), Some(error), "{text}");
+    }
+}
+
+#[test]
+fn a_yoga_slim_7_pro_16ach6_turns_its_gpu_links_aspm_off_unasked() {
+    // The table walk keeps each string's NUL.
+    let yoga = GpuAspm::off_by_default(b"LENOVO\0", b"82QQ\0");
+    assert_eq!(yoga, Some("Lenovo Yoga Slim 7 Pro 16ACH6"));
+    let plain = System::parse("--system").unwrap();
+    assert_eq!(plain.gpu_aspm(yoga), GpuAspm::Off);
+    for (vendor, product) in [
+        (&b"LENOVO\0"[..], &b"82QR\0"[..]),
+        (b"LENOVO\0", b"82QQ1\0"),
+        (b"ASUSTeK COMPUTER INC.\0", b"82QQ\0"),
+        (b"LENOVO\0", b"\0"),
+    ] {
+        assert_eq!(GpuAspm::off_by_default(vendor, product), None);
     }
 }
 
@@ -620,6 +669,42 @@ fn chosen_disk_round_trips_and_the_mount_refuses_it_unreplaced() {
     assert!(System::parse_resolved(line).is_err());
     let resolved = line.replace("@disk", DISK);
     assert!(System::parse_resolved(&resolved).is_ok());
+}
+
+/// An iPhone's USB tethering is on for every boot: a line without either
+/// option gets it from the boot's defaults, `--no-iphone-tethering` turns it
+/// off and wins over a hand-written `--iphone-tethering`, and the old option
+/// a stick line may still hold keeps parsing. Each line round-trips as
+/// written, so setup's lines are unchanged.
+#[test]
+fn iphone_tethering_is_on_for_every_boot_unless_turned_off() {
+    let mut plain = round_trip("--system --guest-network");
+    assert!(plain.guest_network && !plain.iphone_tethering && !plain.no_iphone_tethering);
+    assert_eq!(plain.to_string(), "--system --guest-network");
+    plain.apply_feature_defaults();
+    assert!(plain.iphone_tethering, "on by default");
+    let mut bare = round_trip("--system");
+    bare.apply_feature_defaults();
+    assert!(bare.iphone_tethering, "on without --guest-network too");
+    assert!(!System::default().to_string().contains(NO_IPHONE_TETHERING));
+
+    let line = format!("--system --guest-network {NO_IPHONE_TETHERING}");
+    let mut off = round_trip(&line);
+    assert!(off.no_iphone_tethering);
+    assert_eq!(off.to_string(), line);
+    off.apply_feature_defaults();
+    assert!(!off.iphone_tethering, "--no-iphone-tethering turns it off");
+
+    let old = "--system --guest-network --iphone-tethering";
+    let mut kept = round_trip(old);
+    assert!(kept.iphone_tethering);
+    assert_eq!(kept.to_string(), old, "an old stick line still parses");
+    kept.apply_feature_defaults();
+    assert!(kept.iphone_tethering);
+
+    let mut both = round_trip("--system --iphone-tethering --no-iphone-tethering");
+    both.apply_feature_defaults();
+    assert!(!both.iphone_tethering, "--no-iphone-tethering wins");
 }
 
 /// `--medium-read-ahead` takes the install medium's read-ahead in 1 MiB

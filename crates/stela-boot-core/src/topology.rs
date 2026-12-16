@@ -925,7 +925,13 @@ fn bootstrap_index(processors: &[Processor]) -> Result<usize, Refusal> {
 /// Return the original index of every enabled, healthy logical processor,
 /// without renumbering its firmware identity: the BSP, then the first thread
 /// of each other physical core by location, then each core's second thread by
-/// location, and so on. Assignment takes a prefix (`assignment_count`), so a
+/// location, and so on. Among cores of one rank those listed with a second
+/// thread come first: on Intel's hybrid processors only the performance cores have
+/// one, and Meteor Lake numbers its efficiency cores first, so a Core Ultra
+/// 5 125H ran macOS on one performance core and seven efficiency cores with
+/// three performance cores parked (0.6.5). Where every core has as many
+/// threads, or the performance cores come first, the order is by location.
+/// Assignment takes a prefix (`assignment_count`), so a
 /// host with enough physical cores gives every PE a core of its own. No AP is
 /// started and no capability is inferred here.
 pub fn select(processors: &[Processor]) -> Result<Vec<usize>, Refusal> {
@@ -953,7 +959,17 @@ pub fn select(processors: &[Processor]) -> Result<Vec<usize>, Refusal> {
         };
         ranked.push((rank, index, location, order));
     }
-    ranked.sort_by_key(|&(rank, index, location, order)| (index != bsp, rank, location, order));
+    // Every listed thread counts, one left out too: what it says of its core
+    // holds, and the order stays the same once an AP is left out.
+    let threads = |location| {
+        processors
+            .iter()
+            .filter(|processor| processor.location == location)
+            .count()
+    };
+    ranked.sort_by_cached_key(|&(rank, index, location, order)| {
+        (index != bsp, rank, threads(location) < 2, location, order)
+    });
     Ok(ranked.into_iter().map(|(_, index, _, _)| index).collect())
 }
 

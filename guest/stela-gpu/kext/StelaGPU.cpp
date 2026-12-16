@@ -37,6 +37,15 @@ StelaGPU::start(IOService *provider)
 		return false;
 	}
 	thread_deallocate(installer);
+	// Without it the pointer keeps the host's own speed.
+	retain();
+	thread_t watcher;
+	if (kernel_thread_start(&StelaGPU::watchPointer, this, &watcher) == KERN_SUCCESS) {
+		thread_deallocate(watcher);
+	} else {
+		release();
+		IOLog("StelaGPU: cannot watch the pointer settings\n");
+	}
 	return true;
 }
 

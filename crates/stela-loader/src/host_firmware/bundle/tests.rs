@@ -1,12 +1,13 @@
 use super::*;
 
-/// The bundle without the ports: 107 files, 187.8 MiB (upstream's 88 files
+/// The bundle without the ports: 111 files, 189.8 MiB (upstream's 88 files
 /// and 177.0 MiB, the fork's Realtek Bluetooth files, rtw88's RTL8821C
 /// firmware, Intel TLV AX211 ibt-0040-0041 firmware/DDC, and the Intel
 /// Bluetooth firmware of the Wireless-AC 9560 and the AX201, of Meteor
 /// Lake's AX211 and of Arrow Lake's Wi-Fi 7 radio, whose DDCs are the
-/// AX211's but the 9560's and Arrow Lake's, and MT7902's two images).
-const BASE: (usize, usize) = (107, 196_899_040);
+/// AX211's but the 9560's and Arrow Lake's, MT7902's two images and
+/// MT7920's two, and the BCM4350's two).
+const BASE: (usize, usize) = (111, 199_051_676);
 /// What each port adds to the bundle, as files and bytes, and how many of
 /// its recipes hold another's bytes. amdgpu: 349 files, 60.6 MiB; `mec2`
 /// and `mec` of most families and a revision's files that did not change
@@ -968,12 +969,12 @@ fn a_gpu_lacking_files_is_told_why_in_the_order_a_user_can_act_on() {
 }
 
 /// A stick set up by an image with the AMD and Intel ports holds their files
-/// too: 481 files (`BUILT_BUNDLE` in `stela-cli`), in a manifest past the 128
+/// too: 487 files (`BUILT_BUNDLE` in `stela-cli`), in a manifest past the 128
 /// KiB and 256 files an NVIDIA image once read. This build's own files, the GSP-RM images among them, are found by
 /// their digests beside the others.
 #[test]
 fn a_stick_with_another_ports_files_still_gives_this_build_its_own() {
-    const FILES: usize = 483;
+    const FILES: usize = 487;
     let own = complete();
     let object =
         |sha256: &str, length: usize, source: &str, revision: &str, member: &str, license: &str| {

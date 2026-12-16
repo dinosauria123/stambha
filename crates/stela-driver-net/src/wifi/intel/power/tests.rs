@@ -690,14 +690,18 @@ fn intel_wifi_wide_sets_a_cnvis_apm_bits_unread() {
         let mut model = Model::new(Family::Ax210);
         model.write_ignored_masks = unlatched.clone();
         let ax210 = profile(Family::Ax210).with_wide_bring_up(wide);
-        assert!(!ax210.cnvi_bring_up());
-        assert_eq!(
-            Power::new(model, ax210).wake(ManagementSession::NotConnected),
-            Err(Error::Rejected {
-                register: CHICKEN,
-                mask: 0x0080_0000
-            })
-        );
+        assert_eq!(ax210.cnvi_bring_up(), wide);
+        let woken = Power::new(model, ax210).wake(ManagementSession::NotConnected);
+        match wide {
+            true => assert!(woken.is_ok(), "{woken:?}"),
+            false => assert_eq!(
+                woken,
+                Err(Error::Rejected {
+                    register: CHICKEN,
+                    mask: 0x0080_0000
+                })
+            ),
+        }
     }
 }
 

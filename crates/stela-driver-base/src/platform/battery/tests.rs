@@ -105,7 +105,51 @@ fn unknown_values_remain_unknown_and_state_flags_are_not_policy() {
     assert_eq!(state.remaining_capacity, None);
     assert_eq!(state.voltage_mv, None);
     assert!(parse_state(Value::Package(vec![Value::Integer(0); 3])).is_err());
-    assert!(parse_state(Value::Package(vec![Value::Integer(u64::MAX); 4])).is_err());
+    assert!(parse_state(Value::Package(vec![Value::Buffer(vec![0]); 4])).is_err());
+    // A 64-bit -1 is Linux's unknown too.
+    assert_eq!(
+        parse_state(Value::Package(vec![Value::Integer(u64::MAX); 4])),
+        Ok(State {
+            flags: UNKNOWN,
+            rate: None,
+            remaining_capacity: None,
+            voltage_mv: None,
+        })
+    );
+}
+
+/// The ASUS FA608PP's `UPBS`: the EC's signed 16-bit current `MBCT`, made
+/// positive with 32-bit constants in 64-bit AML.
+#[test]
+fn an_asus_discharge_rate_negated_in_64_bit_aml_is_read() {
+    let upbs = |mbct: u16| {
+        let mut rate = u64::from(mbct);
+        if rate & 0x8000 != 0 {
+            rate |= 0xffff_0000;
+            rate = (!rate).wrapping_add(1);
+        }
+        rate
+    };
+    // -1500 mA, and the 3672 mA of a charge.
+    assert_eq!(upbs(0xfa24), 0xffff_ffff_0000_05dc);
+    for (flags, mbct, rate) in [(1, 0xfa24, 1_500), (2, 3_672, 3_672), (1, 0x8000, 0x8000)] {
+        let state = parse_state(Value::Package(vec![
+            Value::Integer(flags),
+            Value::Integer(upbs(mbct)),
+            Value::Integer(4_418),
+            Value::Integer(17_450),
+        ]))
+        .unwrap();
+        assert_eq!(
+            corrected(state, Unit::Charge),
+            State {
+                flags: flags as u32,
+                rate: Some(rate),
+                remaining_capacity: Some(4_418),
+                voltage_mv: Some(17_450),
+            }
+        );
+    }
 }
 
 #[test]

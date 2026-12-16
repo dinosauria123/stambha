@@ -424,3 +424,99 @@ fn an_unanswering_radio_is_refused_before_any_reset() {
     );
     assert!(state.borrow().events.is_empty());
 }
+
+const BCM4350: (u16, u16) = (0x14e4, 0x43a3);
+
+fn run_own(
+    peer: &mut Peer,
+    own: impl FnOnce(&mut Peer) -> Result<(), alloc::string::String>,
+) -> Result<Quiesced, Error> {
+    let timer = ModelTimer(peer.state.clone());
+    quiesce_or_own(peer, Chip::Bcm4350, &timer, own)
+}
+
+/// A BCM4350 is reset by FLR first, then by the bus, and its own chip
+/// watchdog runs only where neither is offered.
+#[test]
+fn a_bcm4350_takes_flr_then_the_bus_then_its_own_watchdog() {
+    let mut owned = false;
+    let (mut peer, state) = model(BCM4350.0, BCM4350.1, FLR);
+    state.borrow_mut().bus_reset = true;
+    let quiesced = run_own(&mut peer, |_| {
+        owned = true;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(quiesced.reset, Reset::FunctionLevel);
+    assert_eq!(state.borrow().events, ["flr"]);
+
+    let (mut peer, state) = model(BCM4350.0, BCM4350.1, 0);
+    state.borrow_mut().bus_reset = true;
+    let quiesced = run_own(&mut peer, |_| {
+        owned = true;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(quiesced.reset, Reset::SecondaryBus);
+    assert_eq!(state.borrow().events, ["bus-reset"]);
+    assert!(!owned);
+
+    // Neither: the chip's own reset, under the seal, and the log says so.
+    let (mut peer, state) = model(BCM4350.0, BCM4350.1, 0);
+    peer.function.config().words[0x84 / 4] = 3;
+    let quiesced = run_own(&mut peer, |peer| {
+        peer.state.borrow_mut().events.push("chip-watchdog");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(quiesced.reset, Reset::ChipWatchdog);
+    assert_eq!(quiesced.found.power_state, 3);
+    assert_eq!(state.borrow().events, ["d0", "chip-watchdog"]);
+    assert_eq!(
+        alloc::format!("{quiesced}"),
+        "Wi-Fi claim: BCM4350 quiesced by a chip watchdog reset of its own (neither a Function \
+         Level nor a Secondary Bus Reset was offered) before Bus Master (found in D3, memory \
+         decoding on)"
+    );
+}
+
+/// A failed chip reset refuses, naming every path tried; a function found
+/// mastering is refused before its own reset; and one that masters after
+/// its own reset is refused too.
+#[test]
+fn a_bcm4350_whose_own_reset_fails_stays_sealed() {
+    let (mut peer, _) = model(BCM4350.0, BCM4350.1, 0);
+    let error = run_own(&mut peer, |_| Err("the chip ID reads all ones".into())).unwrap_err();
+    assert_eq!(
+        error,
+        Error::OwnReset(Flr::Absent, "the chip ID reads all ones".into())
+    );
+    assert_eq!(
+        alloc::format!("{error}"),
+        "kept sealed, Bus Master stays off: nothing proves its engines stopped: it offers no \
+         Function Level Reset, no Secondary Bus Reset of its bus is offered (it sits on a root \
+         bus, or another device or a bridge shares its bus), and its own chip watchdog reset \
+         failed: the chip ID reads all ones"
+    );
+
+    let (mut peer, _) = model(BCM4350.0, BCM4350.1, 0);
+    peer.function.config().words[1] |= u32::from(regs::COMMAND_MASTER);
+    let mut owned = false;
+    assert!(matches!(
+        run_own(&mut peer, |_| {
+            owned = true;
+            Ok(())
+        }),
+        Err(Error::NotStopped(_))
+    ));
+    assert!(!owned);
+
+    let (mut peer, _) = model(BCM4350.0, BCM4350.1, 0);
+    assert!(matches!(
+        run_own(&mut peer, |peer| {
+            peer.function.config().words[1] |= u32::from(regs::COMMAND_MASTER);
+            Ok(())
+        }),
+        Err(Error::AfterReset(Reset::ChipWatchdog, _))
+    ));
+}

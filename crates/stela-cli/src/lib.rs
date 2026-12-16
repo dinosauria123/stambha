@@ -76,6 +76,7 @@ const DISCLAIMER: &str = include_str!("../../../DISCLAIMER");
 const NOTICE: &str = include_str!("../../../NOTICE");
 
 #[derive(clap::Subcommand)]
+#[allow(clippy::large_enum_variant)] // One is made per run.
 enum CliCommand {
     /// Display the project README.md
     #[command(hide = true)]
@@ -99,6 +100,7 @@ enum CliCommand {
     Setup(setup::Command),
 }
 
+#[allow(clippy::large_enum_variant)] // One is made per run.
 enum Action {
     Readme,
     License,

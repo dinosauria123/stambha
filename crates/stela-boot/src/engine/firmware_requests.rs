@@ -65,7 +65,7 @@ impl Requests {
                 text,
                 "HOST FIRMWARE MISSING {}{}",
                 request.name,
-                if pinned { "" } else { " (no pinned source)" }
+                request.missing_note(pinned)
             );
             if pinned {
                 self.fixable.store(true, Ordering::Relaxed);

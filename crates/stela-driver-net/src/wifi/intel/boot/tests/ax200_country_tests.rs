@@ -407,6 +407,13 @@ fn country_accepts_world_domain_illegal_status_fallback_from_firmware() {
     if crate::test_process::isolate_model() {
         return;
     }
+    // The world domain itself, and a country the firmware answers with it.
+    for (requested, status) in [(*b"00", 4), (*b"IN", 0), (*b"IN", 2), (*b"IN", 4)] {
+        world_answer(requested, status);
+    }
+}
+
+fn world_answer(requested: [u8; 2], status: u32) {
     let bytes = setup_bytes();
     let catalog = catalog_for(&profile(), Family::Ax200.firmware_name(), &bytes);
     let empty = resources::Catalog::from_handoff(vec![]).unwrap();
@@ -458,7 +465,7 @@ fn country_accepts_world_domain_illegal_status_fallback_from_firmware() {
     );
     let os = FixedCountryOs {
         drops: os_drops.clone(),
-        country: fixture_country(*b"00"),
+        country: fixture_country(requested),
     };
     // SAFETY: fixture-only provider for this model epoch.
     let mut country = unsafe { board.begin_country(os) }.unwrap_or_else(|_| panic!("country"));
@@ -468,7 +475,7 @@ fn country_accepts_world_domain_illegal_status_fallback_from_firmware() {
         Ax200CountryPhase::Waiting
     );
     let mut payload = mcc_payload([0, 0], 7, 51);
-    payload[..4].copy_from_slice(&4u32.to_le_bytes());
+    payload[..4].copy_from_slice(&status.to_le_bytes());
     complete(
         &country.board.scan.mcc.setup.lari.radio.initialized.boot,
         &domain,
@@ -486,7 +493,7 @@ fn country_accepts_world_domain_illegal_status_fallback_from_firmware() {
         Ax200CountryPhase::MacContextRequired
     );
     assert_eq!(country.profile().unwrap().country, *b"00");
-    assert_eq!(country.profile().unwrap().status, 4);
+    assert_eq!(country.profile().unwrap().status, status);
     assert_eq!(country.channels().len(), 51);
     country.stop().unwrap();
     drop(country);

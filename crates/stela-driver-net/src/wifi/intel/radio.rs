@@ -74,11 +74,6 @@ impl InitialPlan {
             smart_fifo_offloaded,
         };
         if !smart_fifo_offloaded {
-            let mut words = alloc::vec![3, 4096, 8192]; // SF_INIT_OFF; scan/MIMO2 watermarks.
-            words.extend([1_000_000; 10]);
-            for _ in 0..5 {
-                words.extend([400, 160]);
-            }
             out.push(
                 firmware,
                 Stage::SmartFifo,
@@ -88,7 +83,7 @@ impl InitialPlan {
                     version: 0,
                 },
                 &[3],
-                words.into_iter().flat_map(u32::to_le_bytes).collect(),
+                smart_fifo_off(),
             )?;
         }
         out.push(
@@ -163,6 +158,17 @@ impl InitialPlan {
     pub fn smart_fifo_offloaded(&self) -> bool {
         self.smart_fifo_offloaded
     }
+}
+
+/// `iwl_mvm_fill_sf_command` for `SF_INIT_OFF`: the smart FIFO of a station
+/// without an association.
+pub fn smart_fifo_off() -> Vec<u8> {
+    let mut words = alloc::vec![3, 4096, 8192]; // SF_INIT_OFF; scan/MIMO2 watermarks.
+    words.extend([1_000_000; 10]);
+    for _ in 0..5 {
+        words.extend([400, 160]);
+    }
+    words.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
 #[cfg(test)]

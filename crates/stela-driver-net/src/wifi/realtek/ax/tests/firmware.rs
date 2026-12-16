@@ -709,3 +709,58 @@ impl AirState {
         (host | self.rpq_hw << 16) as u32
     }
 }
+
+/// The RTL8852BE's FWCMD descriptor, `struct rtw89_txwd_body` (24 bytes,
+/// its `h2c_desc_size`, rtw8852b.c:1058), where [`Firmware`] reads the
+/// RTL8852CE's 16.
+const DESC_LEN_8852B: usize = 24;
+
+impl Firmware {
+    /// [`Firmware::install`] for an RTL8852BE's H2Cs: each packet a CH12
+    /// index read hands over is recorded whole, as the host wrote it, then
+    /// its descriptor's last 8 bytes are dropped in its slot, so the
+    /// firmware reads its H2C header where it reads the RTL8852CE's. Its
+    /// RXQ is answered at the RTL8852BE's index register. The recorded
+    /// packets are returned, in kick order.
+    pub fn install_8852b(self, io: &mut RegisterModel) -> Rc<RefCell<Vec<Vec<u8>>>> {
+        let m = self.m.clone();
+        let state = self.answering();
+        let ch12 = state.clone();
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let log = sent.clone();
+        let mut next = 0;
+        io.on_read(
+            CH12_IDX,
+            Box::new(move |r: &mut RegisterModel| {
+                let host = (r.get32(CH12_IDX) & 0xFFF) as usize % TX_ENTRIES;
+                while next != host {
+                    let at = u64::from(FWCMD) + (next * FWCMD_SLOT_BYTES) as u64;
+                    let model = m.lock().unwrap();
+                    let head = device_read(&model, at, DESC_LEN_8852B + HDR_LEN);
+                    let hdr1 = u32::from_le_bytes(head[28..32].try_into().unwrap());
+                    let len = DESC_LEN_8852B + (hdr1 & H2C_LEN) as usize;
+                    let packet = device_read(&model, at, len);
+                    let mut shifted = packet[..DESC_LEN].to_vec();
+                    shifted.extend_from_slice(&packet[DESC_LEN_8852B..]);
+                    device_write(&model, at, &shifted);
+                    log.borrow_mut().push(packet);
+                    next = (next + 1) % TX_ENTRIES;
+                }
+                ch12.ch12(r)
+            }),
+        );
+        // The RTL8852BE's RXQ index is R_AX_RXQ_RXBD_IDX (0x1050): its host
+        // index is mirrored where the firmware reads the RTL8852CE's.
+        io.on_read(
+            RXQ_IDX_8852B,
+            Box::new(move |r: &mut RegisterModel| {
+                r.set32(RXQ_IDX, r.get32(RXQ_IDX_8852B));
+                state.rxq(r)
+            }),
+        );
+        sent
+    }
+}
+
+/// The RTL8852BE's RXQ index register (`R_AX_RXQ_RXBD_IDX`, `pci.h`).
+const RXQ_IDX_8852B: u32 = 0x1050;

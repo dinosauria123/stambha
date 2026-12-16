@@ -662,6 +662,13 @@ pub(crate) mod tests {
                 "b5958ac72c71fb8405e080f52d378d02b484812b9f1010c8843727056bbfc998",
             ),
             (
+                Chip::Mt7920,
+                1,
+                5,
+                "a766c4e39815e554c80ce5b1596095ff283a60db93356679fecd6494f71cee23",
+                "3edec74ffe341b917e7fa4ddb2b68851411f2416555f10619a5900fa4b141e6c",
+            ),
+            (
                 Chip::Mt7921,
                 1,
                 5,

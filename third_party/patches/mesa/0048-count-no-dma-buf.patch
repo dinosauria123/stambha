@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garvit Surana <251430630+garvitsurana271@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 16:16:24 +0000
+Subject: [PATCH] anv: do not count an imported dma-buf in the heap, where
+ guest memory an integrated GPU only reads filled it
+
+anv_AllocateMemory adds every VkDeviceMemory to its heap's use and refuses
+what would pass the heap's size. On Stambha that heap is the integrated
+GPU's share of RAM, and the dma-bufs are macOS's own pages (IOSurfaces and
+no-copy buffers), which take none of it. A Tiger Lake UHD laptop with an 890 MiB
+share had 886 MiB counted with 651 MiB held, and the next IOSurface's
+import and WindowServer's next texture failed.
+---
+ src/intel/vulkan/anv_device.c | 38 +++++++++++++++++++++++++----------
+ 1 file changed, 27 insertions(+), 11 deletions(-)
+
+diff --git a/src/intel/vulkan/anv_device.c b/src/intel/vulkan/anv_device.c
+index 58b7b36861665b9e4dc3f0c7d4fab03d60a62a77..2f13f7e32cdb35aaecf16d62e3b09a020e2b6dee 100644
+--- a/src/intel/vulkan/anv_device.c
++++ b/src/intel/vulkan/anv_device.c
+@@ -1657,13 +1657,23 @@ VkResult anv_AllocateMemory(
+    struct anv_memory_heap *mem_heap =
+       &pdevice->memory.heaps[mem_type->heapIndex];
+ 
+-   if (aligned_alloc_size > mem_heap->size)
+-      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   /* A dma-buf's pages are its exporter's: an import takes none of the heap. */
++   const VkImportMemoryFdInfoKHR *import_info =
++      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
++   const bool imports_dma_buf = import_info &&
++      import_info->handleType ==
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+ 
+-   uint64_t mem_heap_used = p_atomic_read(
+-      &pdevice->memory.heaps_budget->used[mem_type->heapIndex]);
+-   if (mem_heap_used + aligned_alloc_size > mem_heap->size)
+-      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   uint64_t mem_heap_used = 0;
++   if (!imports_dma_buf) {
++      if (aligned_alloc_size > mem_heap->size)
++         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++
++      mem_heap_used = p_atomic_read(
++         &pdevice->memory.heaps_budget->used[mem_type->heapIndex]);
++      if (mem_heap_used + aligned_alloc_size > mem_heap->size)
++         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   }
+ 
+    mem = vk_device_memory_create(&device->vk, pAllocateInfo,
+                                  pAllocator, sizeof(*mem));
+@@ -1949,9 +1959,12 @@ VkResult anv_AllocateMemory(
+    }
+ 
+  success:
+-   mem_heap_used = p_atomic_add_return(
+-      &pdevice->memory.heaps_budget->used[mem_type->heapIndex], mem->bo->size);
+-   if (mem_heap_used > mem_heap->size) {
++   if (!imports_dma_buf) {
++      mem_heap_used = p_atomic_add_return(
++         &pdevice->memory.heaps_budget->used[mem_type->heapIndex],
++         mem->bo->size);
++   }
++   if (!imports_dma_buf && mem_heap_used > mem_heap->size) {
+       p_atomic_add(&pdevice->memory.heaps_budget->used[mem_type->heapIndex],
+                    -mem->bo->size);
+       anv_device_release_bo(device, mem->bo);
+@@ -2073,8 +2086,11 @@ void anv_FreeMemory(
+       anv_UnmapMemory2(_device, &unmap);
+    }
+ 
+-   p_atomic_add(&pdevice->memory.heaps_budget->used[mem->type->heapIndex],
+-                -mem->bo->size);
++   if (mem->vk.import_handle_type !=
++       VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
++      p_atomic_add(&pdevice->memory.heaps_budget->used[mem->type->heapIndex],
++                   -mem->bo->size);
++   }
+ 
+    ANV_DMR_BO_FREE_IMPORT(&mem->vk.base, mem->bo,
+                           mem->vk.import_handle_type);
+-- 
+2.43.0
+

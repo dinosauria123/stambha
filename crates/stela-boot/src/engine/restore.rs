@@ -57,6 +57,11 @@ pub enum Mode {
     /// The same, with the inventory's Update identity: restored_update
     /// installs over the installed system and keeps its data.
     Update,
+    /// [`Self::Update`] of a system [`Self::DevelopmentInstall`] installed,
+    /// as the same board and under the same FDR policy. Whether
+    /// restored_update honors that policy is unverified: where it does not,
+    /// the update stops with its FDR error.
+    DevelopmentUpdate,
     /// The option study, with its explicit identity.
     Study,
 }
@@ -67,8 +72,19 @@ impl Mode {
             Self::Install => "INSTALL",
             Self::DevelopmentInstall => "DEVELOPMENT INSTALL",
             Self::Update => "UPDATE",
+            Self::DevelopmentUpdate => "DEVELOPMENT UPDATE",
             Self::Study => "RESTORE STUDY",
         }
+    }
+
+    /// Whether the restore updates the installed system in place.
+    fn updates(self) -> bool {
+        matches!(self, Self::Update | Self::DevelopmentUpdate)
+    }
+
+    /// Whether the restore runs as a development board without FDR.
+    fn development(self) -> bool {
+        matches!(self, Self::DevelopmentInstall | Self::DevelopmentUpdate)
     }
 }
 
@@ -825,7 +841,7 @@ impl Experiment {
         let remote = source.remote.is_some();
         let prefetch_chunks = prefetch_chunks(source.reads_ahead());
         let purpose = match mode {
-            Mode::Update => Purpose::Update,
+            Mode::Update | Mode::DevelopmentUpdate => Purpose::Update,
             Mode::Install | Mode::DevelopmentInstall | Mode::Study => Purpose::Erase,
         };
         let identity = match identity {
@@ -852,6 +868,7 @@ impl Experiment {
             match mode {
                 Mode::Study => "RESTORE STUDY UNQUALIFIED",
                 Mode::DevelopmentInstall => "DEVELOPMENT INSTALL TSS-ENABLED FDR-OFFLINE",
+                Mode::DevelopmentUpdate => "DEVELOPMENT UPDATE TSS-ENABLED FDR-OFFLINE",
                 mode => mode.label(),
             },
             manifest.product_build,
@@ -881,22 +898,22 @@ impl Experiment {
         let route = match mode {
             Mode::Install if answers.has_system_image() => Route::Stock,
             Mode::Install => Route::Recovery,
-            Mode::DevelopmentInstall if !answers.has_system_image() => {
+            Mode::DevelopmentInstall | Mode::DevelopmentUpdate if !answers.has_system_image() => {
                 return Err(refuse!(
                     "--development-restore needs a payload containing the macOS system image"
                 ));
             }
-            Mode::DevelopmentInstall => Route::Development,
+            Mode::DevelopmentInstall | Mode::DevelopmentUpdate => Route::Development,
             Mode::Update => Route::Stock,
             Mode::Study => Route::StelaFirmwareStudy,
         };
-        if mode == Mode::DevelopmentInstall && network.is_some() {
+        if mode.development() && network.is_some() {
             return Err(refuse!(
                 "the development restore refuses an FDR reverse-proxy network"
             ));
         }
         if let Some(bytes) = inventory_file(handoff, stela_runtime::restore::fdr::FILE) {
-            if mode == Mode::DevelopmentInstall {
+            if mode.development() {
                 return Err(refuse!(
                     "the development restore refuses an FDR diagnostic/archive"
                 ));
@@ -928,7 +945,7 @@ impl Experiment {
             let staged = staged_answers(handoff);
             let used = stela_runtime::restore::tss::staged::Use::of(
                 staged.as_ref(),
-                mode == Mode::Update,
+                mode.updates(),
                 remote,
             );
             if used == stela_runtime::restore::tss::staged::Use::Update {
@@ -971,7 +988,8 @@ impl Experiment {
                 .prepare()
                 .map_err(|error| refuse!("restore store: {error}", %error))?;
         }
-        let installed_macos = matches!(mode, Mode::Install | Mode::DevelopmentInstall)
+        let installed_macos = (matches!(mode, Mode::Install | Mode::DevelopmentInstall)
+            || mode.updates())
             && !matches!(route, Route::Recovery);
         let driver = Driver::new(answers, route)
             .map_err(|error| refuse!("restore driver: {error}", %error))?;
@@ -1132,6 +1150,9 @@ impl Experiment {
                 if self.installed_macos {
                     super::bundle_repair::installed();
                 }
+                if self.mode.updates() {
+                    super::update::restore_finished();
+                }
                 output::arguments(format_args!(
                     "{}\n",
                     match self.mode {
@@ -1140,7 +1161,9 @@ impl Experiment {
                         Mode::DevelopmentInstall => {
                             "DEVELOPMENT INSTALL protocol complete; TSS enabled, FDR offline/unprovisioned; installed boot remains unqualified"
                         }
-                        Mode::Update => "UPDATE protocol complete; reboot into macOS (Stambha)",
+                        Mode::Update | Mode::DevelopmentUpdate => {
+                            "UPDATE protocol complete; reboot into macOS (Stambha)"
+                        }
                         Mode::Study => {
                             "RESTORE STUDY protocol complete; installed boot is unqualified"
                         }
@@ -1158,7 +1181,7 @@ impl Experiment {
                         match self.mode {
                             Mode::Install => "the install",
                             Mode::DevelopmentInstall => "the development install",
-                            Mode::Update => "the update",
+                            Mode::Update | Mode::DevelopmentUpdate => "the update",
                             Mode::Study => "the restore study",
                         },
                         error.summary()

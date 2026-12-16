@@ -436,3 +436,44 @@ fn real_8852c_fw_2_rf_init_sends_linux_pages() {
     let first_a = first(&r.io, |op| matches!(op, Op::RfW(0, ..)));
     assert!(last_b < kicks(&r.io)[0] && kicks(&r.io)[0] < first_a);
 }
+
+#[test]
+#[ignore = "oracle: STELA_REALTEK_WIFI_IMAGES"]
+fn real_8852b_fw_2_rf_tables_fit_one_page_per_path() {
+    use crate::wifi::realtek::ax::elements::phy_tables;
+    let root = std::path::PathBuf::from(std::env::var("STELA_REALTEK_WIFI_IMAGES").unwrap());
+    let f = std::fs::read(root.join("rtw89/rtw8852b_fw-2.bin")).unwrap();
+    let t = phy_tables(&f, 0).unwrap();
+    let slots = [t.radio[0].unwrap(), t.radio[1].unwrap()];
+    assert_eq!((slots[0].path, slots[1].path), (RfPath::A, RfPath::B));
+    let mut selected = 0;
+    for rfe in 0..=60u8 {
+        let mut words = [0usize; 2];
+        let mut ok = true;
+        for (slot, radio) in slots.iter().enumerate() {
+            let got = phy_table::apply(
+                &radio.table,
+                table_name(radio.path),
+                rfe,
+                1,
+                &mut |addr, _| {
+                    if addr != DELAY_ADDR && addr >= STORED_FROM {
+                        words[slot] += 1;
+                    }
+                    Ok(())
+                },
+            );
+            ok &= got.is_ok();
+        }
+        if ok {
+            selected += 1;
+            // One RF_REG page per path, so the pages go out at seq 1 and 2
+            // after OFLD_CFG, neither asking for a REC_ACK.
+            assert!(
+                words.iter().all(|&w| w <= RF_PAGE_WORDS),
+                "rfe {rfe}: {words:?}"
+            );
+        }
+    }
+    assert!(selected > 0);
+}

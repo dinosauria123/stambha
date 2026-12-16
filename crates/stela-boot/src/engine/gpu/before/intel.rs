@@ -65,6 +65,19 @@ pub(super) static INTEL: Before = Before {
         let chip = recipes::intel_gpu_platform(adapter.device)
             .or(drivers.i915.map(|platform| platform.name));
         let platform = chip.unwrap_or("this platform");
+        // `--intel-gpu-driver xe` on a GPU i915 would drive: an experiment
+        // the log names, or the reason it did not run.
+        if gpu::i915::xe_asked() && (drivers.xe_in_place || drivers.i915.is_some()) {
+            output::arguments(format_args!(
+                "{}",
+                stela_boot_core::intel_driver::line(
+                    &format!("{address}"),
+                    platform,
+                    adapter.device,
+                    drivers.xe_in_place,
+                )
+            ));
+        }
         match (drivers.i915.is_some(), drivers.xe) {
             (true, true) => output::arguments(format_args!(
                 "GPU {address}: i915 is offered {platform} first, as upstream Linux binds it to \
@@ -133,13 +146,18 @@ struct Drivers {
     i915: Option<gpu::i915::Platform>,
     /// Whether xe is handed it.
     xe: bool,
+    /// Whether xe drives it in place of i915 (`--intel-gpu-driver xe`):
+    /// i915, which still registers first, is told to leave it.
+    xe_in_place: bool,
 }
 
 impl Drivers {
     fn of(adapter: &gpu::Adapter) -> Self {
+        let xe = gpu::xe::admits(adapter).is_ok();
         Self {
             i915: gpu::i915::handed(adapter.device),
-            xe: gpu::xe::admits(adapter).is_ok(),
+            xe,
+            xe_in_place: xe && gpu::i915::xe_in_place(adapter.device),
         }
     }
 
@@ -230,6 +248,11 @@ impl Drivers {
         let controllers = gpu::xe::firmware(device);
         let kept = stela_loader::host_firmware::recipes::intel_gsc(device);
         let mut words = Vec::new();
+        // i915 registers first and would bind the device; its probe refuses
+        // one its force-probe list names with a `!`, and xe binds it.
+        if self.xe_in_place {
+            words.push(gpu::command_line::kept_off("i915", device));
+        }
         let drivers = [
             self.i915.is_some().then_some("i915"),
             self.xe.then_some("xe"),

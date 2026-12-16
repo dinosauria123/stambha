@@ -1,8 +1,9 @@
 //! GPU reset while the original configuration and DMA root stay owned: a
 //! function-local reset, else the kernel driver's own reset at its probe for
 //! a driver that takes the GPU from the firmware itself, else a Secondary
-//! Bus Reset of the GPU's own bus. Intel's integrated GPU gets none of the
-//! claim's: its driver takes it as firmware left it ([`Takeover::Driver`]).
+//! Bus Reset of the GPU's own bus. Intel's integrated GPU and AMD's Picasso
+//! get none of the claim's: their drivers take them as firmware left them
+//! ([`Takeover::Driver`]).
 use alloc::{boxed::Box, rc::Rc};
 use core::mem::ManuallyDrop;
 use stela_driver_base::{
@@ -85,6 +86,8 @@ pub enum Takeover {
     /// both take over the picture the firmware left in stolen memory. A
     /// Function Level Reset of the claim's left a Raptor Lake GPU whose
     /// registers all read 0xFFFFFFFF, so neither driver could start it.
+    /// AMD's Picasso too (`amdgpu::takeover`), which amdgpu then
+    /// takes as it takes an APU without a function-local reset.
     Driver,
 }
 

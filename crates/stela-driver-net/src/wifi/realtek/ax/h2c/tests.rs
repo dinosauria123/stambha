@@ -846,3 +846,137 @@ fn ba_cam_start_and_stop_bytes() {
         (0x0000_0300, 0x7000_0000)
     );
 }
+
+#[test]
+fn rtl8852b_default_cmac_tbl_is_cctlinfo_ud_with_its_tx_path() {
+    let mut h2c = H2c::after_download_variant(Variant::Rtl8852B);
+    let (seq, p) = h2c.default_cmac_tbl(0);
+    assert_eq!(seq, 0);
+    let payload = &p[p.len() - 68..];
+    let header = &p[p.len() - 76..p.len() - 68];
+    // MAC (1) | FR_EXCHG (5) << 2, func CCTLINFO_UD (2), seq 0; 76 bytes,
+    // REC_ACK (seq 0) and DONE_ACK.
+    assert_eq!(header, &[0x15, 0x02, 0x00, 0x00, 0x4C, 0xC0, 0x00, 0x00]);
+    let words: Vec<u32> = (0..17).map(|i| word(payload, i)).collect();
+    let mut want = [0u32; 17];
+    want[0] = 0x80;
+    // NTX_PATH_EN RF_AB, PATH_MAP_A 0, PATH_MAP_B 1, ANTSEL_A..D 0.
+    want[6] = 0x0043_0000;
+    want[9] = 0x0020_0000;
+    // TXPWR_MODE's mask.
+    want[13] = 0x0E00;
+    want[14] = 0xF0FF_0000;
+    want[15] = 0x0F0C_0000;
+    assert_eq!(words, want);
+}
+
+#[test]
+fn rtl8852c_default_cmac_tbl_is_unchanged_by_the_variant() {
+    let mut c = H2c::after_download_variant(Variant::Rtl8852C);
+    let mut at = H2c::at(0);
+    assert_eq!(c.default_cmac_tbl(3), at.default_cmac_tbl(3));
+}
+
+#[test]
+fn rtl8852b_addr_cam_len_is_addr_cam_ent_size() {
+    use crate::wifi::realtek::ax::assoc::AddrCam;
+    // The 60-byte payload's 15 words, after either chip's FWCMD descriptor.
+    let payload_words = |p: &[u8]| -> Vec<u32> {
+        let b = &p[p.len() - 60..];
+        (0..15).map(|i| word(b, i)).collect()
+    };
+    let mut b = H2c::after_download_variant(Variant::Rtl8852B);
+    let mut c = H2c::after_download_variant(Variant::Rtl8852C);
+    for cam in [
+        AddrCam::unassociated(LOCAL),
+        AddrCam::with_bssid(LOCAL, AP),
+        AddrCam::connected(LOCAL, AP, 5),
+    ] {
+        let (_, pb) = b.addr_cam_with(&cam, 0, 0);
+        let (_, pc) = c.addr_cam_with(&cam, 0, 0);
+        let (wb, wc) = (payload_words(&pb), payload_words(&pc));
+        // w1: offset 0, LEN 0x40 (cam.c:635-640) where the RTL8852CE has 0x20.
+        assert_eq!((wb[1], wc[1]), (0x0040_0000, 0x0020_0000));
+        let mut same = wb.clone();
+        same[1] = wc[1];
+        assert_eq!(same, wc);
+    }
+    // The RTL8852CE's bytes are those of an `H2c::at` through the variant.
+    let mut c = H2c::after_download_variant(Variant::Rtl8852C);
+    let cam = AddrCam::connected(LOCAL, AP, 5);
+    assert_eq!(
+        c.addr_cam_with(&cam, 0, 0),
+        H2c::at(0).addr_cam_with(&cam, 0, 0)
+    );
+}
+
+#[test]
+fn rtl8852b_assoc_cmac_tbl_is_cctlinfo_ud_with_its_paddings() {
+    let mut b = H2c::after_download_variant(Variant::Rtl8852B);
+    let mut c = H2c::after_download_variant(Variant::Rtl8852C);
+    for band in [HwBand::G2, HwBand::G5] {
+        let (_, pb) = b.assoc_cmac_tbl(0, 0, band);
+        let (_, pc) = c.assoc_cmac_tbl(0, 0, band);
+        // MAC | FR_EXCHG << 2, CCTLINFO_UD (2) where the RTL8852CE has
+        // CCTLINFO_UD_V1 (0xA); 68 bytes after the header either way.
+        let hb = &pb[pb.len() - 76..pb.len() - 68];
+        let hc = &pc[pc.len() - 76..pc.len() - 68];
+        assert_eq!((hb[0], hb[1]), (0x15, 0x02));
+        assert_eq!((hc[0], hc[1]), (0x15, 0x0A));
+        let wb: Vec<u32> = (0..17).map(|i| word(&pb[pb.len() - 68..], i)).collect();
+        let wc: Vec<u32> = (0..17).map(|i| word(&pc[pc.len() - 68..], i)).collect();
+        // The paddings' masks: d15 [21:20], [23:22], [31:30] and d16
+        // [29:28]; ULDL b17 and its mask as the RTL8852CE's.
+        assert_eq!(wb[7], 1 << 17);
+        assert_eq!(wb[15], 0xC0F0_0000 | 1 << 17);
+        assert_eq!(wb[16], 0x3000_0000);
+        assert_eq!((wc[7], wc[15], wc[16]), (1 << 17, 0xFF | 1 << 17, 0));
+        for i in (0..17).filter(|i| ![7, 15, 16].contains(i)) {
+            assert_eq!(wb[i], wc[i], "word {i}");
+        }
+    }
+    // The RTL8852CE's bytes through the variant.
+    let mut c = H2c::after_download_variant(Variant::Rtl8852C);
+    assert_eq!(
+        c.assoc_cmac_tbl(0, 0, HwBand::G2),
+        H2c::at(0).assoc_cmac_tbl(0, 0, HwBand::G2)
+    );
+}
+
+#[test]
+fn rtl8852b_ba_cam_is_bacam_v0() {
+    let mut b = H2c::after_download_variant(Variant::Rtl8852B);
+    let (_, p) = b.ba_cam(0, 5, 0x123, 65, 1, true);
+    let body = &p[p.len() - 8..];
+    // VALID, INIT_REQ, ENTRY_IDX 1 [3:2], TID 5, BMAP_SIZE 4, SSN; no w1.
+    assert_eq!((word(body, 0), word(body, 1)), (0x1234_0057, 0));
+    let (_, p) = b.ba_cam(3, 5, 0, 0, 1, false);
+    let body = &p[p.len() - 8..];
+    assert_eq!((word(body, 0), word(body, 1)), (0x0000_0304, 0));
+    // The RTL8852CE's bytes through the variant.
+    let mut c = H2c::after_download_variant(Variant::Rtl8852C);
+    assert_eq!(
+        c.ba_cam(3, 5, 0xFFF, 65, 7, true),
+        H2c::at(0).ba_cam(3, 5, 0xFFF, 65, 7, true)
+    );
+}
+
+#[test]
+fn rf_ntfy_mcc_carries_the_channel_in_entry_0() {
+    use crate::wifi::realtek::ax::variant::Variant;
+    let mut h = H2c::after_download_variant(Variant::Rtl8852B);
+    h.packet(1, 9, 0x14, false, &[]);
+    let (seq, p) = h.rf_ntfy_mcc(36);
+    assert_eq!(seq, 1);
+    let at = p.len() - 28;
+    let word = |i: usize| u32::from_le_bytes(p[at + 4 * i..at + 4 * i + 4].try_into().unwrap());
+    // OUTSRC (2) | RF_FW_NOTIFY (0xA) << 2 | RF_GET_MCCCH (2) << 8 | seq << 24.
+    assert_eq!(word(0), 2 | (0xA << 2) | (2 << 8) | (1 << 24));
+    // 28 bytes in all, no REC_ACK (seq 1) and no DONE_ACK.
+    assert_eq!(word(1), 28);
+    // ch_0_0, ch_0_1, ch_1_0, ch_1_1, current_channel.
+    assert_eq!(
+        [word(2), word(3), word(4), word(5), word(6)],
+        [36, 36, 0, 0, 36]
+    );
+}

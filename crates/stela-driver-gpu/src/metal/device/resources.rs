@@ -247,6 +247,31 @@ struct SparseHeap {
     memory_types: u32,
 }
 
+/// The guest RAM the device imported and still has, taken by a buffer or heap
+/// or not: pages of the guest's own.
+#[derive(Debug, Default)]
+pub(super) struct Imported {
+    memories: BTreeMap<u64, u64>,
+    bytes: u64,
+}
+
+impl Imported {
+    pub(super) fn insert(&mut self, memory: Memory, bytes: u64) {
+        self.remove(memory);
+        self.memories.insert(memory.0, bytes);
+        self.bytes += bytes;
+    }
+
+    /// Forgets `memory`, now destroyed, if it was imported.
+    pub(super) fn remove(&mut self, memory: Memory) {
+        self.bytes -= self.memories.remove(&memory.0).unwrap_or(0);
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
 /// Imported guest memory no buffer or heap has taken yet.
 #[derive(Clone, Copy, Debug)]
 struct ImportObject {
@@ -369,6 +394,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             None => self.backend.import_memory(ranges, token)?,
         };
         self.allocated += bytes;
+        self.imported.insert(memory, bytes);
         if let Some(key) = self.backend.kept_bound(memory) {
             self.book.retaken(key);
         }

@@ -345,6 +345,13 @@ impl<R: ReadAt> Fat32<R> {
     }
 }
 
+/// The file at `path` of the FAT32 volume `reader` holds, which stays the
+/// caller's when the volume does not open or the file is not found: a later
+/// read may succeed.
+pub fn file_on<R: ReadAt>(reader: &mut R, path: &str) -> Result<File, FatError> {
+    Fat32::open(reader)?.file(path)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -501,6 +508,41 @@ pub(crate) mod tests {
             let clusters = self.allocate(contents.len() as u64);
             self.file_in(parent, slot, name, contents, &clusters);
         }
+    }
+
+    /// A disk whose next `failures` reads fail, as a USB stick's may.
+    struct Faulty {
+        disk: Sparse,
+        failures: u32,
+    }
+
+    impl ReadAt for Faulty {
+        type Error = Refusal;
+        fn len(&self) -> u64 {
+            self.disk.len()
+        }
+        fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<()> {
+            if self.failures != 0 {
+                self.failures -= 1;
+                return Err(refuse!("the disk did not answer"));
+            }
+            self.disk.read_at(offset, buffer)
+        }
+    }
+
+    #[test]
+    fn a_failed_read_leaves_the_volume_for_the_next() {
+        let mut volume = Volume::new();
+        volume.file(2, 0, b"PACK    BIN", &[7; 700]);
+        let mut disk = Faulty {
+            disk: volume.disk,
+            failures: 1,
+        };
+        let failed = file_on(&mut disk, "PACK.BIN");
+        assert!(matches!(failed, Err(FatError::Io(_))), "{failed:?}");
+        let missing = file_on(&mut disk, "NONE.BIN");
+        assert!(matches!(missing, Err(FatError::Missing(_))), "{missing:?}");
+        assert_eq!(file_on(&mut disk, "PACK.BIN").unwrap().bytes, 700);
     }
 
     fn read(volume: &mut Fat32<Sparse>, file: &File) -> Vec<u8> {

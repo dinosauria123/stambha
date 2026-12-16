@@ -21,19 +21,26 @@ fn audio_unsupported<'a>(
 pub(crate) const AFTER_BOOT: &str =
     "added after boot, kept unused and not started until the next boot";
 
+/// Why an iPhone's tethering interface that arrived after boot is not
+/// started: the phone, like any other network adapter, must be there when
+/// macOS starts, and this says what its owner can do about it.
+pub(crate) const AFTER_BOOT_IPHONE: &str = "plugged in after macOS started, so its Personal \
+     Hotspot is not used: plug the iPhone in before the next boot";
+
+/// Why an Android phone's USB tethering (RNDIS) that arrived after boot is
+/// not started, said so its owner knows what to do about it.
+pub(crate) const AFTER_BOOT_TETHERING: &str = "USB tethering turned on after macOS started, so it \
+     is not used: keep the phone plugged in with USB tethering on and restart";
+
+/// Why an iPhone's tethering interface is not started when the boot line
+/// turned it off (`--no-iphone-tethering`); every other boot starts it.
+pub(crate) const NO_IPHONE_TETHERING: &str = "an iPhone's USB tethering is off for this boot \
+     (--no-iphone-tethering): remove that option from the startup line to use its Personal Hotspot";
+
 /// Why a disk is not started on a controller started without mass storage
 /// ([`Started::without_mass_storage`]): its caller takes no disk from it.
 pub(crate) const NO_MASS_STORAGE: &str =
     "mass storage, kept unused and not started: this controller was started for no disk";
-
-/// Why a phone's USB tethering is not used ([`Device::offers_tethering`]).
-/// Linux's `ipheth` drives the interface only with userspace that pairs
-/// the phone first (its Kconfig says so): the phone gives the link no
-/// carrier until it trusts the computer, and that pairing protocol is not
-/// implemented here.
-pub(crate) const TETHERING: &str = "phone USB tethering (vendor class ff/fd/01, Linux ipheth) \
-     is not supported: the phone enables it only after pairing with the computer, which Stela \
-     does not do; use wired Ethernet or a USB Ethernet adapter";
 
 /// Binds every interface of `device` a driver here takes: one
 /// configuration, its endpoints configured together. A Bulk-Only disk is
@@ -72,10 +79,11 @@ pub(crate) fn bind_with_provider(
         return;
     }
     // Said once per device, whichever configuration offers it.
-    if device.offers_tethering() {
-        found
-            .unused
-            .push((format!("{} {}", device.location, device.name()), TETHERING));
+    if device.offers_tethering() && !shared.borrow().iphone_tethering {
+        found.unused.push((
+            format!("{} {}", device.location, device.name()),
+            NO_IPHONE_TETHERING,
+        ));
     }
     let all = interfaces(&device.configuration);
     let mut endpoints = Vec::new();
@@ -88,7 +96,22 @@ pub(crate) fn bind_with_provider(
             configuration::plan_with_controller(&device, interface, &all, Some(&shared.borrow()));
         match plan {
             // Nothing of a class the running system does not take starts
-            // after boot: no configuration, transfer, firmware or wait.
+            // after boot: no configuration, transfer, firmware or wait. A
+            // phone's tethering interface says what its owner can do.
+            Ok(Plan::Iphone(_)) if after_boot => found.unused.push((
+                format!(
+                    "{} interface {} (Apple USB Ethernet)",
+                    device.location, interface.number
+                ),
+                AFTER_BOOT_IPHONE,
+            )),
+            Ok(Plan::Ethernet(binding)) if after_boot && binding.rndis() => found.unused.push((
+                format!(
+                    "{} interface {} (USB tethering)",
+                    device.location, interface.number
+                ),
+                AFTER_BOOT_TETHERING,
+            )),
             Ok(plan) if after_boot && !matches!(plan, Plan::Hid(..)) => found.unused.push((
                 format!("{} interface {}", device.location, interface.number),
                 AFTER_BOOT,
@@ -206,6 +229,15 @@ pub(crate) fn bind_with_provider(
             }
             Plan::Ethernet(plan) => cdc::UsbNet::new(shared.clone(), &device, plan, dma)
                 .map(|link| found.links.push(link)),
+            // A phone that does not answer its tethering requests is left
+            // charging, with one line saying so, not a failure.
+            Plan::Iphone(binding) => iphone::UsbIphone::new(shared.clone(), &device, binding, dma)
+                .map(|link| match link {
+                    Some(link) => found.iphone_links.push(link),
+                    None => found
+                        .unused
+                        .push((format!("{location} (iPhone)"), iphone::NOT_ANSWERED)),
+                }),
             Plan::VendorEthernet(binding) => {
                 match ethernet::UsbEthernet::new(shared.clone(), &device, binding, dma, firmware) {
                     Ok(link) => found.vendor_links.push(link),
@@ -288,6 +320,13 @@ pub(super) async fn bind_after_boot_with(
                 endpoints.extend([Some(input), output].into_iter().flatten());
                 inputs.push((interface.clone(), input));
             }
+            Ok(Plan::Iphone(_)) => found.unused.push((
+                format!("{location} (Apple USB Ethernet)"),
+                AFTER_BOOT_IPHONE,
+            )),
+            Ok(Plan::Ethernet(binding)) if binding.rndis() => found
+                .unused
+                .push((format!("{location} (USB tethering)"), AFTER_BOOT_TETHERING)),
             Ok(_) => found.unused.push((location, AFTER_BOOT)),
             Err(_) if ethernet::listed(&device.descriptor) => {
                 found.unused.push((location, AFTER_BOOT))
@@ -442,6 +481,8 @@ pub enum Plan {
     Ethernet(cdc::Binding),
     /// A vendor Ethernet candidate whose constructor validates chip startup.
     VendorEthernet(ethernet::Binding),
+    /// An Apple iPhone's tethering interface (vendor class ff/fd/01).
+    Iphone(iphone::Binding),
     /// Legacy Bluetooth HCI interrupt and bulk endpoints.
     Bluetooth(bluetooth::Binding),
     /// Pre-HCI raw firmware downloader, terminal until real reenumeration.
@@ -454,6 +495,7 @@ impl Plan {
             Self::Audio(binding) => binding.settings(),
             Self::Storage(binding) => vec![binding.setting()],
             Self::VendorEthernet(binding) => vec![binding.setting()],
+            Self::Iphone(binding) => vec![binding.setting()],
             Self::Ethernet(binding) => vec![(interface, 0), binding.data_setting()],
             _ => vec![(interface, 0)],
         }
@@ -465,6 +507,7 @@ impl Plan {
             Self::Hid(input, output) => [Some(*input), *output].into_iter().flatten().collect(),
             Self::Ethernet(binding) => binding.endpoints(),
             Self::VendorEthernet(binding) => binding.endpoints(),
+            Self::Iphone(binding) => binding.endpoints(),
             Self::Bluetooth(binding) => binding.endpoints(),
             Self::BluetoothBootloader(binding) => binding.endpoints(),
         }

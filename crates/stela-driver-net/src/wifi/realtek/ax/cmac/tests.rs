@@ -185,3 +185,44 @@ fn cfg_ppdu_status_refuses_cmac_off() {
         assert_eq!(m.trace, [Op::R32(0xC000)]);
     }
 }
+
+#[test]
+fn rtl8852b_cmac_init_takes_its_own_branches() {
+    let mut m = settled();
+    m.set32(0xCC00, 0xFFFF_FFFF);
+    m.set32(0xCC04, 0xFFFF_FFFF);
+    m.set32(0xC804, 0xFF);
+    m.set32(0x9D00, 1 << 11);
+    init_variant(&mut m, Variant::Rtl8852B).unwrap();
+    let writes = m.writes();
+    // Scheduler: SIFS_MACTXEN_T1 = 0x47, the TSF port reset advance, and the
+    // pre-backoff time even with TX_PARTIAL_MODE set.
+    assert!(writes.contains(&Op::W32(0xC33C, 0x47)));
+    assert!(writes.contains(&Op::W32(0xC3FC, 1 << 1)));
+    assert!(writes.contains(&Op::W32(0xC338, 0x18)));
+    // _patch_dis_resp_chk's 8852B branch clears the NAV and CCA checks.
+    assert!(writes.contains(&Op::W32(0xCC00, !0x0038_0000)));
+    // rtw8852b_rrsr_cfgs: RSC in RRSR_CTL_0 [11:10]; no RRSR1 RSC write, but
+    // the 885xB rate enable [11:8] = 3.
+    assert!(
+        writes
+            .iter()
+            .any(|op| matches!(op, Op::W32(0xCC08, v) if v & 0xC00 == 0x800))
+    );
+    assert!(writes.contains(&Op::W32(0xC090, 0x0300)));
+    // RX length from c0_rx_qta 89: 89 * 128 / 512 = 22.
+    assert!(
+        writes
+            .iter()
+            .any(|op| matches!(op, Op::W32(0xCE20, v) if (v >> 16) & 0x3F == 22))
+    );
+    // VHT A-MPDU length and the RX full mode cleared.
+    assert!(writes.contains(&Op::W32(0xC618, 0x3FF80)));
+    assert_eq!(writes.last(), Some(&Op::W8(0xC804, 0xC0)));
+    // The switch gives the RTL8852CE its own sequence.
+    let mut a = settled();
+    let mut b = settled();
+    init(&mut a).unwrap();
+    init_variant(&mut b, Variant::Rtl8852C).unwrap();
+    assert_eq!(a.trace, b.trace);
+}

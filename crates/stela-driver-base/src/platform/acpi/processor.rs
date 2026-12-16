@@ -17,13 +17,15 @@ const ENABLED: u32 = 1;
 const FIXED_HARDWARE: u8 = 0x7f;
 const SYSTEM_IO: u8 = 1;
 /// `ACPI_PROC_CAP_*` bits: C1 by HLT, C1 with processor throttling and
-/// C2/C3 on multiprocessors (together `ACPI_PROC_CAP_C_CAPABILITY_SMP`), and
-/// C1 and C2/C3 entered by MWAIT.
+/// C2/C3 on multiprocessors (together `ACPI_PROC_CAP_C_CAPABILITY_SMP`),
+/// C1 and C2/C3 entered by MWAIT, and the OS handling hardware-controlled
+/// P-states' interrupts itself (`ACPI_PROC_CAP_COLLAB_PROC_PERF`).
 const CAP_C1_HALT: u32 = 0x0002;
 const CAP_SMP_C1PT: u32 = 0x0008;
 const CAP_SMP_C2C3: u32 = 0x0010;
 const CAP_C1_FFH: u32 = 0x0100;
 const CAP_C2C3_FFH: u32 = 0x0200;
+const CAP_COLLAB_PROC_PERF: u32 = 0x1000;
 /// The Intel processor `_OSC` UUID, 4077A616-290C-47BE-9EBD-D87058713953.
 const PROCESSOR_OSC: [u8; 16] = [
     0x16, 0xa6, 0x77, 0x40, 0x0c, 0x29, 0xbe, 0x47, 0x9e, 0xbd, 0xd8, 0x70, 0x58, 0x71, 0x39, 0x53,
@@ -83,14 +85,23 @@ pub fn apic_id(madt: &[u8], id: u32, device: bool) -> Option<u32> {
 /// The processor capabilities this OS declares, as Linux's
 /// `arch_acpi_set_proc_cap_bits` sets the C-state ones: the MWAIT entries
 /// only on a CPU with MWAIT. The P- and T-state bits Linux also sets are
-/// left out, since this OS manages neither.
-pub fn capabilities(mwait: bool) -> u32 {
-    let halt = CAP_SMP_C2C3 | CAP_SMP_C1PT | CAP_C1_HALT;
+/// left out, since this OS takes neither from ACPI.
+///
+/// On a CPU with hardware-controlled P-states (`hwp`) the OS handles their
+/// interrupts, as Linux declares there. Without it Intel's reference
+/// firmware (`GCAP`) writes `SMI_CMD` to hand those interrupts to its system
+/// management code, which did not return on a ThinkPad P14s Gen 1. Linux
+/// never causes that call on such a CPU. This OS keeps the interrupts off
+/// (`stela_boot_core::host_performance`).
+pub fn capabilities(mwait: bool, hwp: bool) -> u32 {
+    let mut capabilities = CAP_SMP_C2C3 | CAP_SMP_C1PT | CAP_C1_HALT;
     if mwait {
-        halt | CAP_C1_FFH | CAP_C2C3_FFH
-    } else {
-        halt
+        capabilities |= CAP_C1_FFH | CAP_C2C3_FFH;
     }
+    if hwp {
+        capabilities |= CAP_COLLAB_PROC_PERF;
+    }
+    capabilities
 }
 
 /// How the firmware learned the processor capabilities.

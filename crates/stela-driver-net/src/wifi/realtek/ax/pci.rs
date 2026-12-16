@@ -41,6 +41,8 @@
 //! a consumed TXBD proves only that the DMA engine read the WD page, and a
 //! release report only that the MAC finished with the frame.
 use super::io::{AxError, AxIo, clear16, clear32, field32, poll32, poll32_atomic, set32};
+use super::pci_8852b;
+use super::variant::Variant;
 use crate::bus::dma::{
     mapping::{Direction, DmaDomain, DmaError},
     memory::{MemoryError, PageSource},
@@ -228,6 +230,8 @@ const RECLAIM_TIMEOUT_US: u64 = 400_000;
 /// One TX channel's registers (`rtw89_pci_ch_dma_addr_set_v1`) and BD RAM
 /// split (`rtw89_bd_ram_table_dual`).
 struct TxRing {
+    /// The channel has a ring (not in `tx_dma_ch_mask`).
+    used: bool,
     num: u32,
     idx: u32,
     bdram: u32,
@@ -239,6 +243,7 @@ struct TxRing {
 
 const fn tx(num: u32, idx: u32, bdram: u32, desa_l: u32, bd_ram: [u32; 3]) -> TxRing {
     TxRing {
+        used: true,
         num,
         idx,
         bdram,
@@ -273,6 +278,114 @@ const RX_TABLE: [(u32, u32, u32); RX_CHANNELS] = [
     (0x1210, 0x1218, 0x1220), // RXQ
     (0x1212, 0x121C, 0x1228), // RPQ
 ];
+
+/// A channel in `tx_dma_ch_mask`: no ring, never touched.
+const UNUSED: TxRing = TxRing {
+    used: false,
+    num: 0,
+    idx: 0,
+    bdram: 0,
+    desa_l: 0,
+    start_idx: 0,
+    max_num: 0,
+    min_num: 0,
+};
+
+/// `rtw89_pci_ch_dma_addr_set` (`pci.c:1093`, the non-V1 `pci.h` registers)
+/// with `rtw89_bd_ram_table_single` (`pci.c:1711`), for `rtw8852b_pci_info`,
+/// whose `tx_dma_ch_mask` leaves ACH4-7, CH10 and CH11 without a ring.
+const TX_TABLE_8852B: [TxRing; TX_CHANNELS] = [
+    tx(0x1024, 0x1058, 0x1200, 0x1110, [0, 5, 2]),  // ACH0
+    tx(0x1026, 0x105C, 0x1204, 0x1118, [5, 5, 2]),  // ACH1
+    tx(0x1028, 0x1060, 0x1208, 0x1120, [10, 5, 2]), // ACH2
+    tx(0x102A, 0x1064, 0x120C, 0x1128, [15, 5, 2]), // ACH3
+    UNUSED,
+    UNUSED,
+    UNUSED,
+    UNUSED,
+    tx(0x1034, 0x1078, 0x1220, 0x1150, [20, 4, 1]), // CH8
+    tx(0x1036, 0x107C, 0x1224, 0x1158, [24, 4, 1]), // CH9
+    UNUSED,
+    UNUSED,
+    tx(0x1038, 0x1080, 0x1228, 0x1160, [28, 4, 1]), // CH12 (FWCMD)
+];
+
+/// `DEF_RXCHADDRS(AX, RXQ/RPQ)` without `_V1`: NUM, IDX, DESA_L.
+const RX_TABLE_8852B: [(u32, u32, u32); RX_CHANNELS] = [
+    (0x1020, 0x1050, 0x1100), // RXQ
+    (0x1022, 0x1054, 0x1108), // RPQ
+];
+
+/// What the ring and DMA-control steps read of `rtw89_pci_info` for a chip:
+/// its ring registers and the stop, busy and index-clear registers of
+/// `rtw89_pci_ctrl_dma_all`, `_poll_dma_all_idle` and `_clr_idx_all_ax`.
+pub(super) struct PciChip {
+    variant: Variant,
+    tx: &'static [TxRing; TX_CHANNELS],
+    rx: &'static [(u32, u32, u32); RX_CHANNELS],
+    /// `dma_io_stop`: set to stop, cleared to start.
+    io_stop: (u32, u32),
+    /// `rxhci_en_bit | txhci_en_bit` of `init_cfg_reg` (0x1000).
+    hci_en: u32,
+    /// `dma_stop1` (the RTL8852C's `dma_stop2` is in its own path).
+    stop1: (u32, u32),
+    /// `dma_busy1`, `dma_busy2_reg` (CH10, CH11) and `dma_busy3_reg`.
+    busy1: (u32, u32),
+    busy2: Option<u32>,
+    busy3: u32,
+    /// `rtw89_pci_clr_idx_all_ax`'s TXBD_RWPTR_CLR1 bits, its CLR2 register
+    /// (CH10, CH11) and `rxbd_rwptr_clr_reg`.
+    clr1: u32,
+    clr2: Option<u32>,
+    rx_clr: u32,
+    /// `wp_sel_addr` is set: `rtw89_pci_init_wp_16sel` runs.
+    wp_sel: bool,
+}
+
+const RTL8852C_PCI: PciChip = PciChip {
+    variant: Variant::Rtl8852C,
+    tx: &TX_TABLE,
+    rx: &RX_TABLE,
+    io_stop: (R_AX_HAXI_INIT_CFG1, B_AX_STOP_AXI_MST),
+    hci_en: B_AX_RXHCI_EN_V1 | B_AX_TXHCI_EN_V1,
+    stop1: (R_AX_HAXI_DMA_STOP1, B_AX_TX_STOP1_MASK),
+    busy1: (R_AX_HAXI_DMA_BUSY1, DMA_BUSY1_CHECK),
+    busy2: Some(R_AX_HAXI_DMA_BUSY2),
+    busy3: R_AX_HAXI_DMA_BUSY3,
+    clr1: B_AX_CLR_TXBD_IDX1,
+    clr2: Some(R_AX_TXBD_RWPTR_CLR2_V1),
+    rx_clr: R_AX_RXBD_RWPTR_CLR_V1,
+    wp_sel: true,
+};
+
+/// `rtw8852b_pci_info` (`rtw8852be.c:13-67`).
+const RTL8852B_PCI: PciChip = PciChip {
+    variant: Variant::Rtl8852B,
+    tx: &TX_TABLE_8852B,
+    rx: &RX_TABLE_8852B,
+    // R_AX_PCIE_DMA_STOP1 (0x1010) B_AX_STOP_PCIEIO.
+    io_stop: (0x1010, B_AX_STOP_PCIEIO),
+    // B_AX_RXHCI_EN (bit 13) | B_AX_TXHCI_EN (bit 11).
+    hci_en: 1 << 13 | 1 << 11,
+    // B_AX_TX_STOP1_MASK_V1: ACH0-3, CH8, CH9, CH12.
+    stop1: (0x1010, 0x0007_0F00),
+    // R_AX_PCIE_DMA_BUSY1, DMA_BUSY1_CHECK_V1; RXQ/RPQ busy in the same register.
+    busy1: (0x101C, 0x0007_0F00),
+    busy2: None,
+    busy3: 0x101C,
+    // ACH0-3, CH8, CH9, CH12; R_AX_RXBD_RWPTR_CLR (0x1018).
+    clr1: 0x070F,
+    clr2: None,
+    rx_clr: 0x1018,
+    wp_sel: false,
+};
+
+const fn pci_chip(variant: Variant) -> &'static PciChip {
+    match variant {
+        Variant::Rtl8852C => &RTL8852C_PCI,
+        Variant::Rtl8852B => &RTL8852B_PCI,
+    }
+}
 
 /// The 8-byte `struct rtw89_pci_tx_bd_32` of `rtw89_pci_fwcmd_submit`:
 /// le16 length, le16 opt = LS | dma`[39:32]` << 6, le32 dma`[31:0]`.
@@ -351,6 +464,8 @@ pub struct Rings {
     /// RXQ polls that found the ring full, saturating; see
     /// [`Rings::rxq_full_batches`].
     rxq_full: Cell<u16>,
+    /// The chip's ring registers.
+    chip: &'static PciChip,
 }
 
 impl Rings {
@@ -368,6 +483,19 @@ impl Rings {
     pub unsafe fn install(
         source: &dyn PageSource,
         domain: Arc<dyn DmaDomain>,
+    ) -> Result<Self, AxError> {
+        // SAFETY: the caller's contract, forwarded unchanged.
+        unsafe { Self::install_variant(source, domain, Variant::Rtl8852C) }
+    }
+
+    /// [`Rings::install`] for `variant`'s ring registers.
+    ///
+    /// # Safety
+    /// [`Rings::install`]'s contract.
+    pub unsafe fn install_variant(
+        source: &dyn PageSource,
+        domain: Arc<dyn DmaDomain>,
+        variant: Variant,
     ) -> Result<Self, AxError> {
         let tx = Allocation::new(
             source,
@@ -412,6 +540,7 @@ impl Rings {
             data_hw: Default::default(),
             rx_host: Default::default(),
             rxq_full: Cell::new(0),
+            chip: pci_chip(variant),
         };
         zero(&rings.tx, TX_CHANNELS * TX_RING_BYTES)?;
         rings
@@ -434,6 +563,11 @@ impl Rings {
             .dma
             .sync_for_device(0..RX_CHANNELS * RX_RING_STRIDE)?;
         Ok(rings)
+    }
+
+    /// The chip these rings were installed for.
+    pub fn variant(&self) -> Variant {
+        self.chip.variant
     }
 
     /// The firmware command queue. `pre_init` must have succeeded first.
@@ -470,7 +604,10 @@ impl Rings {
     /// behind after them is passed over, as Linux only logs it. Nothing is
     /// written and no TXBD is taken back; only a failed read is an error.
     pub fn flush_tx<I: AxIo + ?Sized>(&self, io: &mut I) -> Result<(), AxError> {
-        for (ring, entry) in TX_TABLE.iter().enumerate().take(CH12) {
+        for (ring, entry) in self.chip.tx.iter().enumerate().take(CH12) {
+            if !entry.used {
+                continue;
+            }
             let wp = match ring {
                 0..=3 => self.data_host[ring].get(),
                 8 => self.data_host[TxChannel::Ch8.slot()].get(),
@@ -569,6 +706,9 @@ pub unsafe fn pre_init<I: AxIo + ?Sized>(
     cut: u8,
     rings: &Rings,
 ) -> Result<(), AxError> {
+    if rings.chip.variant == Variant::Rtl8852B {
+        return pre_init_8852b(io, rings);
+    }
     rings.ch12_ready.set(false);
     rings.data_ready.set(false);
     // rtw89_pci_ber: only on the Dell RTW89_QUIRK_PCI_BER DMI models.
@@ -681,6 +821,9 @@ pub fn post_init<I: AxIo + ?Sized>(io: &mut I, ltr: bool) -> Result<(), AxError>
 /// in range, so `clr_idx_all` fails only in a test model, never after a
 /// write has landed.
 pub fn deinit<I: AxIo + ?Sized>(io: &mut I, rings: &Rings, ltr: bool) -> Result<(), AxError> {
+    if rings.chip.variant == Variant::Rtl8852B {
+        return deinit_8852b(io, rings);
+    }
     rings.ch12_ready.set(false);
     rings.data_ready.set(false);
     let wake = clear32(io, R_AX_HCI_OPT_CTRL, BIT_WAKE_CTRL);
@@ -749,6 +892,130 @@ fn ltr_set_v1<I: AxIo + ?Sized>(io: &mut I, en: bool) -> Result<(), AxError> {
 pub(crate) fn stop_dma<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
     set32(io, R_AX_HAXI_DMA_STOP1, B_AX_STOP_WPDMA)?;
     ctrl_dma_all(io, false)
+}
+
+/// `rtw89_pci_ops_mac_pre_init_ax` (`pci.c:3070-3144`) for an RTL8852BE
+/// (`rings` installed for it): the 885xB PHY steps
+/// ([`pci_8852b::phy_pre_init`]), then the DMA stop, idle wait, index clear,
+/// mode, rings, BD RAM reset and the TX DMA of every channel but CH12
+/// stopped, as the RTL8852C's, through its non-V1 registers.
+fn pre_init_8852b<I: AxIo + ?Sized>(io: &mut I, rings: &Rings) -> Result<(), AxError> {
+    let c = rings.chip;
+    rings.ch12_ready.set(false);
+    rings.data_ready.set(false);
+    pci_8852b::phy_pre_init(io, (R_AX_HCI_OPT_CTRL, BIT_WAKE_CTRL))?;
+    // pci.c:3113-3123.
+    set32(io, c.stop1.0, B_AX_STOP_WPDMA)?;
+    ctrl_dma_all_chip(io, c, false)?;
+    poll_dma_all_idle_chip(io, c)?;
+    clr_idx_all_chip(io, c)?;
+    restart_host_indices(rings);
+    pci_8852b::mode_op(io)?;
+    reset_trx_rings(io, rings)?;
+    rst_bdram(io)?;
+    // rtw89_pci_ctrl_txdma_ch_ax(false) (no dma_stop2), then _fw_ch_ax(true).
+    set32(io, c.stop1.0, c.stop1.1)?;
+    clear32(io, c.stop1.0, B_AX_STOP_CH12)?;
+    ctrl_dma_all_chip(io, c, true)?;
+    rings.ch12_ready.set(true);
+    rings.data_ready.set(true);
+    Ok(())
+}
+
+/// [`post_init`] for `variant`. The RTL8852BE runs `rtw89_pci_ltr_set`, then
+/// the 885xB address-info mode (`pci.c:3249-3253`), then the TX DMA and PCI
+/// IO release.
+pub fn post_init_variant<I: AxIo + ?Sized>(
+    io: &mut I,
+    variant: Variant,
+    ltr: bool,
+) -> Result<(), AxError> {
+    if variant == Variant::Rtl8852C {
+        return post_init(io, ltr);
+    }
+    let c = pci_chip(variant);
+    if ltr {
+        pci_8852b::ltr_set(io)?;
+    }
+    pci_8852b::addr_info_8b(io)?;
+    clear32(io, c.stop1.0, c.stop1.1)?;
+    clear32(io, c.stop1.0, B_AX_STOP_WPDMA | B_AX_STOP_PCIEIO)
+}
+
+/// [`deinit`] for an RTL8852BE: `rtw89_pci_ltr_set(false)` does nothing, so
+/// the wake clear, the DMA stop and the index clear, in that order.
+fn deinit_8852b<I: AxIo + ?Sized>(io: &mut I, rings: &Rings) -> Result<(), AxError> {
+    let c = rings.chip;
+    rings.ch12_ready.set(false);
+    rings.data_ready.set(false);
+    let wake = clear32(io, R_AX_HCI_OPT_CTRL, BIT_WAKE_CTRL);
+    let dma = ctrl_dma_all_chip(io, c, false);
+    let indices = clr_idx_all_chip(io, c);
+    if indices.is_ok() {
+        for host in &rings.rx_host {
+            host.set(0);
+        }
+    }
+    wake.and(dma).and(indices)
+}
+
+/// [`stop_dma`] for `variant`.
+pub(crate) fn stop_dma_variant<I: AxIo + ?Sized>(
+    io: &mut I,
+    variant: Variant,
+) -> Result<(), AxError> {
+    if variant == Variant::Rtl8852C {
+        return stop_dma(io);
+    }
+    let c = pci_chip(variant);
+    set32(io, c.stop1.0, B_AX_STOP_WPDMA)?;
+    ctrl_dma_all_chip(io, c, false)
+}
+
+/// `rtw89_pci_ctrl_dma_all` (`pci.c:2114`) through `c`'s registers.
+fn ctrl_dma_all_chip<I: AxIo + ?Sized>(
+    io: &mut I,
+    c: &PciChip,
+    enable: bool,
+) -> Result<(), AxError> {
+    if enable {
+        clear32(io, c.io_stop.0, c.io_stop.1)?;
+        set32(io, R_AX_HAXI_INIT_CFG1, c.hci_en)
+    } else {
+        set32(io, c.io_stop.0, c.io_stop.1)?;
+        clear32(io, R_AX_HAXI_INIT_CFG1, c.hci_en)
+    }
+}
+
+/// `rtw89_pci_poll_dma_all_idle` (`pci.c:2934`) through `c`'s registers.
+fn poll_dma_all_idle_chip<I: AxIo + ?Sized>(io: &mut I, c: &PciChip) -> Result<(), AxError> {
+    let mut waits = [(c.busy1.0, c.busy1.1), (0, 0), (c.busy3, DMA_BUSY3_CHECK)];
+    if let Some(busy2) = c.busy2 {
+        waits[1] = (busy2, DMA_BUSY2_CHECK);
+    }
+    for (reg, mask) in waits {
+        if reg == 0 {
+            continue;
+        }
+        poll32(
+            io,
+            reg,
+            mask,
+            0,
+            IDLE_POLL_INTERVAL_US,
+            IDLE_POLL_TIMEOUT_US,
+        )?;
+    }
+    Ok(())
+}
+
+/// `rtw89_pci_clr_idx_all_ax` (`pci.c:2867`) through `c`'s registers.
+fn clr_idx_all_chip<I: AxIo + ?Sized>(io: &mut I, c: &PciChip) -> Result<(), AxError> {
+    set32(io, R_AX_TXBD_RWPTR_CLR1, c.clr1)?;
+    if let Some(clr2) = c.clr2 {
+        set32(io, clr2, B_AX_CLR_TXBD_IDX2)?;
+    }
+    set32(io, c.rx_clr, B_AX_CLR_RXBD_IDX)
 }
 
 /// `rtw89_pci_ctrl_dma_all` (`pci.c:2114`): `dma_io_stop`, then the
@@ -873,17 +1140,24 @@ fn reset_trx_rings<I: AxIo + ?Sized>(io: &mut I, rings: &Rings) -> Result<(), Ax
     let rx = [rings.rx_ring(0)?, rings.rx_ring(1)?];
     // The first ring address store publishes the rings.
     rings.programmed.set(true);
-    for (channel, address) in TX_TABLE.iter().zip(tx) {
+    for (channel, address) in rings.chip.tx.iter().zip(tx) {
+        // `tx_dma_ch_mask` (`pci.c:1785`).
+        if !channel.used {
+            continue;
+        }
         io.write16(channel.num, TX_ENTRIES as u16)?;
         let bd_ram = channel.start_idx | channel.max_num << 8 | channel.min_num << 16;
         io.write32(channel.bdram, bd_ram)?;
         io.write32(channel.desa_l, address)?;
         io.write32(channel.desa_l + 4, 0)?;
     }
-    for (&(num, _idx, desa_l), address) in RX_TABLE.iter().zip(rx) {
+    for (&(num, _idx, desa_l), address) in rings.chip.rx.iter().zip(rx) {
         io.write16(num, RX_ENTRIES as u16)?;
         io.write32(desa_l, address)?;
         io.write32(desa_l + 4, 0)?;
+    }
+    if !rings.chip.wp_sel {
+        return Ok(());
     }
     for i in (0..16u32).step_by(4) {
         let value = i | (i + 1) << 8 | (i + 2) << 16 | (i + 3) << 24;
@@ -938,7 +1212,7 @@ impl Ch12<'_> {
         // rtw89_pci_tx_bd_ring_update: advance and wrap the host index.
         let host = ((slot + 1) % TX_ENTRIES) as u16;
         rings.ch12_host.set(host);
-        let idx = TX_TABLE[CH12].idx;
+        let idx = rings.chip.tx[CH12].idx;
         io.write16(idx, host)?;
         poll32(
             io,
@@ -975,6 +1249,21 @@ pub const MAX_TX_FRAME: usize = 2044;
 /// [`Txq::submit`] refuses a head whose body dword 0 lacks WD_INFO_EN.
 /// Linux sets it on every management and data frame (`core.c:925`, `:1149`).
 pub const WD_HEAD_BYTES: usize = 56;
+/// The RTL8852BE's WD head: `struct rtw89_txwd_body` (24 bytes) then
+/// `struct rtw89_txwd_info` (24), its `txwd_body_size` and `txwd_info_size`
+/// (rtw8852b.c:1059-1060, core.h:1095-1133), required as [`WD_HEAD_BYTES`]'s
+/// info is.
+pub const WD_HEAD_BYTES_V0: usize = 48;
+/// A frame's WD head, as the chip's `fill_txdesc` lays it out: the
+/// RTL8852CE's `rtw89_core_fill_txdesc_v1` or the RTL8852BE's
+/// `rtw89_core_fill_txdesc` (rtw8852c.c:3103, rtw8852b.c:888).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WdHead {
+    /// The RTL8852CE's body v1 and info.
+    V1([u8; WD_HEAD_BYTES]),
+    /// The RTL8852BE's body and info.
+    V0([u8; WD_HEAD_BYTES_V0]),
+}
 /// `RTW89_TX_DONE` (`core.h:4676`): the frame was acknowledged.
 pub const TX_DONE: u8 = 0;
 
@@ -997,6 +1286,15 @@ const TXWP_VALID: u16 = 1 << 15;
 const WD_INFO_EN: u32 = 1 << 22;
 /// `B_PCIADDR_LS_V1_MASK` (`pci.h:1500`).
 const PCIADDR_LS_V1: u16 = 1 << 15;
+/// `struct rtw89_pci_tx_addr_info_32` (`pci.h:1488-1492`), the RTL8852BE's
+/// (`rtw89_pci_fill_txaddr_info`, rtw8852be.c:51), and its option bits
+/// `RTW89_PCI_ADDR_MSDU_LS` and `RTW89_PCI_ADDR_NUM` (`pci.h:1483-1486`).
+const ADDR_INFO_V0_BYTES: usize = 8;
+const PCI_ADDR_MSDU_LS: u16 = 1 << 15;
+const PCI_ADDR_NUM_1: u16 = 1;
+/// The RTL8852BE's `txwd->len`: head, wp_info and one addr_info (64).
+const WD_BYTES_V0: usize = WD_HEAD_BYTES_V0 + WP_INFO_BYTES + ADDR_INFO_V0_BYTES;
+const _: () = assert!(WD_BYTES_V0 <= WD_PAGE_BYTES);
 
 // The RPQ buffer: `struct rtw89_pci_rxbd_info` (`pci.h:1536-1538`), the AX
 // RX descriptor's first dword (`txrx.h:351-352`) and the RPP dword
@@ -1216,7 +1514,7 @@ impl Txq<'_> {
         if wp == rp {
             return Ok(());
         }
-        let idx = TX_TABLE[self.ch.ring()].idx;
+        let idx = rings.chip.tx[self.ch.ring()].idx;
         let value = io.read32(idx)?;
         if value == u32::MAX {
             return Err(AxError::AllOnes { register: idx });
@@ -1280,6 +1578,36 @@ impl Txq<'_> {
         head: &[u8; WD_HEAD_BYTES],
         payload: &[u8],
     ) -> Result<Option<u8>, AxError> {
+        // SAFETY: the caller's contract, forwarded unchanged.
+        unsafe { self.submit_head(io, &WdHead::V1(*head), payload) }
+    }
+
+    /// [`Txq::submit`] for either chip's [`WdHead`], which must be the
+    /// rings' own chip's (`Tx("a WD head of another chip")` otherwise,
+    /// before anything is touched). A [`WdHead::V1`] is submitted exactly as
+    /// [`Txq::submit`] describes. A [`WdHead::V0`], the RTL8852BE's, goes as
+    /// `rtw89_pci_txwd_submit` lays it out with its `txwd_body_size` 24 and
+    /// `txwd_info_size` 24 (rtw8852b.c:1059-1060, `pci.c:1523-1540`): the
+    /// 48-byte head, wp_info at byte 48, and one `rtw89_pci_tx_addr_info_32`
+    /// of `rtw89_pci_fill_txaddr_info` (`pci.c:1438-1455`) at byte 56:
+    /// length, option `MSDU_LS | ADDR_NUM(1)` with the address's upper 32
+    /// bits (0: the slot is below 4 GiB), the address; the TXBD length is
+    /// 64. The same [`MAX_TX_FRAME`] bound applies, as the payload slot is
+    /// the same.
+    ///
+    /// # Safety
+    /// [`Txq::submit`]'s.
+    pub unsafe fn submit_head<I: AxIo + ?Sized>(
+        &mut self,
+        io: &mut I,
+        head: &WdHead,
+        payload: &[u8],
+    ) -> Result<Option<u8>, AxError> {
+        let (head, wd_bytes): (&[u8], usize) = match (head, self.rings.chip.variant) {
+            (WdHead::V1(head), Variant::Rtl8852C) => (head, WD_BYTES),
+            (WdHead::V0(head), Variant::Rtl8852B) => (head, WD_BYTES_V0),
+            _ => return Err(AxError::Tx("a WD head of another chip")),
+        };
         if payload.is_empty() {
             return Err(AxError::Tx("empty frame"));
         }
@@ -1313,15 +1641,24 @@ impl Txq<'_> {
         let slot_dma = (base + slot_at as u64) as u32;
         // rtw89_pci_enqueue_txwd zeroes a page as it returns (pci.h:1726).
         let mut wd = [0u8; WD_PAGE_BYTES];
-        wd[..WD_HEAD_BYTES].copy_from_slice(head);
-        let wp_info = WD_HEAD_BYTES;
+        wd[..head.len()].copy_from_slice(head);
+        let wp_info = head.len();
         wd[wp_info..wp_info + 2].copy_from_slice(&(page as u16 | TXWP_VALID).to_le_bytes());
-        // rtw89_pci_fill_txaddr_info_v1: one entry, HIGH_SEL 0, LS.
         let addr = wp_info + WP_INFO_BYTES;
-        let length_opt = payload.len() as u16 | PCIADDR_LS_V1;
-        wd[addr..addr + 2].copy_from_slice(&length_opt.to_le_bytes());
-        wd[addr + 2..addr + 4].copy_from_slice(&(slot_dma as u16).to_le_bytes());
-        wd[addr + 4..addr + 6].copy_from_slice(&((slot_dma >> 16) as u16).to_le_bytes());
+        if wd_bytes == WD_BYTES {
+            // rtw89_pci_fill_txaddr_info_v1: one entry, HIGH_SEL 0, LS.
+            let length_opt = payload.len() as u16 | PCIADDR_LS_V1;
+            wd[addr..addr + 2].copy_from_slice(&length_opt.to_le_bytes());
+            wd[addr + 2..addr + 4].copy_from_slice(&(slot_dma as u16).to_le_bytes());
+            wd[addr + 4..addr + 6].copy_from_slice(&((slot_dma >> 16) as u16).to_le_bytes());
+        } else {
+            // rtw89_pci_fill_txaddr_info: one entry, MSDU_LS, ADDR_NUM 1,
+            // HIGH 0.
+            let option = PCI_ADDR_MSDU_LS | PCI_ADDR_NUM_1;
+            wd[addr..addr + 2].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+            wd[addr + 2..addr + 4].copy_from_slice(&option.to_le_bytes());
+            wd[addr + 4..addr + 8].copy_from_slice(&slot_dma.to_le_bytes());
+        }
         pools.memory.write(wd_at, &wd)?;
         pools.memory.write(slot_at, payload)?;
         pools
@@ -1336,7 +1673,7 @@ impl Txq<'_> {
         let bd = (ch.ring() * TX_ENTRIES + entry) * BD_BYTES;
         // From here the TXBD may name the pool: it is never unmapped.
         pools.memory.published = true;
-        rings.tx.write(bd, &encode_txbd(WD_BYTES as u16, wd_dma))?;
+        rings.tx.write(bd, &encode_txbd(wd_bytes as u16, wd_dma))?;
         rings.tx.dma.sync_for_device(bd..bd + BD_BYTES)?;
         let pool = &mut pools.channels[slot];
         pool.pages[page] = Page {
@@ -1349,7 +1686,7 @@ impl Txq<'_> {
         let host = ((entry + 1) % TX_ENTRIES) as u16;
         rings.data_host[slot].set(host);
         fence(Ordering::Release);
-        io.write16(TX_TABLE[ch.ring()].idx, host)?;
+        io.write16(rings.chip.tx[ch.ring()].idx, host)?;
         Ok(Some(page as u8))
     }
 }
@@ -1538,7 +1875,7 @@ unsafe fn poll_rx<I: AxIo + ?Sized>(
     last_hw: &mut u16,
     each: &mut dyn FnMut(&[u8]) -> Result<(), AxError>,
 ) -> Result<usize, AxError> {
-    let idx = RX_TABLE[ring].1;
+    let idx = rings.chip.rx[ring].1;
     let value = io.read32(idx)?;
     if value == u32::MAX {
         return Err(AxError::AllOnes { register: idx });

@@ -92,6 +92,17 @@ pub const SECONDARY: usize = 6;
 pub const RECORD_BYTES: usize = 0x6e0;
 /// `swap_submit_dcp`'s input size.
 pub const SUBMIT_BYTES: usize = 0x1d30;
+/// How much longer 26C62's (link version 214) `IOMFBSwapRec` is, 0x830
+/// bytes: `swap_submit_dcp` (0x1e80 bytes there) copies that much and packs
+/// every later argument 0x150 bytes further on.
+pub const RECORD_GROWTH_214: usize = 0x150;
+/// How far 26C62 moved the record's fields from the swap id on: 0x40 bytes
+/// were added before it. Measured on its first swaps in QEMU (2026-12-15):
+/// swap id 1 at +0xd8, surface 3 at +0xdc, 1280x800 rectangles at +0xec and
+/// +0x14c, enable and ready masks 7 at +0x18c and +0x190, each 0x40 past
+/// 26B123's; the timestamps before the swap id stay. The rest of the growth
+/// is past the background color, which the model reads at the same shift.
+pub const HEAD_SHIFT_214: usize = 0x40;
 
 /// Input offsets of the packed arguments.
 pub const SURFACES: usize = RECORD_BYTES;
@@ -491,18 +502,29 @@ impl Submission {
     /// record, a secondary surface, enable bits outside layers 0..3 and
     /// `DCP_REMOVE_LAYERS`.
     pub fn parse(input: &[u8]) -> Result<Self> {
-        if input.len() != SUBMIT_BYTES {
-            return Err(refuse!("DCP swap_submit_dcp input is not 0x1d30 bytes"));
-        }
-        if input[RECORD_NULL] != 0 {
+        // How far the arguments after the record moved on this interface.
+        let grown = match input.len().checked_sub(SUBMIT_BYTES) {
+            Some(grown @ (0 | RECORD_GROWTH_214)) => grown,
+            _ => {
+                return Err(refuse!(
+                    "DCP swap_submit_dcp input is neither 0x1d30 nor 0x1e80 bytes"
+                ));
+            }
+        };
+        // The record's fields from the swap id on.
+        let head = match grown {
+            0 => 0,
+            _ => HEAD_SHIFT_214,
+        };
+        if input[grown + RECORD_NULL] != 0 {
             return Err(refuse!("DCP swap_submit_dcp carries no IOMFBSwapRec"));
         }
-        if input[SECONDARY_NULL..SECONDARY_NULL + SECONDARY].contains(&0) {
+        if input[grown + SECONDARY_NULL..][..SECONDARY].contains(&0) {
             return Err(refuse!(
                 "DCP swap carries a secondary surface, which the model does not compose"
             ));
         }
-        let enabled = u32_at(input, ENABLED);
+        let enabled = u32_at(input, head + ENABLED);
         if enabled & !(REMOVE_LAYERS | ((1 << LAYERS) - 1)) != 0 {
             return Err(refuse!(
                 "DCP swap enables a layer outside the four the record carries"
@@ -510,26 +532,28 @@ impl Submission {
         }
         let mut layers = [None; LAYERS];
         for (index, slot) in layers.iter_mut().enumerate() {
-            if input[SURFACE_NULL + index] != 0 {
+            if input[grown + SURFACE_NULL + index] != 0 {
                 continue;
             }
-            let dva = u64_at(input, DVAS + index * 8);
-            let at = SURFACES + index * SURFACE_BYTES;
+            let dva = u64_at(input, grown + DVAS + index * 8);
+            let at = grown + SURFACES + index * SURFACE_BYTES;
             *slot = Some(Layer {
                 record: Record::parse(&input[at..at + SURFACE_BYTES])?,
                 dva,
-                source: rect_at(input, SOURCE_RECTS + index * 16),
-                destination: rect_at(input, DESTINATION_RECTS + index * 16),
-                id: u32_at(input, SURFACE_IDS + index * 4),
+                source: rect_at(input, head + SOURCE_RECTS + index * 16),
+                destination: rect_at(input, head + DESTINATION_RECTS + index * 16),
+                id: u32_at(input, head + SURFACE_IDS + index * 4),
             });
         }
         Ok(Self {
-            swap_id: u32_at(input, SWAP_ID),
+            swap_id: u32_at(input, head + SWAP_ID),
             requested: u64_at(input, REQUESTED),
             enabled,
-            background: u32_at(input, BACKGROUND),
-            ready: u32_at(input, READY),
-            surface_ids: core::array::from_fn(|index| u32_at(input, SURFACE_IDS + index * 4)),
+            background: u32_at(input, head + BACKGROUND),
+            ready: u32_at(input, head + READY),
+            surface_ids: core::array::from_fn(|index| {
+                u32_at(input, head + SURFACE_IDS + index * 4)
+            }),
             layers,
         })
     }
@@ -638,6 +662,66 @@ pub mod tests {
         let mut cleared = input.clone();
         cleared[SURFACE_NULL + 1] = 1;
         assert_eq!(Submission::parse(&cleared).unwrap().fenced(), 0);
+    }
+
+    #[test]
+    fn a_submit_with_the_longer_record_reads_the_same_swap() {
+        let short = submission(7, &[(0, 4, 2, 0x8000), (2, 8, 4, 0x9000)]);
+        // 26C62: 0x40 bytes before the swap id, the rest at the record's end.
+        let mut long = short.clone();
+        let tail = RECORD_GROWTH_214 - HEAD_SHIFT_214;
+        long.splice(RECORD_BYTES..RECORD_BYTES, core::iter::repeat_n(0xee, tail));
+        long.splice(SWAP_ID..SWAP_ID, core::iter::repeat_n(0xee, HEAD_SHIFT_214));
+        assert_eq!(
+            super::super::abi::interface(214)
+                .unwrap()
+                .method(b"A457")
+                .unwrap()
+                .input as usize,
+            long.len()
+        );
+        assert_eq!(
+            Submission::parse(&long).unwrap(),
+            Submission::parse(&short).unwrap()
+        );
+        // Any other length is no known interface's.
+        long.pop();
+        assert!(Submission::parse(&long).is_err());
+        assert!(Submission::parse(&short[1..]).is_err());
+    }
+
+    /// The first swap a 26C62 guest submitted (2026-12-15), its nonzero
+    /// words as they were.
+    #[test]
+    fn the_first_26c62_swap_reads_as_it_was_sent() {
+        let mut input = alloc::vec![0u8; SUBMIT_BYTES + RECORD_GROWTH_214];
+        let mut word =
+            |at: usize, value: u32| input[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        for (at, value) in [
+            (0x30, 0x3c2d_1ea9),
+            (0xd8, 1),
+            (0xdc, 3),
+            (0xe0, 1),
+            (0xf4, 1280),
+            (0xf8, 800),
+            (0x104, 1280),
+            (0x108, 800),
+            (0x154, 1280),
+            (0x158, 800),
+            (0x164, 1280),
+            (0x168, 800),
+            (0x18c, 7),
+            (0x190, 7),
+        ] {
+            word(at, value);
+        }
+        let grown = RECORD_GROWTH_214;
+        // Every surface pointer null: the trace's null flags.
+        input[grown + SURFACE_NULL..][..LAYERS + SECONDARY].fill(1);
+        let parsed = Submission::parse(&input).unwrap();
+        assert_eq!(parsed.swap_id, 1);
+        assert_eq!(parsed.surface_ids, [3, 1, 0, 0]);
+        assert_eq!((parsed.enabled, parsed.ready), (7, 7));
     }
 
     #[test]

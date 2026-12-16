@@ -36,8 +36,9 @@
 use super::assoc::{AddrCam, CamKeys, RaInfo};
 use super::chan::HwBand;
 use super::elements::RfPath;
-use super::fwdl::{RX_TYPE_H2C, descriptor};
+use super::fwdl::{RX_TYPE_H2C, descriptor_for};
 use super::io::AxError;
+use super::variant::Variant;
 use alloc::vec::Vec;
 
 /// `H2C_HDR_*` (`fw.h:4673-4683`).
@@ -55,6 +56,9 @@ pub(super) const H2C_FUNC_LOG_CFG: u8 = 0;
 /// `H2C_FUNC_MAC_CCTLINFO_UD_V1` (`fw.h:4744-4748`, `rtw8852c.c:3260`).
 pub(super) const H2C_CL_MAC_FR_EXCHG: u8 = 5;
 pub(super) const H2C_FUNC_MAC_CCTLINFO_UD_V1: u8 = 0xA;
+/// 8852B's `h2c_cctl_func_id`, `H2C_FUNC_MAC_CCTLINFO_UD` (`fw.h:4745`,
+/// `rtw8852b.c:1055`).
+pub(super) const H2C_FUNC_MAC_CCTLINFO_UD: u8 = 0x2;
 /// 8852C's `h2c_dctl_sec_cam`, `rtw89_fw_h2c_dctl_sec_cam_v1`'s func
 /// `H2C_FUNC_MAC_DCTLINFO_UD_V1` (`fw.h:4747`, `rtw8852c.c:3112`).
 pub(super) const H2C_FUNC_MAC_DCTLINFO_UD_V1: u8 = 0x9;
@@ -99,6 +103,10 @@ pub const H2C_FUNC_OUTSRC_RA_MACIDCFG: u8 = 0;
 /// `H2C_CL_OUTSRC_RF_REG_A` and `_B` (`fw.h:4890-4891`).
 pub const H2C_CL_OUTSRC_RF_REG_A: u8 = 8;
 pub const H2C_CL_OUTSRC_RF_REG_B: u8 = 9;
+/// `H2C_CL_OUTSRC_RF_FW_NOTIFY` and `H2C_FUNC_OUTSRC_RF_GET_MCCCH`
+/// (`fw.h:4892-4893`).
+pub const H2C_CL_OUTSRC_RF_FW_NOTIFY: u8 = 0xA;
+pub const H2C_FUNC_OUTSRC_RF_GET_MCCCH: u8 = 0x2;
 
 /// `fw.c:5321`: the OFLD_CFG payload.
 pub const OFLD_CFG: [u8; 8] = [0x09, 0, 0, 0, 0x5E, 0, 0, 0];
@@ -206,18 +214,28 @@ impl ScanChannel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct H2c {
     seq: u8,
+    /// Whose FWCMD descriptor the packets carry.
+    variant: Variant,
 }
 
 impl H2c {
     /// The state after a download: the next H2C carries seq 0.
     pub fn after_download() -> Self {
-        Self { seq: 0 }
+        Self::after_download_variant(Variant::Rtl8852C)
+    }
+
+    /// [`H2c::after_download`] for `variant`'s FWCMD descriptor.
+    pub fn after_download_variant(variant: Variant) -> Self {
+        Self { seq: 0, variant }
     }
 
     /// The state whose next H2C carries `seq`.
     #[cfg(test)]
     pub fn at(seq: u8) -> Self {
-        Self { seq }
+        Self {
+            seq,
+            variant: Variant::Rtl8852C,
+        }
     }
 
     /// One CH12 packet with DONE_ACK as `dack` asks and no REC_ACK beyond
@@ -257,7 +275,11 @@ impl H2c {
             | if rack { H2C_HDR_REC_ACK } else { 0 }
             | if dack { H2C_HDR_DONE_ACK } else { 0 };
         let mut p = Vec::with_capacity(16 + H2C_HEADER_LEN + payload.len());
-        p.extend_from_slice(&descriptor(H2C_HEADER_LEN + payload.len(), RX_TYPE_H2C));
+        p.extend_from_slice(&descriptor_for(
+            self.variant,
+            H2C_HEADER_LEN + payload.len(),
+            RX_TYPE_H2C,
+        ));
         p.extend_from_slice(&hdr0.to_le_bytes());
         p.extend_from_slice(&hdr1.to_le_bytes());
         p.extend_from_slice(payload);
@@ -313,6 +335,26 @@ impl H2c {
         self.packet(H2C_CAT_OUTSRC, class, page, false, &payload)
     }
 
+    /// `rtw89_fw_h2c_rf_ntfy_mcc` (`fw.c:8123-8180`) as an RTL8852BE's
+    /// `rtw8852b_rfk_channel` sends it with one channel context: OUTSRC /
+    /// RF_FW_NOTIFY / RF_GET_MCCCH, rack 0, dack 0, the 20-byte
+    /// `rtw89_fw_h2c_rf_get_mccch` (`fw.h:4911-4917`; the RTL8852B's firmware
+    /// has no `RFK_NTFY_MCC_V0`): `ch_0_0` and `ch_0_1` `rfk_mcc.ch[0]`,
+    /// `ch_1_0` and `ch_1_1` `ch[1]`, `current_channel` `ch[table_idx]`.
+    /// With one channel context `rtw8852b_mcc_get_ch_info` always picks
+    /// entry 0 (`rtw89_rfk_chan_lookup` finds it or replaces it), so `ch[0]`
+    /// is `channel` and `ch[1]` stays 0, as `rtw8852b_rfk_init` cleared it.
+    pub fn rf_ntfy_mcc(&mut self, channel: u8) -> (u8, Vec<u8>) {
+        let ch = u32::from(channel);
+        self.packet(
+            H2C_CAT_OUTSRC,
+            H2C_CL_OUTSRC_RF_FW_NOTIFY,
+            H2C_FUNC_OUTSRC_RF_GET_MCCCH,
+            false,
+            &le_words(&[ch, ch, 0, 0, ch]),
+        )
+    }
+
     /// `rtw89_fw_h2c_fw_log(false)`: MAC / FW_INFO / LOG_CFG, rack 0,
     /// dack 0, 12 bytes. w0 = level `RTW89_FW_LOG_LEVEL_LOUD` (4) `[7:0]` |
     /// path `BIT(RTW89_FW_LOG_LEVEL_C2H)` (2) `[15:8]`; w1 = comp 0 (logging
@@ -351,6 +393,11 @@ impl H2c {
     /// the rest: w0 also VALID b0 | TID `[7:4]` | BMAP_SIZE `[19:16]`, 4 for a
     /// `window` past 64, else 0 | INIT_REQ b1, the hardware then taking the
     /// SSN | SSN `[31:20]`; w1 also STD_EN b8 | BAND b9 = `mac_idx` 0.
+    ///
+    /// On the RTL8852BE (an [`H2c`] for [`Variant::Rtl8852B`], whose
+    /// `bacam_ver` is `RTW89_BACAM_V0`, rtw8852b.c:1019) the entry goes in
+    /// w0's ENTRY_IDX `[3:2]` and w1 stays 0: no ENTRY_IDX_V1, STD_EN or
+    /// BAND (`fw.c:2611-2633`).
     pub fn ba_cam(
         &mut self,
         macid: u8,
@@ -360,8 +407,14 @@ impl H2c {
         entry: u8,
         start: bool,
     ) -> (u8, Vec<u8>) {
+        let v0 = self.variant == Variant::Rtl8852B;
         let mut w0 = field(u32::from(macid), 15, 8);
-        let mut w1 = field(u32::from(entry), 31, 28);
+        let mut w1 = 0;
+        if v0 {
+            w0 |= field(u32::from(entry), 3, 2);
+        } else {
+            w1 = field(u32::from(entry), 31, 28);
+        }
         if start {
             let bmap = if window > 64 { 4 } else { 0 };
             w0 |= field(1, 0, 0)
@@ -369,7 +422,9 @@ impl H2c {
                 | field(bmap, 19, 16)
                 | field(1, 1, 1)
                 | field(u32::from(ssn), 31, 20);
-            w1 |= field(1, 8, 8) | field(0, 9, 9);
+            if !v0 {
+                w1 |= field(1, 8, 8) | field(0, 9, 9);
+            }
         }
         self.packet(
             H2C_CAT_MAC,
@@ -495,7 +550,16 @@ impl H2c {
     /// w9 `[31:18]`, w10 and w11 its security entries. BSS color 0 (no HE),
     /// the BSSID mask `RTW89_BSSID_MATCH_ALL` (0x3F, not nontransmitted), no
     /// trigger, no WoWLAN bit, no scan address.
+    ///
+    /// On the RTL8852BE (an [`H2c`] for [`Variant::Rtl8852B`]) the address
+    /// CAM's len is `ADDR_CAM_ENT_SIZE` 0x40 (`mac.h:15`), which
+    /// `rtw89_get_addr_cam_entry_size` gives the 8852B (`cam.c:635-640`).
     pub fn addr_cam_with(&mut self, cam: &AddrCam, macid: u8, port: u8) -> (u8, Vec<u8>) {
+        let len = if self.variant == Variant::Rtl8852B {
+            0x40
+        } else {
+            0x20
+        };
         let s = cam.mac.map(u32::from);
         let t = cam.bssid.map(u32::from);
         let hash = |a: &[u8; 6]| u32::from(a.iter().fold(0u8, |h, b| h ^ b));
@@ -507,7 +571,7 @@ impl H2c {
             0
         };
         let mut w = [0u32; 15];
-        w[1] = field(0, 7, 0) | field(0, 15, 8) | field(0x20, 23, 16);
+        w[1] = field(0, 7, 0) | field(0, 15, 8) | field(len, 23, 16);
         w[2] = field(1, 0, 0)
             | field(net_type, 2, 1)
             | field(hash(&cam.mac), 23, 16)
@@ -543,18 +607,30 @@ impl H2c {
     /// mask w9 b21; DOPPLER_CTRL w7 `[19:18]` and TXPWR_TOLERENCE w7 `[27:24]`
     /// = 0 with their masks w15 `[19:18]` and `[27:24]` (`fw.h:734-741`,
     /// `:792-797`, `:1277-1303`). `DATA_DCM` is AP-only.
+    ///
+    /// On the RTL8852BE (an [`H2c`] for [`Variant::Rtl8852B`]) the
+    /// `h2c_cctl_func_id` is CCTLINFO_UD (2, rtw8852b.c:1055, fw.h:4745), so
+    /// Linux also writes TXPWR_MODE 0 (w5 `[11:9]`, mask w13 `[11:9]`), the
+    /// TX path of `__rtw89_fw_h2c_set_tx_path` (fw.c:3589-3610) with
+    /// `antenna_tx` 0 and two RF paths: NTX_PATH_EN `RF_AB` (3, w6
+    /// `[19:16]`), PATH_MAP_A 0 (w6 `[21:20]`) and PATH_MAP_B 1 (w6
+    /// `[23:22]`), and ANTSEL_A..D 0 (w6 b28..b31), each with its mask in w14
+    /// (fw.h:1051-1057, 1163-1225).
     pub fn default_cmac_tbl(&mut self, macid: u8) -> (u8, Vec<u8>) {
         let mut w = [0u32; 17];
         w[0] = field(u32::from(macid), 6, 0) | field(1, 7, 7);
         w[9] = field(1, 21, 21);
         w[15] = field(0x3, 19, 18) | field(0xF, 27, 24);
-        self.packet(
-            H2C_CAT_MAC,
-            H2C_CL_MAC_FR_EXCHG,
-            H2C_FUNC_MAC_CCTLINFO_UD_V1,
-            true,
-            &le_words(&w),
-        )
+        let func = if self.variant == Variant::Rtl8852B {
+            w[13] = field(0x7, 11, 9);
+            w[6] = field(0x3, 19, 16) | field(0, 21, 20) | field(1, 23, 22);
+            w[14] =
+                field(0xF, 19, 16) | field(0x3, 21, 20) | field(0x3, 23, 22) | field(0xF, 31, 28);
+            H2C_FUNC_MAC_CCTLINFO_UD
+        } else {
+            H2C_FUNC_MAC_CCTLINFO_UD_V1
+        };
+        self.packet(H2C_CAT_MAC, H2C_CL_MAC_FR_EXCHG, func, true, &le_words(&w))
     }
 
     /// `rtw89_cam_send_sec_key_cmd` for a CCMP-128 key (M3 spec S12.2,
@@ -617,6 +693,12 @@ impl H2c {
     /// BSR_QUEUE_SIZE_FORMAT d6 b13 = 0 (no HE peer); the four nominal
     /// packet paddings d7 `[7:0]` = 0 (no HE peer); ULDL d7 b17 = 1 (a
     /// station). DATA_DCM is AP-only.
+    ///
+    /// On the RTL8852BE (an [`H2c`] for [`Variant::Rtl8852B`]) the same
+    /// `rtw89_fw_h2c_assoc_cmac_tbl` (rtw8852b.c:903) goes as CCTLINFO_UD
+    /// (2), whose four nominal packet paddings are elsewhere: d7 `[21:20]`,
+    /// `[23:22]`, `[31:30]` and d8 `[29:28]` = 0, their masks in d15 and d16
+    /// (`fw.h:1284-1394`); every other field as above.
     pub fn assoc_cmac_tbl(&mut self, macid: u8, port: u8, band: HwBand) -> (u8, Vec<u8>) {
         let lowest_rate = if band == HwBand::G2 {
             HW_RATE_CCK1
@@ -635,15 +717,17 @@ impl H2c {
         w[13] = field(0x7, 2, 0);
         w[6] = field(0, 13, 13);
         w[14] = field(1, 13, 13);
-        w[7] = field(0, 7, 0) | field(1, 17, 17);
-        w[15] = field(0xFF, 7, 0) | field(1, 17, 17);
-        self.packet(
-            H2C_CAT_MAC,
-            H2C_CL_MAC_FR_EXCHG,
-            H2C_FUNC_MAC_CCTLINFO_UD_V1,
-            true,
-            &le_words(&w),
-        )
+        let func = if self.variant == Variant::Rtl8852B {
+            w[7] = field(1, 17, 17);
+            w[15] = field(0x3, 21, 20) | field(0x3, 23, 22) | field(0x3, 31, 30) | field(1, 17, 17);
+            w[16] = field(0x3, 29, 28);
+            H2C_FUNC_MAC_CCTLINFO_UD
+        } else {
+            w[7] = field(0, 7, 0) | field(1, 17, 17);
+            w[15] = field(0xFF, 7, 0) | field(1, 17, 17);
+            H2C_FUNC_MAC_CCTLINFO_UD_V1
+        };
+        self.packet(H2C_CAT_MAC, H2C_CL_MAC_FR_EXCHG, func, true, &le_words(&w))
     }
 
     /// `rtw89_fw_h2c_ra(ra, csi = false)` in the AX format (`struct

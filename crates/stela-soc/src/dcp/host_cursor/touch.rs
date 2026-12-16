@@ -7,7 +7,13 @@
 //! and still by libinput's measures ([`TAP_US`], [`SLOP_UM`]), is given to
 //! the guest as it lifts, with the pad's own times, so macOS's Tap to click
 //! setting decides what it does; the pointer goes back to where the finger
-//! landed. A press under one finger is the tablet's alone.
+//! landed. A press under one finger is the tablet's alone. With macOS's
+//! corner click on, a press there is the secondary button's.
+//!
+//! A finger rolls as it presses, so a press as quick and still as a tap goes
+//! back to where it landed too, and one made at rest moves the pointer only
+//! past [`SLOP_UM`], as libinput pins a pressing finger (`tp_pin_fingers`):
+//! without that a click was a short drag, released beside what it pressed.
 //!
 //! Two or more fingers are a gesture, the guest's, each shown where it is.
 //! A finger that joins one that already pointed, or lay still for
@@ -20,9 +26,9 @@
 //! finger is shown, still. Should it be no tap, it stays shown for
 //! [`NO_TAP_US`] even when it lifts sooner, which no guest takes for a tap;
 //! the same holds for a shown finger whose press went with the tablet.
-use super::{TOUCH_UM_PER_COUNT, curve};
+use super::{Corner, TOUCH_UM_PER_COUNT, curve};
 use alloc::vec::Vec;
-use stela_drivers::input::multitouch::{Finger, Frame};
+use stela_drivers::input::multitouch::{Finger, Frame, Surface};
 
 /// libinput's tap timeout and tap motion threshold (evdev-mt-touchpad-tap.c
 /// `DEFAULT_TAP_TIMEOUT_PERIOD` and `DEFAULT_TAP_MOVE_THRESHOLD`).
@@ -44,6 +50,8 @@ const LOST_US: u64 = 100_000;
 /// Two fingers pressing together are at most this far apart, across and
 /// down; further, the lower one is a thumb.
 const TOGETHER_UM: (i64, i64) = (40_000, 20_000);
+/// A finger that went this far in one frame was moving as it pressed.
+const MOVING_UM: i64 = 300;
 /// The frames of a tap given the guest, its lift aside.
 const TAP_FRAMES: usize = 5;
 
@@ -146,8 +154,9 @@ pub(super) struct Taken {
     /// [`Self::home`] puts it back.
     pub landed: bool,
     pub home: bool,
-    /// The frame's press goes with the tablet.
+    /// The frame's press goes with the tablet, and as its secondary button.
     pub tablet: bool,
+    pub secondary: bool,
     /// What the guest's trackpad is given.
     pub frames: Vec<Frame>,
 }
@@ -159,6 +168,12 @@ pub(super) struct Touch {
     /// The gesture moved.
     scrolled: bool,
     press: Option<Press>,
+    /// The press is a corner's; its fingers have not moved off yet.
+    secondary: bool,
+    pinned: bool,
+    /// The corner whose press is a secondary click, and the pad's surface.
+    pub corner: Option<Corner>,
+    pub surface: Option<Surface>,
     tap: Option<Tap>,
     /// When the pad last scanned a frame, when the fingers down last
     /// changed, until when a gesture's last finger moves no pointer, and
@@ -367,6 +382,7 @@ impl Touch {
             taken.travel = Some((scale(dx), scale(dy)));
         }
         taken.tablet = self.press == Some(Press::Tablet);
+        taken.secondary = self.secondary;
         let buttons = if taken.tablet { 0 } else { frame.buttons };
         let seen = self.seen();
         if self.holding || buttons != 0 || !seen.is_empty() {
@@ -486,6 +502,7 @@ impl Touch {
     fn press(&mut self, buttons: u8, taken: &mut Taken) {
         if buttons == 0 {
             self.press = None;
+            self.secondary = false;
             return;
         }
         if self.press.is_some() {
@@ -519,12 +536,45 @@ impl Touch {
             self.gesture = false;
             self.rebase();
         }
-        self.tap = None;
+        self.secondary = self.in_corner();
+        self.pinned = self
+            .contacts
+            .iter()
+            .all(|c| c.palm || distance(c.by, (0, 0)) < MOVING_UM);
+        if let Some(tap) = self.tap.take() {
+            taken.home |= self.last.saturating_sub(tap.began) <= TAP_US
+                && self
+                    .contacts
+                    .iter()
+                    .any(|c| c.id == tap.id && !c.palm && distance(c.at, c.landed) < SLOP_UM);
+        }
+        self.rebase();
         for shown in self.contacts.iter_mut().filter_map(|c| c.shown.as_mut()) {
             shown.no_tap = true;
         }
         self.counts.clicks += 1;
         self.press = Some(Press::Tablet);
+    }
+
+    /// Whether the pressing finger, the lowest, is in the corner whose press
+    /// is a secondary click: the outer third of the pad's bottom quarter.
+    fn in_corner(&self) -> bool {
+        let (Some(corner), Some(surface)) = (self.corner, self.surface) else {
+            return false;
+        };
+        let (width, height) = (i64::from(surface.width_um), i64::from(surface.height_um));
+        self.contacts
+            .iter()
+            .filter(|contact| !contact.palm)
+            .map(|contact| contact.at)
+            .max_by_key(|at| at.1)
+            .is_some_and(|(x, y)| {
+                y * 4 >= height * 3
+                    && match corner {
+                        Corner::Left => x * 3 <= width,
+                        Corner::Right => x * 3 >= width * 2,
+                    }
+            })
     }
 
     /// The travel that moves the host's pointer, in micrometres.
@@ -535,6 +585,21 @@ impl Touch {
         }
         let moved = |c: &Contact| distance(c.at, c.from);
         if self.press == Some(Press::Tablet) {
+            if self.pinned {
+                let (far, by) = self
+                    .contacts
+                    .iter()
+                    .filter(|contact| !contact.palm)
+                    .map(|c| (moved(c), (c.at.0 - c.from.0, c.at.1 - c.from.1)))
+                    .max_by_key(|&(far, _)| far)?;
+                if far < SLOP_UM {
+                    return None;
+                }
+                // What is past the threshold, so the drag starts smoothly.
+                self.pinned = false;
+                let past = |by: i64| by * (far - SLOP_UM) / far;
+                return Some((past(by.0), past(by.1)));
+            }
             // One finger may hold the press and another drag.
             return self
                 .contacts

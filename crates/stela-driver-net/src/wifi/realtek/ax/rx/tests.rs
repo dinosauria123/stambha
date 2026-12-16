@@ -226,3 +226,46 @@ fn long_descriptor_mac_id_is_d5_and_sec_type_d7() {
     };
     assert_eq!((f.desc.mac_id, f.desc.sec_type), (0x12, 6));
 }
+
+#[test]
+fn rtl8852b_bw_is_d1_bits_31_30() {
+    for (d1, c, b) in [
+        (0xE000_0000u32, 7, 3),
+        (0x2000_0000, 1, 0),
+        (0x4000_0000, 2, 1),
+        (0x8000_0000, 4, 2),
+    ] {
+        let mut buffer = buf(FS_LS | 40, 0x0080_0010 | 1 << 24, 40);
+        put(&mut buffer, 8, d1);
+        let Ok(RxBuffer::Frame(f)) = parse_variant(&buffer, Variant::Rtl8852B) else {
+            panic!()
+        };
+        assert_eq!(f.desc.bw, b);
+        let Ok(RxBuffer::Frame(g)) = parse(&buffer) else {
+            panic!()
+        };
+        assert_eq!(g.desc.bw, c);
+        // Nothing else differs.
+        assert_eq!(RxDesc { bw: c, ..f.desc }, g.desc);
+        assert_eq!(f.payload, g.payload);
+    }
+}
+
+#[test]
+fn rtl8852c_parse_is_unchanged_through_the_variant() {
+    let mut buffers = vec![
+        all_ones_long(0xFFFF_FFFF),
+        all_ones_long(0xFFFF_FFFE),
+        buf(FS_LS | 32, 0x0A00_000C, 32),
+        buf(0x4000 | 32, 0x0A00_000C, 32),
+        buf(FS_LS | 10, 0x0A00_000C, 32),
+    ];
+    let mut long = buf(FS_LS | 80, 0x8000_0040, 80);
+    put(&mut long, 8, 0x240B_0053);
+    buffers.push(long);
+    for b in &buffers {
+        for n in [b.len(), b.len() / 2] {
+            assert_eq!(parse(&b[..n]), parse_variant(&b[..n], Variant::Rtl8852C));
+        }
+    }
+}

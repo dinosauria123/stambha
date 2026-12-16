@@ -127,6 +127,25 @@ impl RegisterModel {
             })
             .collect()
     }
+    /// Every operation but the SWSI registers' own reads and writes (0x10370,
+    /// 0x10374, 0x10378, 0x1174C): MMIO, delays and the decoded
+    /// [`Op::RfW`]/[`Op::RfR`], in order, as [`Expect`] builds them.
+    pub fn mmio_rf_ops(&self) -> Vec<Op> {
+        let swsi = |reg: u32| matches!(reg, SWSI_DATA | SWSI_BIT_MASK | SWSI_READ_ADDR | SWSI);
+        self.trace
+            .iter()
+            .copied()
+            .filter(|op| match op {
+                Op::R8(reg)
+                | Op::R16(reg)
+                | Op::R32(reg)
+                | Op::W8(reg, _)
+                | Op::W16(reg, _)
+                | Op::W32(reg, _) => !swsi(*reg),
+                Op::Delay(_) | Op::RfW(..) | Op::RfR(..) => true,
+            })
+            .collect()
+    }
     /// The emulated effect of a write32 of `reg`, after it is stored.
     fn rf_write(&mut self, reg: u32, v: u32) {
         match reg {
@@ -257,5 +276,66 @@ impl AxIo for RegisterModel {
     }
     fn now_us(&mut self) -> Result<u64, AxError> {
         Ok(self.now)
+    }
+}
+
+/// An expected trace, built step by step as Linux's sources read, over its
+/// own copy of the 32-bit registers so each read-modify-write carries the
+/// value the model would hold. RF accesses are their SWSI-level view (see
+/// [`RegisterModel::mmio_rf_ops`]): a write is [`Op::RfW`], a read
+/// [`Op::RfR`] then its 2 us settle.
+#[derive(Default)]
+pub struct Expect {
+    regs: BTreeMap<u32, u32>,
+    pub ops: Vec<Op>,
+}
+
+impl Expect {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Preset MMIO `reg` as the model was, without an op.
+    pub fn preset(&mut self, reg: u32, v: u32) {
+        self.regs.insert(reg, v);
+    }
+    /// `rtw89_write32_mask` of MMIO `reg`: its read, then its write.
+    pub fn field(&mut self, reg: u32, mask: u32, v: u32) {
+        let old = *self.regs.get(&reg).unwrap_or(&0);
+        let shift = mask.trailing_zeros() % 32;
+        let new = (old & !mask) | ((v << shift) & mask);
+        self.ops.push(Op::R32(reg));
+        self.ops.push(Op::W32(reg, new));
+        self.regs.insert(reg, new);
+    }
+    /// `rtw89_phy_write32_mask` of BB `offset`.
+    pub fn bb(&mut self, offset: u32, mask: u32, v: u32) {
+        self.field(0x10000 + offset, mask, v);
+    }
+    /// A plain 32-bit MMIO write.
+    pub fn write(&mut self, reg: u32, v: u32) {
+        self.ops.push(Op::W32(reg, v));
+        self.regs.insert(reg, v);
+    }
+    /// A 32-bit MMIO read.
+    pub fn read(&mut self, reg: u32) {
+        self.ops.push(Op::R32(reg));
+    }
+    /// A BB read (`rtw89_phy_read32` or `_read32_mask`).
+    pub fn bb_read(&mut self, offset: u32) {
+        self.read(0x10000 + offset);
+    }
+    /// `rtw89_write_rf(path, addr, mask, v)` over SWSI.
+    pub fn rf_write(&mut self, path: u8, addr: u8, mask: u32, v: u32) {
+        let shift = mask.trailing_zeros() % 32;
+        self.ops
+            .push(Op::RfW(path, addr, mask, (v << shift) & RF_MASK));
+    }
+    /// `rtw89_read_rf(path, addr, ..)` over SWSI.
+    pub fn rf_read(&mut self, path: u8, addr: u8) {
+        self.ops.push(Op::RfR(path, addr));
+        self.ops.push(Op::Delay(2));
+    }
+    pub fn delay(&mut self, us: u64) {
+        self.ops.push(Op::Delay(us));
     }
 }

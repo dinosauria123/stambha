@@ -10,6 +10,8 @@ pub(super) struct Hardware<'p, 'a, Q: BootIo, B: BiosIo> {
     pub(super) board: &'p mut Ax200BoardPolicy<'a, Q, B>,
     pub(super) selection: &'p SelectedCountry,
     pub(super) channels: &'p [channel::Observation],
+    /// The scan stage started on an answer that allowed no channel.
+    pub(super) world: bool,
     pub(super) native: regulatory::NativeContext,
 }
 pub(super) struct Guard<'g, 'p, 'a, Q: BootIo, B: BiosIo> {
@@ -19,7 +21,57 @@ impl<'a, Q: BootIo, B: BiosIo> Hardware<'_, 'a, Q, B> {
     fn boot(&mut self) -> &mut RomBoot<'a, Q> {
         &mut self.board.scan.mcc.setup.lari.radio.initialized.boot
     }
+    /// A channel the card's own answer allows, or, when that answer allows
+    /// none on any band, a channel of [`WORLD_PASSIVE`]: what the scan
+    /// listens on, and what a join on a channel heard there receives on.
     pub(super) fn channel(&self, band: Band, number: u16) -> Option<Channel> {
+        self.listed(band, number).or_else(|| {
+            self.world_fallback()
+                .then(|| world_passive(band, number))
+                .flatten()
+        })
+    }
+    /// Whether the scans listen on [`WORLD_PASSIVE`]: the answer the scan
+    /// stage started on allowed no channel ([`Self::allows_none`]), and no
+    /// country answer came since.
+    pub(super) fn world_fallback(&self) -> bool {
+        self.world
+    }
+    /// Whether the card's own answer (NVM bands, LAR, its country's channel
+    /// list and the selected country's rules) allows no channel on any band.
+    /// A card that allows one channel never takes [`WORLD_PASSIVE`].
+    pub(super) fn allows_none(&self) -> bool {
+        !self.channels.iter().any(|observation| {
+            let band = match observation.channel.band {
+                channel::Band::Ghz2 => Band::Ghz2,
+                channel::Band::Ghz5 => Band::Ghz5,
+                channel::Band::Ghz6 => Band::Ghz6,
+            };
+            self.listed(band, observation.channel.number).is_some()
+        })
+    }
+    /// What the fallback's log line names: the card's answer that allowed
+    /// no channel.
+    pub(super) fn answer(&self) -> alloc::string::String {
+        let information = &self.board.initialized_nvm().information;
+        let alpha2 = self.selection.country.alpha2();
+        alloc::format!(
+            "sku={:#x} lar={} nvm_ch={} chains={:#x}/{:#x} otp_empty={} mcc_ch={} mcc_valid={} \
+             country={}{}",
+            information.mac_sku_flags,
+            information.lar_enabled,
+            information.channel_count,
+            information.tx_chains,
+            information.rx_chains,
+            information.empty_otp(),
+            self.channels.len(),
+            self.channels.iter().filter(|ch| ch.valid).count(),
+            char::from(alpha2[0]),
+            char::from(alpha2[1]),
+        )
+    }
+    /// The card's own answer, as before the fallback.
+    fn listed(&self, band: Band, number: u16) -> Option<Channel> {
         let information = &self.board.initialized_nvm().information;
         // NVM has no 6 GHz bit: `iwl_init_channel_map` counts it with 5 GHz.
         let sku_bit = if band == Band::Ghz2 { 1 } else { 2 };
@@ -57,6 +109,49 @@ impl<'a, Q: BootIo, B: BiosIo> Hardware<'_, 'a, Q, B> {
                 && !ch.restrictions.no_initiate_radiation
         })
     }
+}
+/// The channels a card whose own answer allows none is scanned on: 2.4 GHz
+/// 1 to 11 and 5 GHz 36 to 48, which every country's rules open, and only
+/// listened on (no probe request), as Linux's world rules make a NO-IR
+/// channel passive. A discrete AX210 answered so and never heard a network
+/// (8086:2725, 0.6.6 beta 1).
+pub(crate) const WORLD_PASSIVE: [(Band, u16); 15] = [
+    (Band::Ghz2, 1),
+    (Band::Ghz2, 2),
+    (Band::Ghz2, 3),
+    (Band::Ghz2, 4),
+    (Band::Ghz2, 5),
+    (Band::Ghz2, 6),
+    (Band::Ghz2, 7),
+    (Band::Ghz2, 8),
+    (Band::Ghz2, 9),
+    (Band::Ghz2, 10),
+    (Band::Ghz2, 11),
+    (Band::Ghz5, 36),
+    (Band::Ghz5, 40),
+    (Band::Ghz5, 44),
+    (Band::Ghz5, 48),
+];
+/// `number` on `band` when [`WORLD_PASSIVE`] lists it.
+pub(crate) fn world_passive(band: Band, number: u16) -> Option<Channel> {
+    WORLD_PASSIVE
+        .iter()
+        .any(|&(listed, at)| listed == band && at == number)
+        .then(|| Channel {
+            band,
+            number,
+            frequency_mhz: match band {
+                Band::Ghz2 => 2407 + number * 5,
+                _ => 5000 + number * 5,
+            },
+        })
+}
+/// [`WORLD_PASSIVE`] as channels, in its order.
+pub(crate) fn world_passive_channels() -> Vec<Channel> {
+    WORLD_PASSIVE
+        .iter()
+        .filter_map(|&(band, number)| world_passive(band, number))
+        .collect()
 }
 // SAFETY: private construction borrows the unique fully ACKed original native
 // MAC/board/MCC owner and its Country selection, never public receipts.
@@ -100,7 +195,8 @@ impl<Q: BootIo, B: BiosIo> HardwareLease for Guard<'_, '_, '_, Q, B> {
                 purpose: regulatory::Purpose::Probe,
                 ..
             } => {
-                self.owner.channel(channel.band, channel.number) == Some(channel)
+                // A channel of the passive fallback is never probed on.
+                self.owner.listed(channel.band, channel.number) == Some(channel)
                     && self.owner.initiates(channel)
             }
             regulatory::Operation::Transmit { .. } => false,
@@ -195,6 +291,7 @@ pub(super) fn observe<Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy>(
         board: parts.board,
         selection: parts.selection,
         channels: parts.channels,
+        world: parts.world,
         native,
     };
     let mut service = Os {

@@ -217,6 +217,21 @@ pub struct GraphicsPipelineInfo {
     pub indirect_bindable: bool,
 }
 
+impl GraphicsPipelineInfo {
+    /// Whether a call can go on while a job makes it
+    /// ([`crate::metal::deferred::COMPILING`]): a vertex pipeline's compile.
+    /// An archive's lookup is its call's answer, GPU-resident commands bind
+    /// the pipeline itself, and mesh pipelines are always waited for.
+    pub fn passable(&self) -> bool {
+        !matches!(self.source, PipelineSource::Archived(_))
+            && !self.indirect_bindable
+            && self
+                .stages
+                .iter()
+                .any(|(stage, _)| stage.contains(ShaderStages::VERTEX))
+    }
+}
+
 /// `VkComputePipelineCreateInfo` over the device's single pipeline layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ComputePipelineInfo {

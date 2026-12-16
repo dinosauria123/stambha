@@ -853,3 +853,188 @@ fn leave_carries_the_address_cams_key_fields() {
     assert_eq!(got, Ok(()));
     assert_eq!(ran.packets[2], H2c::at(20).addr_cam_with(&unlinked, 0, 0).1);
 }
+
+#[test]
+fn features_follow_the_rtl8852b_firmware_version() {
+    use crate::wifi::realtek::ax::variant::Variant;
+    let b = |v| Features::of_variant(v, Variant::Rtl8852B);
+    assert_eq!(b((0, 29, 29, 18)), FULL);
+    assert_eq!(
+        b((0, 29, 29, 7)),
+        Features {
+            beacon_filter: true,
+            loss_count_v1: false,
+        }
+    );
+    assert_eq!(
+        b((0, 29, 29, 6)),
+        Features {
+            beacon_filter: false,
+            loss_count_v1: false,
+        }
+    );
+    for v in [
+        (0, 27, 56, 10),
+        (0, 27, 128, 0),
+        (0, 29, 29, 18),
+        (0, 1, 0, 0),
+    ] {
+        assert_eq!(Features::of_variant(v, Variant::Rtl8852C), Features::of(v));
+    }
+}
+
+/// The RTL8852BE's join and association on a session over its own rings
+/// and the scripted firmware: its address CAM, its CCTLINFO_UD CMAC table,
+/// the UL-TB read, and DIG in its own register.
+#[test]
+fn rtl8852b_join_and_association_take_its_table_and_registers() {
+    use crate::wifi::realtek::ax::pci::tests::rtl8852b_rings;
+    use crate::wifi::realtek::ax::variant::Variant;
+    let (m, mut rings, mut io) = rtl8852b_rings();
+    io.set32(0xC400, 0x4);
+    io.set32(0x14860, 0xFFFF_FFFF);
+    io.set32(0xCD80, 0xFFFF_FFFF);
+    let sent = Firmware::new(&m).install_8852b(&mut io);
+    let mut h2c = H2c::after_download_variant(Variant::Rtl8852B);
+    let a = inputs(HwBand::G5);
+    let features = Features::of_variant((0, 29, 29, 18), Variant::Rtl8852B);
+    let mut dig = Dig::default();
+    let split;
+    {
+        let mut session = Session::new(&mut rings, &mut h2c, G5_36);
+        session.rx.set_mode(Mode::Station);
+        let sink = &mut |_: Event<'_>| {};
+        // SAFETY: `rtl8852b_rings` programmed these rings through this
+        // modeled window with `pre_init`; the model domain lets no real
+        // device reach the published IOVAs, and this test is the only
+        // worker.
+        unsafe { set_bssid(&mut io, &mut session, LOCAL, AP, &mut dig, sink) }.unwrap();
+        assert!(dig.paused());
+        io.set32(0x14860, 0xFFFF_FFFF);
+        split = io.trace.len();
+        // SAFETY: as above.
+        unsafe { associate(&mut io, &mut session, &a, features, &mut dig, sink) }.unwrap();
+    }
+    let mut b = H2c::after_download_variant(Variant::Rtl8852B);
+    let mut want = vec![b.addr_cam_with(&AddrCam::with_bssid(LOCAL, AP), 0, 0).1];
+    want.extend(edcas(&mut b, &wmm(), false, HwBand::G5));
+    want.push(b.assoc_cmac_tbl(0, 0, HwBand::G5).1);
+    want.push(b.join_info(0, 0, true).1);
+    want.push(b.addr_cam_with(&AddrCam::connected(LOCAL, AP, 5), 0, 0).1);
+    want.push(b.ra(0, &ra_info(&a.peer, HwBand::G5)).1);
+    want.push(b.bcn_fltr(0, true, true).1);
+    want.extend(edcas(&mut b, &wmm(), true, HwBand::G5));
+    let sent = sent.borrow();
+    assert_eq!(*sent, want);
+    assert_eq!(h2c, b);
+    // MAC / FR_EXCHG / CCTLINFO_UD after the 24-byte descriptor; the
+    // address CAMs' LEN 0x40.
+    assert_eq!(
+        (sent[5][24] & 0x3, sent[5][24] >> 2, sent[5][25]),
+        (1, 5, 2)
+    );
+    assert_eq!(sent[7][36..40], 0x0040_0000u32.to_le_bytes());
+    // RA < the UL-TB read of R_DCFO_OPT < the beacon filter < DIG resumed in
+    // R_SEG0R_PD_V1 with spatial reuse (b30) off; the RTL8852C's DIG
+    // register untouched.
+    let t = &io.trace[split..];
+    let k = kicks(t);
+    let ul_tb = first(t, |o| *o == Op::R32(0x14494));
+    let dig_at = first(t, |o| matches!(o, Op::W32(0x14860, _)));
+    assert!(k[7] < ul_tb && ul_tb < k[8] && k[8] < dig_at, "{k:?}");
+    assert_eq!(
+        t[dig_at - 1..dig_at + 3],
+        [
+            Op::R32(0x14860),
+            Op::W32(0x14860, 0xFFFF_F83F),
+            Op::R32(0x14860),
+            Op::W32(0x14860, 0xBFFF_F83F),
+        ]
+    );
+    assert!(
+        !io.trace
+            .iter()
+            .any(|o| matches!(o, Op::R32(0x1481C) | Op::W32(0x1481C, _)))
+    );
+    assert!(!dig.paused());
+}
+
+/// The RTL8852BE's keys on a session: SEC_UPD and the address CAM, no DCTL
+/// (its `h2c_dctl_sec_cam` is NULL); its RX BA CAM: two entries, the entry
+/// in w0.
+#[test]
+fn rtl8852b_keys_send_no_dctl_and_its_ba_cam_has_two_entries() {
+    use crate::wifi::realtek::ax::ba::{self, BaCam};
+    use crate::wifi::realtek::ax::keys::{self, KeyCam};
+    use crate::wifi::realtek::ax::pci::tests::rtl8852b_rings;
+    use crate::wifi::realtek::ax::variant::Variant;
+    let (m, mut rings, mut io) = rtl8852b_rings();
+    let sent = Firmware::new(&m).install_8852b(&mut io);
+    let mut h2c = H2c::after_download_variant(Variant::Rtl8852B);
+    let mut cam = KeyCam::default();
+    let mut bacam = BaCam::default();
+    let addr = AddrCam::connected(LOCAL, AP, 5);
+    let material = [0x11; 16];
+    {
+        let mut session = Session::new(&mut rings, &mut h2c, G5_36);
+        session.rx.set_mode(Mode::Station);
+        let sink = &mut |_: Event<'_>| {};
+        // SAFETY: as in `rtl8852b_join_and_association_take_its_table_and_registers`.
+        unsafe {
+            let idx = keys::install(
+                &mut io,
+                &mut session,
+                &mut cam,
+                &addr,
+                true,
+                0,
+                &material,
+                sink,
+            )
+            .unwrap();
+            assert_eq!(idx, 0);
+            keys::delete(&mut io, &mut session, &mut cam, &addr, idx, sink).unwrap();
+            for tid in [0, 5, 6] {
+                ba::start(&mut io, &mut session, &mut bacam, tid, 0x123, 64, sink).unwrap();
+            }
+            ba::stop(&mut io, &mut session, &mut bacam, 5, sink).unwrap();
+        }
+    }
+    let sent = sent.borrow();
+    let ids: Vec<(u8, u8, u8)> = sent
+        .iter()
+        .map(|p| (p[24] & 0x3, p[24] >> 2, p[25]))
+        .collect();
+    // SEC_CAM / SEC_UPD, ADDR_CAM; ADDR_CAM; BA_CAM twice (the third TID
+    // finds both entries taken), BA_CAM's stop.
+    assert_eq!(
+        ids,
+        [
+            (1, 0xA, 1),
+            (1, 6, 0),
+            (1, 6, 0),
+            (1, 0xC, 0),
+            (1, 0xC, 0),
+            (1, 0xC, 0)
+        ]
+    );
+    let mut b = H2c::after_download_variant(Variant::Rtl8852B);
+    b.sec_upd(0, &material);
+    let mut held = KeyCam::default();
+    assert_eq!(held.allocate(), Some(0));
+    let installed = AddrCam {
+        keys: held.attach(0, true, 0).unwrap(),
+        ..addr
+    };
+    assert_eq!(sent[1], b.addr_cam_with(&installed, 0, 0).1);
+    // The delete's address CAM, its key fields cleared again.
+    assert_eq!(sent[2], b.addr_cam_with(&addr, 0, 0).1);
+    assert_eq!(sent[3], b.ba_cam(0, 0, 0x123, 64, 0, true).1);
+    assert_eq!(sent[4], b.ba_cam(0, 5, 0x123, 64, 1, true).1);
+    assert_eq!(sent[5], b.ba_cam(0, 5, 0, 0, 1, false).1);
+    // RTW89_BACAM_V0: ENTRY_IDX in w0 [3:2], w1 0.
+    let w = |p: &[u8], i: usize| u32::from_le_bytes(p[32 + 4 * i..36 + 4 * i].try_into().unwrap());
+    assert_eq!((w(&sent[4], 0), w(&sent[4], 1)), (0x1230_0057, 0));
+    assert_eq!((w(&sent[5], 0), w(&sent[5], 1)), (0x0000_0004, 0));
+    assert_eq!(bacam.tids(), [0]);
+}

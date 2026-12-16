@@ -706,3 +706,55 @@ fn heap_pages_stay_pinned_through_cpu_mapping_and_reclaim() {
     // SAFETY: no allocation remains from the test RAM.
     unsafe { std::alloc::dealloc(ram, layout) };
 }
+
+/// Linux's runs take a new arena of the heap only while the heap keeps the
+/// room `keep_room` asks beside it (an integrated GPU's share and the heap
+/// being one pool, the GPU's pages fail before the engine's); the arenas
+/// already held still give their free runs, and with no room kept the heap
+/// gives arenas as before.
+#[test]
+fn linux_runs_leave_the_heap_the_room_it_keeps() {
+    const BYTES: usize = 96 << 20;
+    let layout = Layout::from_size_align(BYTES, PAGE << runs::MAX_RUN_ORDER).unwrap();
+    // SAFETY: a separate RAM allocation for this heap, kept for the test's
+    // whole run (leaked with the heap that owns it).
+    let ram = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!ram.is_null());
+    let heap: &'static Heap = Box::leak(Box::new(Heap::new()));
+    let source: &'static NativeMemory =
+        Box::leak(Box::new(NativeMemory::new(heap, |_, _, _, _| Ok(()))));
+    // SAFETY: one dedicated extent, mapped one to one as its model, with no
+    // users before initialization.
+    unsafe {
+        heap.initialize(ram, BYTES);
+        source.initialize(ram as usize, ram as u64, BYTES, 0);
+    }
+    let first = source.allocate_run(0).unwrap();
+    assert_eq!(source.run_usage().arenas, 1);
+    // More room kept than the heap has: the arena held still gives runs.
+    source.keep_room(BYTES);
+    let second = source.allocate_run(0).unwrap();
+    let mut held = alloc::vec![first, second];
+    loop {
+        match source.allocate_run(runs::MAX_RUN_ORDER) {
+            Ok(pages) => held.push(pages),
+            Err(error) => {
+                assert!(matches!(error, MemoryError::OutOfMemory), "{error:?}");
+                break;
+            }
+        }
+    }
+    // Its 32 MiB less the 4 MiB the two pages split: seven 4 MiB runs, and
+    // no second arena, nor a run from the heap itself.
+    assert_eq!(held.len(), 2 + 7);
+    assert_eq!(source.run_usage().arenas, 1);
+    assert_eq!(source.run_usage().fallbacks, 0);
+    // The room the heap has past a new arena is enough: it gives one.
+    source.keep_room(heap.room() - (PAGE << runs::ARENA_ORDER));
+    held.push(source.allocate_run(runs::MAX_RUN_ORDER).unwrap());
+    assert_eq!(source.run_usage().arenas, 2);
+    // No room kept: as before.
+    source.keep_room(0);
+    held.push(source.allocate_run(runs::MAX_RUN_ORDER).unwrap());
+    drop(held);
+}

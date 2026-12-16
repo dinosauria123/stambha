@@ -74,6 +74,10 @@
 //! lands at the host's position; one under two fingers side by side stays on
 //! the trackpad until released ([`touch`]).
 //!
+//! macOS's tracking speeds and corner click act on relative motion and on
+//! the trackpad's own presses, so the host applies them itself
+//! ([`Settings`]).
+//!
 //! Positions are in the scanout's pixels; the guest's tablet covers the
 //! screen, so a position is given as the tablet value whose pixel it is
 //! whichever of the two usual scalings (by the logical maximum, or by one
@@ -81,11 +85,16 @@
 use super::super::scanout::{Layer, Rect};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use stela_drivers::input::{Input, POINTER_MAX};
+use stela_drivers::input::{Input, POINTER_MAX, multitouch::Surface};
 
 mod image;
 pub use image::Image;
 use image::Images;
+mod click;
+pub use click::Click;
+use click::Clicks;
+mod settings;
+pub use settings::{Corner, Settings};
 mod touch;
 use touch::Touch;
 pub use touch::TouchCounts;
@@ -159,6 +168,11 @@ pub struct Shared {
     again: AtomicBool,
     /// Where the display last showed the pointer's tip.
     tip: AtomicU64,
+    /// macOS's pointer settings as the gate's `POINTER` has them, all ones
+    /// until the kext gives any.
+    settings: AtomicU64,
+    /// The guest has not read a press or a release given its tablet yet.
+    buttons: AtomicBool,
 }
 
 /// The host cursor of this boot.
@@ -258,12 +272,29 @@ impl Shared {
             tap: AtomicBool::new(false),
             again: AtomicBool::new(false),
             tip: AtomicU64::new(u64::MAX),
+            settings: AtomicU64::new(u64::MAX),
+            buttons: AtomicBool::new(false),
         }
     }
 
     /// Whether the guest has yet to read a tap given its trackpad.
     pub fn tap_waiting(&self, waiting: bool) {
         self.tap.store(waiting, Ordering::Relaxed);
+    }
+
+    /// Whether the guest has yet to read a press or a release of its tablet.
+    pub fn buttons_waiting(&self, waiting: bool) {
+        self.buttons.store(waiting, Ordering::Relaxed);
+    }
+
+    /// macOS's pointer settings are `raw`, as the gate's `POINTER` has them.
+    pub fn set_settings(&self, raw: u64) {
+        self.settings.store(raw, Ordering::Relaxed);
+    }
+
+    /// macOS's pointer settings, each none until the kext gave it.
+    pub fn settings(&self) -> Settings {
+        Settings::from_raw(self.settings.load(Ordering::Relaxed))
     }
 
     /// Turn the host cursor on: the input service gives the guest absolute
@@ -445,6 +476,7 @@ pub struct Pointer {
     mouse_tablet: u8,
     touch_tablet: u8,
     touch: Touch,
+    clicks: Clicks,
     /// The host's position, as [`Shared`] keeps it, when a touch that may
     /// be a tap landed, until a mouse moves.
     home: Option<u64>,
@@ -479,6 +511,10 @@ impl Pointer {
             return;
         };
         let now_us = (u128::from(now) * 1_000_000 / u128::from(tsc_hz.max(1))) as u64;
+        self.clicks
+            .turn(shared.buttons.load(Ordering::Relaxed), now_us);
+        let settings = shared.settings();
+        self.touch.corner = settings.corner;
         let late = self.touch.idle(now_us).into_iter().map(Input::Touch);
         let hold = self.hold(shared, now_us);
         let again = !hold && shared.again.swap(false, Ordering::AcqRel);
@@ -498,7 +534,8 @@ impl Pointer {
             }
             return;
         }
-        let gain = self.gain(inputs, now, tsc_hz);
+        let gain = self.gain(inputs, now, tsc_hz) * settings::scale(settings.mouse) / 256;
+        let finger = i64::from(settings::scale(settings.trackpad));
         let mut converted = Vec::with_capacity(inputs.len());
         converted.extend(late);
         // Each run of motion is given as one move.
@@ -523,7 +560,7 @@ impl Pointer {
                 }
                 Input::MouseButtons(held) => {
                     self.mouse_tablet = held & TABLET_BUTTONS;
-                    self.give_buttons(shared, &mut converted);
+                    self.give_buttons(shared, &mut converted, now_us);
                     let side = held & !TABLET_BUTTONS;
                     if side != self.side_buttons {
                         self.side_buttons = side;
@@ -542,7 +579,12 @@ impl Pointer {
                         self.home = Some(shared.position.load(Ordering::Acquire));
                     }
                     if let Some((dx, dy)) = taken.travel {
-                        shared.advance(dx, dy, 1, width, height);
+                        let scale = |by: i32| {
+                            (i64::from(by) * finger / 256)
+                                .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                                as i32
+                        };
+                        shared.advance(scale(dx), scale(dy), 1, width, height);
                         moved = true;
                     }
                     // The position first, so a press or a tap lands there.
@@ -550,12 +592,13 @@ impl Pointer {
                     if core::mem::take(&mut moved) && !hold || tapped {
                         self.give(shared, &mut converted);
                     }
-                    self.touch_tablet = if taken.tablet {
-                        frame.buttons & TABLET_BUTTONS
-                    } else {
-                        0
+                    self.touch_tablet = match frame.buttons & TABLET_BUTTONS {
+                        _ if !taken.tablet => 0,
+                        // The pad's one button, as a secondary click.
+                        held if taken.secondary => held & !1 | (held & 1) << 1,
+                        held => held,
                     };
-                    self.give_buttons(shared, &mut converted);
+                    self.give_buttons(shared, &mut converted, now_us);
                     converted.extend(taken.frames.into_iter().map(Input::Touch));
                 }
                 other => converted.push(other),
@@ -599,6 +642,16 @@ impl Pointer {
         });
     }
 
+    /// The touchpad's surface, whose bottom corners may click secondarily.
+    pub fn set_surface(&mut self, surface: Surface) {
+        self.touch.surface = Some(surface);
+    }
+
+    /// The clicks that ended since this was last called.
+    pub fn take_clicks(&mut self) -> Vec<Click> {
+        self.clicks.take()
+    }
+
     /// What the touchpad did since this was last called.
     pub fn touch_counts(&mut self) -> TouchCounts {
         self.touch.counts()
@@ -606,7 +659,7 @@ impl Pointer {
 
     /// Give the tablet the buttons the mouse and a touchpad press hold,
     /// when they changed.
-    fn give_buttons(&mut self, shared: &Shared, converted: &mut Vec<Input>) {
+    fn give_buttons(&mut self, shared: &Shared, converted: &mut Vec<Input>, now_us: u64) {
         let held = self.mouse_tablet | self.touch_tablet;
         // None held is what the tablet starts with: nothing to give.
         let before = self.tablet_buttons.replace(held).unwrap_or(0);
@@ -621,11 +674,15 @@ impl Pointer {
             self.give(shared, converted);
         }
         converted.push(Input::Buttons(held));
+        let tip = match shared.tip.load(Ordering::Relaxed) {
+            u64::MAX => None,
+            tip => Some(unpack(tip)),
+        };
+        self.clicks.buttons(held, position, tip, now_us);
         if held & !before != 0 {
             shared.count(CLICKS, 1);
-            let tip = shared.tip.load(Ordering::Relaxed);
-            if tip != u64::MAX {
-                shared.most(CLICKED_OFF, distance(position, unpack(tip)));
+            if let Some(tip) = tip {
+                shared.most(CLICKED_OFF, distance(position, tip));
             }
         }
     }

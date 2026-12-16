@@ -76,6 +76,15 @@ pub enum Error {
         expected: u32,
         last: u32,
     },
+    /// The chip kept refusing the driver's ownership request, before and
+    /// after a WLAN subsystem reset ([`Control::driver_own_or_reset`]):
+    /// what it read before the reset, the step that failed after it and
+    /// that step's last read.
+    DriverOwnRefused {
+        before: OwnRefusal,
+        step: &'static str,
+        last: u32,
+    },
     Poisoned,
     /// A timing the MAC's registers cannot hold, or a chip whose firmware
     /// keeps it.
@@ -103,6 +112,15 @@ pub struct Observation {
 pub struct DriverOwned {
     pub attempts: u8,
     pub status: Observation,
+}
+/// What a chip that refused the driver's ownership request read:
+/// MT_CONN_ON_LPCTL, MT_CONN_ON_MISC (its low bits tell whether an earlier
+/// system's firmware still runs) and whether its link enables ASPM.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OwnRefusal {
+    pub lpctl: u32,
+    pub misc: u32,
+    pub aspm: bool,
 }
 /// The donor's DMA-disable sequence reached idle and applied its DMASHDL/reset
 /// settings. This receipt is not proof that PCIe writes, IRQ handlers/deferred
@@ -244,7 +262,7 @@ impl<I: BarIo> Control<I> {
         let result = (|| {
             let chip = self.registers.read32(MT_HW_CHIPID)?;
             let revision = self.registers.read32(MT_HW_REV)?;
-            let bound = if self.registers.chip() == Chip::Mt7921 {
+            let bound = if matches!(self.registers.chip(), Chip::Mt7920 | Chip::Mt7921) {
                 Some(self.registers.read32(MT_HW_BOUND)?)
             } else {
                 None
@@ -260,19 +278,72 @@ impl<I: BarIo> Control<I> {
         self.guard(false)?;
         self.driver_owned = false;
         self.dma_stopped = false;
-        let result = async {
-            for attempts in 1..=10 {
-                self.registers.write32(MT_CONN_ON_LPCTL, 1 << 1)?;
-                if aspm_supported {
-                    until(self.clock.deadline(2000)).await;
-                }
-                match self.poll(MT_CONN_ON_LPCTL, 1 << 2, 0, 50_000).await {
-                    Ok(status) => return Ok(DriverOwned { attempts, status }),
-                    Err(Error::Timeout { .. }) if attempts < 10 => {}
-                    Err(error) => return Err(error),
-                }
+        let result = self.request_driver_own(aspm_supported).await;
+        let receipt = self.finish(result)?;
+        self.driver_owned = true;
+        Ok(receipt)
+    }
+    /// `__mt792xe_mcu_drv_pmctrl`'s requests, for [`Self::driver_own`].
+    async fn request_driver_own(&mut self, aspm_supported: bool) -> Result<DriverOwned, Error> {
+        for attempts in 1..=10 {
+            self.registers.write32(MT_CONN_ON_LPCTL, 1 << 1)?;
+            if aspm_supported {
+                until(self.clock.deadline(2000)).await;
             }
-            unreachable!("the final ownership timeout returns above")
+            match self.poll(MT_CONN_ON_LPCTL, 1 << 2, 0, 50_000).await {
+                Ok(status) => return Ok(DriverOwned { attempts, status }),
+                Err(Error::Timeout { .. }) if attempts < 10 => {}
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("the final ownership timeout returns above")
+    }
+    /// [`Self::driver_own`], and on the MT7921 family, when every request
+    /// timed out, one WLAN subsystem reset and the requests again, as
+    /// `mt7921e_mac_reset` goes on to `mt792x_wfsys_reset` and
+    /// `mt7921e_driver_own` whatever its first ownership request returned.
+    /// The second value is what the chip read when the reset was needed.
+    /// An MT7922 can keep its firmware through a warm restart and a
+    /// Secondary Bus Reset, and then answer no request.
+    ///
+    /// # Safety
+    /// No ring or engine of this controller is published, and nothing uses
+    /// the WLAN firmware an earlier owner left.
+    pub(in crate::wifi::mediatek) async unsafe fn driver_own_or_reset(
+        &mut self,
+        aspm: bool,
+    ) -> Result<(DriverOwned, Option<OwnRefusal>), Error> {
+        self.guard(false)?;
+        self.driver_owned = false;
+        self.dma_stopped = false;
+        let result = async {
+            let lpctl = match self.request_driver_own(aspm).await {
+                Ok(owned) => return Ok((owned, None)),
+                Err(Error::Timeout { last, .. }) if self.registers.chip() != Chip::Mt7925 => last,
+                Err(error) => return Err(error),
+            };
+            let before = OwnRefusal {
+                lpctl,
+                misc: self.read_control(MT_CONN_ON_MISC)?,
+                aspm,
+            };
+            let refused = |step, error| Error::DriverOwnRefused {
+                before,
+                step,
+                last: match error {
+                    Error::Timeout { last, .. } => last,
+                    Error::Register(registers::Error::SelectorReadback { actual, .. }) => actual,
+                    _ => u32::MAX,
+                },
+            };
+            self.reset_wfsys(cold_start::WFSYS_MT7921)
+                .await
+                .map_err(|error| refused("WLAN subsystem reset", error))?;
+            let owned = self
+                .request_driver_own(aspm)
+                .await
+                .map_err(|error| refused("driver own after the reset", error))?;
+            Ok((owned, Some(before)))
         }
         .await;
         let receipt = self.finish(result)?;

@@ -383,3 +383,116 @@ fn dmac_init_runs_in_linux_order() {
     let sec = pos(|op| matches!(op, Op::W32(0x9D1C, _)));
     assert!(dle < preload && preload < hfc && hfc < sta && sta < mpdu && mpdu < sec);
 }
+
+/// `rtw89_mac_ctrl_hci_dma_trx(true)` and `rtw89_mac_dmac_pre_init` on an
+/// RTL8852BE: its non-V1 HCI registers, no AXI DMA, the DLFW layout of
+/// `rtw8852b_dle_mem_pcie` and QTA0 to QTA10 only.
+#[test]
+fn rtl8852b_dmac_pre_init_matches_linux_sequence() {
+    let mut m = ready();
+    pre_init_variant(&mut m, Variant::Rtl8852B).unwrap();
+    let mut want = alloc::vec![
+        // mac.h:1642 with hci_func_en_addr = R_AX_HCI_FUNC_EN (0x8380).
+        Op::W32(0x8380, 0x3),
+        // mac.c:4208: MAC_FUNC_EN | DMAC_FUNC_EN | DISPATCHER_EN | PKT_BUF_EN.
+        Op::W32(0x8400, 0x6044_0000),
+        // mac.c:4222: DISPATCHER_CLK_EN, then nothing more off the RTL8852C.
+        Op::W32(0x8404, 0x0004_0000),
+        // dle_func_en_ax(false), dle_clk_en_ax(true).
+        Op::W32(0x8400, 0x6044_0000),
+        Op::W32(0x8404, 0x0484_0000),
+        // dle_mix_cfg_ax: WDE 0 linked pages; PLE starts at 64 KiB (bound
+        // 8), 64 linked pages, page select 128.
+        Op::W32(0x8C08, 0),
+        Op::W32(0x9008, 0x0040_0801),
+        // wde_quota_cfg_ax: wde_qt4 zeros, QTA1 min = SCC's wcpu (48).
+        Op::W32(0x8C40, 0),
+        Op::W32(0x8C44, 0x30),
+        Op::W32(0x8C4C, 0),
+        Op::W32(0x8C50, 0),
+    ];
+    // ple_quota_cfg_ax: ple_qt13 = {0, 0, 16, 48, 0, ...} for min and max.
+    for (i, qta) in [0, 0, 0x0010_0010, 0x0030_0030, 0, 0, 0, 0, 0, 0, 0]
+        .into_iter()
+        .enumerate()
+    {
+        want.push(Op::W32(0x9040 + 4 * i as u32, qta));
+    }
+    want.extend([
+        // dle_func_en_ax(true).
+        Op::W32(0x8400, 0x64C4_0000),
+        // hfc_h2c_cfg_ax through R_AX_HCI_FC_CTRL (0x8A00) and
+        // R_AX_CH_PAGE_CTRL (0x8A04).
+        Op::W32(0x8A00, 0),
+        Op::W32(0x8A04, 0x0028_0000),
+        Op::W32(0x8A00, 0),
+        Op::W32(0x8A00, 0x8),
+    ]);
+    assert_eq!(m.writes(), want);
+}
+
+#[test]
+fn rtl8852b_dmac_init_skips_masked_channels_preload_and_ss2f() {
+    let mut m = ready();
+    m.set32(0x8400, 0x6000_0000);
+    m.set32(0x8A9C, 446);
+    m.set32(0x9D00, 1 << 11);
+    m.on_read(
+        0x9E10,
+        Box::new(|m: &mut RegisterModel| m.get32(0x9E10) | 0x8000_0000),
+    );
+    init_variant(&mut m, Variant::Rtl8852B).unwrap();
+    let writes = m.writes();
+    // rtw8852b_dle_mem_pcie[SCC]: WDE 510 linked pages, PLE from 32 KiB
+    // (bound 4) with 496; wde_qt7 QTA0 = 446/446.
+    assert!(writes.contains(&Op::W32(0x8C08, 0x01FE_0000)));
+    assert!(writes.contains(&Op::W32(0x9008, 0x01F0_0401)));
+    assert!(writes.contains(&Op::W32(0x8C40, 0x01BE_01BE)));
+    // ple_qt18/ple_qt58 QTA4 (wcpu) = 17/157; no QTA11.
+    assert!(writes.contains(&Op::W32(0x9050, 0x009D_0011)));
+    assert!(!writes.iter().any(|op| matches!(op, Op::W32(0x906C, _))));
+    // No preload (rtw89_is_rtl885xb) and no SS2F path.
+    assert!(
+        !writes
+            .iter()
+            .any(|op| matches!(op, Op::W32(0x9F48 | 0x9F4C | 0x9E50, _)))
+    );
+    // hfc_ch_ctrl for ACH0-3 and B0MG/B0HI only (dma_ch_mask), group 0.
+    let pages: Vec<(u32, u32)> = writes
+        .iter()
+        .filter_map(|op| match *op {
+            Op::W32(r, v) if (0x8A10..0x8A40).contains(&r) => Some(((r - 0x8A10) / 4, v)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        pages,
+        [
+            (0, 0x0155_0005),
+            (1, 0x0155_0005),
+            (2, 0x0156_0004),
+            (3, 0x0156_0004),
+            (8, 0x0156_0004),
+            (9, 0x0156_0004),
+        ]
+    );
+    // rtw8852b_hfc_pubcfg_pcie: group 0 = 446, pub_max = 446.
+    assert!(writes.contains(&Op::W32(0x8A90, 446)));
+    assert!(writes.contains(&Op::W32(0x8A94, 446)));
+    // sec_eng_init_ax: no UC_MGNT_DEC, TX_PARTIAL_MODE cleared, no TX timeout.
+    assert!(writes.contains(&Op::W32(0x9D00, 0x70F)));
+    assert!(!writes.iter().any(|op| matches!(op, Op::W32(0x9D1C, _))));
+    // The masked channels' page info is never read.
+    assert!(!m.trace.contains(&Op::R32(0x8A50 + 4 * 4)));
+    assert!(m.trace.contains(&Op::R32(0x8A50 + 4 * 9)));
+}
+
+/// The RTL8852CE's path through the switch is the one its tests pin.
+#[test]
+fn the_variant_switch_runs_the_rtl8852c_dmac_unchanged() {
+    let mut direct = ready();
+    let mut switched = ready();
+    pre_init(&mut direct).unwrap();
+    pre_init_variant(&mut switched, Variant::Rtl8852C).unwrap();
+    assert_eq!(direct.trace, switched.trace);
+}

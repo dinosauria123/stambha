@@ -1957,3 +1957,35 @@ fn the_state_line_gives_the_receive_queue_control_and_the_pci_cache_line_size() 
     assert!(!line.contains("pci_cache_line"), "{line}");
     net.shutdown().unwrap();
 }
+
+/// macOS's network moves to an I219 only if it takes the guest's station
+/// address: receive address 0 names it from then on, marked valid, and no
+/// other address register changes.
+#[test]
+fn an_i219_takes_the_guests_station_address_while_it_runs() {
+    let (state, _, controller) = setup_i219(0x15d7, 0);
+    let mut memory = Memory::new();
+    let mut net = open(controller, &mut memory);
+    assert!(net.adopts_station());
+    let own = net.mac();
+    let guest = Mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let others = |state: &Rc<RefCell<Model>>| -> Vec<_> {
+        state
+            .borrow()
+            .mac
+            .iter()
+            .filter(|&(&at, _)| (0x5408..0x5460).contains(&at))
+            .map(|(&at, &value)| (at, value))
+            .collect()
+    };
+    let before = others(&state);
+    assert!(!net.adopt_station(Mac([0; 6])));
+    assert_eq!(net.mac(), own);
+    assert!(net.adopt_station(guest));
+    assert_eq!(net.mac(), guest);
+    assert_eq!(state.borrow().mac[&RAL], 0x3322_1102);
+    assert_eq!(state.borrow().mac[&RAH], VALID_ADDRESS | 0x5544);
+    assert_eq!(others(&state), before);
+    net.shutdown().unwrap();
+    assert!(!net.adopt_station(own), "a stopped adapter takes none");
+}

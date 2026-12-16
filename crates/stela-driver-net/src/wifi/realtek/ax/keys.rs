@@ -49,6 +49,7 @@ use super::assoc::{AddrCam, CamKeys};
 use super::command::{CommandError, Session, Wait};
 use super::io::{AxError, AxIo};
 use super::receive::Event;
+use super::variant::Variant;
 use super::vif::{MAC_ID, PORT};
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
@@ -194,6 +195,14 @@ pub fn check(cam: &KeyCam, pairwise: bool, keyidx: u8) -> Result<(), AxError> {
     cam.free_slot(pairwise).map(|_| ()).ok_or(NO_SLOT)
 }
 
+/// Whether the session's chip has `h2c_dctl_sec_cam`: the RTL8852CE's is
+/// `rtw89_fw_h2c_dctl_sec_cam_v1`, the RTL8852BE's NULL (rtw8852b.c:896), for
+/// which `rtw89_chip_h2c_dctl_sec_cam` sends nothing and returns 0, so its
+/// install and delete send the address CAM alone.
+fn has_dctl(session: &Session<'_>) -> bool {
+    session.rings().variant() == Variant::Rtl8852C
+}
+
 fn command(error: CommandError) -> AxError {
     match error {
         CommandError::Submit(e) | CommandError::Wait(e) => e,
@@ -236,9 +245,11 @@ pub unsafe fn install<I: AxIo + ?Sized>(
         .map_err(command)
         .and_then(|_| {
             let keys = cam.attach(idx, pairwise, keyidx).ok_or(NO_SLOT)?;
-            let packet = session.h2c.dctl_sec(MAC_ID, &keys);
-            // SAFETY: as above, `send`'s.
-            unsafe { session.send(io, packet, sink) }?;
+            if has_dctl(session) {
+                let packet = session.h2c.dctl_sec(MAC_ID, &keys);
+                // SAFETY: as above, `send`'s.
+                unsafe { session.send(io, packet, sink) }?;
+            }
             let packet = session
                 .h2c
                 .addr_cam_with(&AddrCam { keys, ..*addr }, MAC_ID, PORT);
@@ -276,9 +287,13 @@ pub unsafe fn delete<I: AxIo + ?Sized>(
         return Err(NO_KEY);
     }
     let keys = cam.detach(idx);
-    let packet = session.h2c.dctl_sec(MAC_ID, &keys);
-    // SAFETY: the caller's contract is `send`'s, word for word.
-    let dctl = unsafe { session.send(io, packet, sink) }.map(|_| ());
+    let dctl = if has_dctl(session) {
+        let packet = session.h2c.dctl_sec(MAC_ID, &keys);
+        // SAFETY: the caller's contract is `send`'s, word for word.
+        unsafe { session.send(io, packet, sink) }.map(|_| ())
+    } else {
+        Ok(())
+    };
     // `__rtw89_cam_detach_sec_cam` sends the address CAM whatever the dctl
     // returned.
     let packet = session

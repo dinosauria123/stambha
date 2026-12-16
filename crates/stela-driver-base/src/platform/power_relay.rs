@@ -48,16 +48,18 @@ pub const REFRESH_MILLIS: u64 = 30_000;
 /// read its key table, early in its boot.
 pub const WAITING_REFRESH_MILLIS: u64 = 1_000;
 pub const WAIT_MILLIS: u64 = 60_000;
-/// A reading that fails, or takes this long, doubles the period, up to
-/// [`MAX_REFRESH_MILLIS`].
+/// A reading whose battery fails, or that takes this long, doubles the
+/// period, up to [`MAX_REFRESH_MILLIS`].
 pub const SLOW_REFRESH_MILLIS: u64 = 100;
 pub const MAX_REFRESH_MILLIS: u64 = 300_000;
 
 /// What a timed reading's outcome means for the log and the next one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Polled {
-    /// It failed, the first since one succeeded: say so.
+    /// The battery failed, the first since one succeeded: say so.
     pub failed: bool,
+    /// The AC adapter failed, the first since one succeeded: say so.
+    pub ac_failed: bool,
     /// It took [`SLOW_REFRESH_MILLIS`] or more, the first that did: say so.
     pub slow: bool,
     /// It succeeded after a failure: say so.
@@ -201,6 +203,8 @@ pub struct Relay {
     period: AtomicU64,
     /// The last timed reading failed.
     failing: AtomicBool,
+    /// The last timed reading of the AC adapter failed.
+    ac_failing: AtomicBool,
     /// A slow timed reading was said.
     slow_said: AtomicBool,
     /// When the SMC's requests were last taken; [`NEVER`] before the first.
@@ -227,6 +231,7 @@ impl Relay {
             until: AtomicU64::new(0),
             period: AtomicU64::new(0),
             failing: AtomicBool::new(false),
+            ac_failing: AtomicBool::new(false),
             slow_said: AtomicBool::new(false),
             drained: AtomicU64::new(NEVER),
         }
@@ -335,9 +340,11 @@ impl Relay {
         }
     }
 
-    /// A timed reading the turns asked for ended, `failed` or not, after
-    /// `took_ms` of the firmware's AML.
-    pub fn polled(&self, failed: bool, took_ms: u64) -> Polled {
+    /// A timed reading the turns asked for ended, its battery `failed` or
+    /// not and its AC adapter `ac_failed` or not, after `took_ms` of the
+    /// firmware's AML. An adapter that fails leaves the battery's period as
+    /// it is: the battery was read.
+    pub fn polled(&self, failed: bool, ac_failed: bool, took_ms: u64) -> Polled {
         let slow = took_ms >= SLOW_REFRESH_MILLIS;
         let base = self.base_period();
         let period = if failed || slow {
@@ -349,8 +356,10 @@ impl Relay {
         self.period
             .store(if period == base { 0 } else { period }, Ordering::Relaxed);
         let was_failing = self.failing.swap(failed, Ordering::Relaxed);
+        let ac_was_failing = self.ac_failing.swap(ac_failed, Ordering::Relaxed);
         Polled {
             failed: failed && !was_failing,
+            ac_failed: ac_failed && !ac_was_failing,
             slow: slow && !self.slow_said.swap(true, Ordering::Relaxed),
             recovered: !failed && was_failing,
             period_ms: period,

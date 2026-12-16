@@ -33,7 +33,7 @@
 //! share the store ([`Shared`]), split by page key into parts behind locks
 //! of their own, and it keeps the blocks any of them compiled for the others
 //! to install ([`share`]).
-use super::bundle::BytesRef;
+use super::bundle::Bytes;
 use super::store_file::{Direct, Held, Queued, Staged};
 use crate::{firmware, handoff::Region, output, paging::PAGE};
 use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec, vec::Vec};
@@ -57,7 +57,7 @@ use stela_engine::translations::writer::{self, Entries, Event, Writer};
 use stela_engine::translations::{Record, StoredRecord};
 use stela_formats::journal::{self, Commit, DATA_START, SLOT_BYTES};
 use stela_formats::payload::pieces::Extent;
-use stela_runtime::pc::fat32::Fat32;
+use stela_runtime::pc::fat32;
 use stela_runtime::pc::gpt::Guid;
 use stela_runtime::translation_bulk::{self, Asked, Bulk, BulkReader, FileRead, Planned, Span};
 use stela_runtime::translation_store;
@@ -1924,19 +1924,20 @@ pub fn with_store_file<R>(
             "STORE {name} partition={}\n",
             boot.partition.is_some()
         ));
-        // The partition is borrowed, not taken: a FAT open that fails
-        // leaves it in the boot, where the next write still finds it.
         let partition = boot
             .partition
-            .as_mut()
+            .take()
             .ok_or("the store's partition is not open")?;
-        let mut volume =
-            Fat32::open(BytesRef::new(&mut **partition)).map_err(|error| format!("{error}"))?;
-        let file = volume.file(&format!("{}/{name}", DIRECTORY.replace('\\', "/")));
-        // The volume borrows the partition; the file's extents outlive it.
-        drop(volume);
-        file.map(|file| f(&mut **partition, &file.extents))
-            .map_err(|error| format!("{error}"))
+        let mut bytes = Bytes::new(partition);
+        let path = format!("{}/{name}", DIRECTORY.replace('\\', "/"));
+        // The partition goes back whatever fails, for the next write.
+        let file = fat32::file_on(&mut bytes, &path);
+        let mut device = bytes.into_inner();
+        let result = file
+            .map(|file| f(&mut *device, &file.extents))
+            .map_err(|error| format!("{error}"));
+        boot.partition = Some(device);
+        result
     })
 }
 

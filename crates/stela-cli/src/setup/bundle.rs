@@ -76,11 +76,14 @@ pub(super) enum Kind {
     Update,
 }
 
-/// The kinds the install medium's restores boot: the erase restore alone.
-/// The medium holds only the members the erase restore bundle reads
-/// (`restore::fetch_inputs`), which have no update identity; the installed
-/// macOS updates itself, as on a Mac.
+/// The kinds every setup prepares: the erase restore. The installed macOS
+/// is offered no update of its own (setup installs it as a development
+/// board); `update os` also prepares the update restore of "Update macOS,
+/// keep my files" ([`ALL_KINDS`]), which runs under the undo journal
+/// (`setup::journal`).
 pub(super) const RESTORE_KINDS: [Kind; 1] = [Kind::Restore];
+/// Every kind a setup's bundles may be of.
+pub(super) const ALL_KINDS: [Kind; 2] = [Kind::Restore, Kind::Update];
 
 impl Kind {
     fn is_restore(&self) -> bool {

@@ -292,6 +292,10 @@ pub trait Link {
     fn request_scan(&mut self) -> bool {
         false
     }
+    /// Scan but join nothing, and leave a network joined, while `hold`:
+    /// another adapter carries the guest's network under this station's
+    /// address, which must not be on two links at once.
+    fn hold_joins(&mut self, _hold: bool) {}
     /// Join `ssid` with `secret` on a guest's behalf, preferred over the
     /// networks the boot set until it fails: whether the link took the
     /// request. The outcome comes as [`Self::take_join`] gives it; joining

@@ -105,6 +105,7 @@ pub mod bringup;
 pub mod c2h;
 pub mod chan;
 pub mod channel;
+pub mod channel_8852b;
 pub mod cmac;
 pub mod coex;
 pub mod command;
@@ -115,10 +116,12 @@ pub mod efuse;
 pub mod elements;
 pub mod fwdl;
 pub mod h2c;
+pub mod h2creg;
 pub mod io;
 pub mod keys;
 pub mod live;
 pub mod pci;
+pub mod pci_8852b;
 pub mod phy;
 pub mod phy_table;
 pub mod power;
@@ -128,6 +131,7 @@ pub mod receive;
 pub mod regd;
 pub mod rf;
 pub mod rfk;
+pub mod rfk_8852b;
 pub mod rx;
 pub mod scan;
 pub mod station;
@@ -138,11 +142,13 @@ pub mod trx;
 pub mod txd;
 pub mod txpwr;
 pub mod txpwr_tables;
+pub mod variant;
 pub mod vif;
 
 pub use attach::{AttachError, attach};
 pub use bringup::{
     BringUpError, Earlier, FirmwareFile, Host, Rf18, Rf18Line, Running, bring_up, quiesce,
+    quiesce_variant,
 };
 pub use command::H2cAck;
 pub use fwdl::download;
@@ -153,6 +159,7 @@ pub use io::{
 };
 pub use live::{Live, StartError};
 pub use phy::{PhyReport, RfkReport};
+pub use variant::Variant;
 // `pci::pre_init` and `dmac::pre_init` are reached by their module only.
 pub use pci::{Ch12, Rings, encode_txbd};
 pub use power::{power_on, xtal_si_read, xtal_si_write};

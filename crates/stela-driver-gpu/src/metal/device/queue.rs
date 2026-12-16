@@ -1907,7 +1907,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         {
             flight.submitted_order = submitted_order;
         }
-        self.backend.submit(&held.segments)
+        self.backend.submit(&held.segments)?;
+        self.share_submitted(held.serial);
+        Ok(())
     }
 
     /// Waits for the held work through `serial` whose arguments are being
@@ -2697,6 +2699,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             kept.push_back((release, object, allocated));
         }
         self.deferred = kept;
+        self.share_completed();
         self.peak_pinned = self.peak_pinned.max(pinned);
         // Runs whose nulls failed, or are still queued behind a blocked
         // write, stay out of the free list this pass. Each release's runs

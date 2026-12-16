@@ -10,6 +10,7 @@ extern unsigned long volatile jiffies __attribute__((alias("jiffies_64")));
 
 #ifdef STELA_LINUX_JIFFIES_TEST
 #include <linux/ktime.h>
+#include <linux/processor.h>
 #include <linux/ratelimit.h>
 #include <linux/timekeeping.h>
 #include <stela/linux.h>
@@ -53,6 +54,11 @@ int main(void)
 	stela_linux_printk_flush();
 	assert(messages == 1);
 	assert(__ratelimit(&state) && !__ratelimit(&state));
+	/* An owner without a clock relaxes and moves nothing. */
+	unsigned long still = jiffies;
+	for (unsigned int i = 0; i < 64; i++)
+		cpu_relax();
+	assert(jiffies == still);
 	stela_linux_exit();
 
 	/* Code that spins on a jiffies bound reading the clock, and blocks for
@@ -72,8 +78,22 @@ int main(void)
 	clock_ns = 0;
 	(void)ktime_get();
 	assert(jiffies == reached);
+
+	/* i2c-algo-bit's sclhi() on a clock wire held low: it reads only the
+	 * wire, which never rises, and relaxes, with jiffies its only way out.
+	 * Linux's tick ends it after its timeout; here the relax must. */
+	clock_ns = 0;
+	(void)ktime_get();
+	unsigned long start = jiffies, timeout = usecs_to_jiffies(2200);
+	unsigned int relaxes = 0;
+	for (;;) {
+		if (time_after(jiffies, start + timeout))
+			break;
+		cpu_relax();
+		assert(++relaxes < 100000);
+	}
 	stela_linux_exit();
-	printf("Linux jiffies: one tick word under both names, tick-driven rate limits and jiffies that follow a spinning clock passed\n");
+	printf("Linux jiffies: one tick word under both names, tick-driven rate limits and jiffies that follow a spinning clock or a relaxing loop passed\n");
 	return 0;
 }
 #endif

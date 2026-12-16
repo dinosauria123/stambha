@@ -56,8 +56,8 @@ use stela_boot_core::{
 use stela_drivers::{
     bus::pci::{Address, EcamWindow},
     platform::acpi::{
-        Bound, FULL_CAPABILITIES, Interrupt, Mode, PciId, SERVICES_ABI_BYTES, SERVICES_ABI_VERSION,
-        Services, Session, Status, Value, Work,
+        Argument, Bound, FULL_CAPABILITIES, Interrupt, Mode, PciId, SERVICES_ABI_BYTES,
+        SERVICES_ABI_VERSION, Services, Session, Status, Value, Work,
     },
     usb::typec::ucsi::acpi::attachment as ucsi,
 };
@@ -1295,6 +1295,11 @@ pub(super) fn follow_brightness_keys(on: bool) {
 /// them has the poll drain the firmware's queue
 /// ([`HostAcpi::service_asus_wmi`]).
 static ASUS_EVENTS: AtomicU32 = AtomicU32::new(0);
+/// The value a Dell's WMI events notify with, 0 on any other PC; its events
+/// since the poll read them; and how many the log has named.
+static DELL_NOTIFY: AtomicU32 = AtomicU32::new(0);
+static DELL_EVENTS: AtomicU32 = AtomicU32::new(0);
+static DELL_NAMED: AtomicU32 = AtomicU32::new(0);
 /// The ASUS WMI events one poll reads at most: twice what the FA608PP's
 /// queue holds (16), so a queue that never reads empty still ends.
 const ASUS_DRAIN: usize = 32;
@@ -1611,6 +1616,12 @@ impl HostAcpi {
             false,
             move |_| self.attach_asus_wmi(),
         );
+        self.firmware(
+            "Dell WMI attachment",
+            "its events are not named",
+            false,
+            move |_| self.attach_dell_wmi(),
+        );
     }
     /// The latest Windows the firmware asked `_OSI` about, as ACPICA keeps
     /// it for Linux's backlight choice
@@ -1634,10 +1645,106 @@ impl HostAcpi {
             move |_| self.attach_backlights(),
         );
     }
+    /// The notification value of a Dell's WMI events
+    /// ([`stela_boot_core::dell::event_notification`]); `None` on any other
+    /// maker's PC, whose namespace is then left alone.
+    fn dell_wmi(&self) -> Option<u8> {
+        let device = self.session.handle(stela_boot_core::dell::WMI).ok()?;
+        match device.evaluate(Some("_WDG"), &[]) {
+            Ok(Some(Value::Buffer(wdg))) => stela_boot_core::dell::event_notification(&wdg),
+            _ => None,
+        }
+    }
+    /// A Dell's BIOS told again which Windows `_OSI` found, now that ACPI
+    /// mode is on, as its own wake path tells it: `\_SB._INI` told it while
+    /// ACPI mode was off, where under Linux ACPI mode comes first.
+    fn register_dell_os(&self) {
+        use stela_boot_core::dell;
+        if self.dell_wmi().is_none() {
+            return;
+        }
+        let Ok(method) = self.session.handle(dell::REGISTER_OS) else {
+            output::arguments(format_args!(
+                "HOST DELL firmware: no {}, so it is not told the OS again in ACPI mode\n",
+                dell::REGISTER_OS
+            ));
+            return;
+        };
+        match method.evaluate(None, &[]) {
+            Ok(_) => output::arguments(format_args!(
+                "HOST DELL firmware told the OS again in ACPI mode ({}), for its brightness keys\n",
+                dell::REGISTER_OS
+            )),
+            Err(error) => output::arguments(format_args!(
+                "HOST DELL firmware: {} failed (status {:#x})\n",
+                dell::REGISTER_OS,
+                error.0
+            )),
+        }
+    }
+    /// A Dell's WMI events turned on as Linux's WMI core does (`WE` and the
+    /// notification's value), for [`Self::service_dell_wmi`] to name.
+    fn attach_dell_wmi(&self) {
+        let Some(value) = self.dell_wmi() else {
+            return;
+        };
+        let enable = alloc::format!("{}.WE{value:02X}", stela_boot_core::dell::WMI);
+        let enabled = self
+            .session
+            .handle(&enable)
+            .and_then(|method| method.evaluate(None, &[Argument::Integer(1)]));
+        if let Err(error) = enabled {
+            output::arguments(format_args!(
+                "HOST DELL WMI events: {enable} failed (status {:#x})\n",
+                error.0
+            ));
+        }
+        DELL_NOTIFY.store(u32::from(value), Ordering::Release);
+    }
+    /// Each Dell WMI event since the last poll, read through `_WED` as Linux
+    /// reads it; the first [`stela_boot_core::dell::NAMED_EVENTS`] named.
+    fn service_dell_wmi(&self) {
+        use stela_boot_core::dell;
+        let notified = DELL_EVENTS.swap(0, Ordering::AcqRel);
+        if notified == 0 {
+            return;
+        }
+        let value = DELL_NOTIFY.load(Ordering::Acquire);
+        for _ in 0..notified.min(dell::NAMED_EVENTS) {
+            let event = self.session.handle(dell::WMI).and_then(|device| {
+                device.evaluate(Some("_WED"), &[Argument::Integer(value.into())])
+            });
+            if DELL_NAMED.fetch_add(1, Ordering::Relaxed) >= dell::NAMED_EVENTS {
+                continue;
+            }
+            match event {
+                Ok(Some(Value::Buffer(event))) => {
+                    output::arguments(format_args!("{}", dell::event_line(&event)));
+                }
+                Ok(_) => output::arguments(format_args!("HOST DELL WMI event: no buffer\n")),
+                Err(error) => output::arguments(format_args!(
+                    "HOST DELL WMI event: _WED failed (status {:#x})\n",
+                    error.0
+                )),
+            }
+        }
+    }
     fn activate_entered(&'static self, prepared_sci: Option<sci::Prepared>) {
         // SAFETY: this permanent provider is held by the leaked Session.
         let provider = unsafe { &*self.provider };
         *provider.prepared_sci.borrow_mut() = prepared_sci;
+        // ACPI mode first, as Linux enters it before any `_REG`: the
+        // firmware's ACPI_ENABLE handler may reset what `_REG` sets.
+        match self.session.enter_acpi_mode() {
+            Ok(true) => self.register_dell_os(),
+            Ok(false) => {}
+            Err(error) => {
+                output::arguments(format_args!(
+                    "UNSUPPORTED ACPI hardware activation: ACPI mode refused: {error:?}\n"
+                ));
+                return;
+            }
+        }
         // SAFETY: the boot keeps the provider's exclusive EC resources
         // before namespace initialization and through this permanent owner.
         let installation =
@@ -1677,6 +1784,13 @@ impl HostAcpi {
                     POWER_CHANGED.store(true, Ordering::Release);
                     if stela_drivers::probe::backlight::switches(value) {
                         BRIGHTNESS_SEEN.store(value, Ordering::Release);
+                    }
+                    let dell = DELL_NOTIFY.load(Ordering::Acquire);
+                    if dell != 0
+                        && value == dell
+                        && path.as_deref() == Some(stela_boot_core::dell::WMI)
+                    {
+                        DELL_EVENTS.fetch_add(1, Ordering::AcqRel);
                     }
                     // The source of each brightness key press, and any other
                     // notification a hotkey could arrive as, named once.
@@ -1900,6 +2014,7 @@ impl HostAcpi {
             || BRIGHTNESS_SEEN.load(Ordering::Acquire) != 0
             || BRIGHTNESS.iter().any(|b| b.load(Ordering::Acquire) != 0)
             || ASUS_EVENTS.load(Ordering::Acquire) != 0
+            || DELL_EVENTS.load(Ordering::Acquire) != 0
         {
             return true;
         }
@@ -2004,6 +2119,7 @@ impl HostAcpi {
             let started = host::fresh_counter();
             let mut power = self.power.borrow_mut();
             let mut failure = None;
+            let mut ac_failure = None;
             for battery in &mut power.batteries {
                 if let Err(error) = battery.refresh_state() {
                     failure = Some(alloc::format!("battery {error:?}"));
@@ -2012,12 +2128,12 @@ impl HostAcpi {
             if let Some(ac) = &mut power.ac
                 && let Err(error) = ac.refresh()
             {
-                failure = Some(alloc::format!("AC adapter {error:?}"));
+                ac_failure = Some(alloc::format!("{error:?}"));
             }
             super::battery::publish(&power);
             drop(power);
             let took = host::fresh_counter().wrapping_sub(started) / (host::COUNTER_HZ / 1000);
-            super::battery::polled(failure.as_deref(), took);
+            super::battery::polled(failure.as_deref(), ac_failure.as_deref(), took);
         }
         self.service_ucsi();
         // SAFETY: run Notify/_Q work queued by device methods on the BSP.
@@ -2029,6 +2145,7 @@ impl HostAcpi {
         self.service_lid();
         self.service_brightness();
         self.service_asus_wmi();
+        self.service_dell_wmi();
     }
 
     /// Linux's `acpi_ec_event_handler`: the EC's queries (`QR_EC`), each
@@ -2065,7 +2182,11 @@ impl HostAcpi {
                 Ok(Some(event)) => {
                     governor.succeeded();
                     let number = event.value();
+                    // SAFETY: as above.
+                    let smi_writes = || unsafe { &*self.provider }.smi_writes.get().count;
+                    let before = smi_writes();
                     let result = event.dispatch();
+                    let smis = smi_writes().saturating_sub(before);
                     if governor.first(number) {
                         match result {
                             Ok(()) => output::arguments(format_args!(
@@ -2077,6 +2198,13 @@ impl HostAcpi {
                                  is named once)\n"
                             )),
                         }
+                    } else if governor.repeated(smis) {
+                        // On a Dell, _Q66 with 2 or more SMIs is a hotkey
+                        // the BIOS was asked about, 1 another event of its.
+                        output::arguments(format_args!(
+                            "HOST ACPI EC query {number:#04x} again: {}, SMI writes={smis}\n",
+                            if result.is_ok() { "ran" } else { "failed" }
+                        ));
                     }
                 }
                 Ok(None) => {

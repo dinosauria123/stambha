@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garvit Surana <251430630+garvitsurana271@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 15:31:17 +0000
+Subject: [PATCH] nvk: do not compress images under NVK_DEBUG=gart
+
+NVK_DEBUG=gart (NVK_DEBUG_FORCE_GART) overrides the placement in
+nvkmd_nouveau_alloc_tiled_mem(), below the flags nvk_AllocateMemory() and
+nvk_image_plane_bind() look at: memory there is device-local and
+NVKMD_MEM_VRAM while its BO is in GART. A render target so got the
+compressed PTE kind 0x8 over system memory, and its first draw faulted
+with UNSUPPORTED_APERTURE (fault_type 0x0a).
+---
+ src/nouveau/vulkan/nvk_image.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
+index 86b21db1e6ff9049f584f2b52659f79d410f85c1..e18fb2b06a90b099f6c0b75f09a9e5a23a8f2730 100644
+--- a/src/nouveau/vulkan/nvk_image.c
++++ b/src/nouveau/vulkan/nvk_image.c
+@@ -779,6 +779,12 @@ nvk_image_can_compress(const struct nvk_physical_device *pdev,
+    if (pdev->debug_flags & NVK_DEBUG_NO_COMPRESSION)
+       return false;
+ 
++   /* NVK_DEBUG=gart places even memory pinned to VRAM in system memory, and
++    * the GPU only compresses video memory.
++    */
++   if (pdev->debug_flags & NVK_DEBUG_FORCE_GART)
++      return false;
++
+    if (!pdev->nvkmd->kmd_info.has_compression)
+       return false;
+ 

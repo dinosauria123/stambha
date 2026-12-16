@@ -83,5 +83,33 @@ pub unsafe fn run<I: AxIo + ?Sized>(io: &mut I, session: &mut Session<'_>) -> Re
     Ok(())
 }
 
+/// [`run`] for `variant`: the RTL8852CE's runs unchanged. The RTL8852BE's
+/// `rtw89_core_start` tail differs only in its BA CAM: its `bacam_ver` is
+/// `RTW89_BACAM_V0` (rtw8852b.c:1019), for which `rtw89_fw_h2c_init_ba_cam`
+/// sends nothing (fw.h:5678-5684). Its `rfk_init_late` is NULL too
+/// (rtw8852b.c:861), and its PPDU status and RTS threshold are the same
+/// generic AX writes. So: PPDU status on, the RTS threshold, then the
+/// firmware log H2C alone.
+///
+/// # Safety
+/// [`run`]'s contract.
+pub unsafe fn run_variant<I: AxIo + ?Sized>(
+    io: &mut I,
+    session: &mut Session<'_>,
+    variant: super::variant::Variant,
+) -> Result<(), AxError> {
+    if variant == super::variant::Variant::Rtl8852C {
+        // SAFETY: the caller's contract, forwarded unchanged.
+        return unsafe { run(io, session) };
+    }
+    cmac::cfg_ppdu_status(io, true)?;
+    update_rts_threshold(io)?;
+    let drop = &mut |_: Event<'_>| {};
+    let packet = session.h2c.fw_log();
+    // SAFETY: the caller's contract is `send`'s, word for word.
+    unsafe { session.send(io, packet, drop) }?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;

@@ -115,7 +115,7 @@ fn install(options: &System) -> Result<(), Error> {
     if options.update_restore && options.install.is_none() {
         return Err(Error::Constraint(Constraint::UpdateDependency));
     }
-    if options.development_restore && (options.install.is_none() || options.update_restore) {
+    if options.development_restore && options.install.is_none() {
         return Err(Error::Constraint(Constraint::DevelopmentRestore));
     }
     if options.verify_on_read && options.install.is_none() && !options.restore {

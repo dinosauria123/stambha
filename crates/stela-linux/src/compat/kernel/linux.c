@@ -12,6 +12,7 @@
 #include <stela/atomic_callback.h>
 #include <stela/linux.h>
 #include <stela/page.h>
+#include <stela/service.h>
 #include <stela/task.h>
 
 static const struct stela_linux_services no_services;
@@ -99,8 +100,10 @@ bool stela_linux_try_enter(const struct stela_linux_owner *next)
 
 void stela_linux_enter(const struct stela_linux_owner *next)
 {
+	/* A raw PAUSE, not cpu_relax(): this waits while another context holds
+	 * the entry, whose owner and jiffies are not this wait's to touch. */
 	while (!stela_linux_try_enter(next))
-		cpu_relax();
+		asm volatile("pause" ::: "memory");
 }
 
 void stela_linux_exit(void)
@@ -114,6 +117,21 @@ void stela_linux_exit(void)
 	owner = NULL;
 	entry_generation = 0;
 	__atomic_store_n(&running, false, __ATOMIC_RELEASE);
+}
+
+/* cpu_relax() under an entry: one relax in 16 brings jiffies up to the
+ * owner's clock, as Linux's tick would during the spin, so a loop that waits
+ * on a jiffies bound ends when it should. That costs one clock read per 16
+ * relaxes, only in loops that are already waiting. An owner without a clock
+ * has no jiffies to move. */
+void stela_linux_relax_tick(void)
+{
+	static unsigned int relaxes;
+	const struct stela_linux_owner *current_owner = owner;
+	if (!current_owner || ++relaxes % 16)
+		return;
+	if (current_owner->services->now_ns)
+		stela_linux_jiffies_at(current_owner->services->now_ns(current_owner->context));
 }
 
 const struct stela_linux_owner *stela_linux_owner(void)

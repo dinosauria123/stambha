@@ -397,6 +397,8 @@ pub const QUERIES_PER_WINDOW: u32 = 64;
 /// waited out the EC's timeout (500 ms), so a dead EC would otherwise cost
 /// the guest that each turn.
 pub const EC_FAILURES: u32 = 3;
+/// The repeated EC queries a boot logs of each kind ([`EcGovernor::repeated`]).
+pub const LOGGED_REPEATS: u32 = 32;
 
 /// Whether one more EC query is taken now ([`EcGovernor::admit`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -421,6 +423,8 @@ pub struct EcGovernor {
     failures: u32,
     stopped: bool,
     named: [u64; 4],
+    /// The repeated queries logged: those that made no SMI, and the others.
+    repeats: [u32; 2],
 }
 
 impl EcGovernor {
@@ -432,6 +436,7 @@ impl EcGovernor {
             failures: 0,
             stopped: false,
             named: [0; 4],
+            repeats: [0; 2],
         }
     }
 
@@ -484,6 +489,17 @@ impl EcGovernor {
         let first = self.named[word] & bit == 0;
         self.named[word] |= bit;
         first
+    }
+
+    /// Whether a repeated query that made `smis` SMI writes gets a line:
+    /// [`LOGGED_REPEATS`] that made none and as many that made some, so a
+    /// laptop whose hotkeys all arrive as one query (Dell's `_Q66`) shows
+    /// its presses, and no event fills the log.
+    pub fn repeated(&mut self, smis: u32) -> bool {
+        let logged = &mut self.repeats[usize::from(smis != 0)];
+        let log = *logged < LOGGED_REPEATS;
+        *logged += u32::from(log);
+        log
     }
 }
 

@@ -225,6 +225,26 @@ fn a_qos_header_carries_its_length_and_the_padded_tb1_iwl_txq_gen2_build_tx_maps
     }
 }
 #[test]
+fn an_amsdu_follows_its_header_unpadded_as_iwl_mvm_tx_csum_marks_it() {
+    for family in [Family::Ax200, Family::Ax210, Family::Bz, Family::Sc] {
+        let b = firmware(&rows(family));
+        let fw = Firmware::parse(&b).unwrap();
+        let mut mpdu = alloc::vec![7; 60];
+        mpdu[..2].copy_from_slice(&0x0188u16.to_le_bytes());
+        mpdu[22] = 0;
+        mpdu[24] = 0x80;
+        let plan = Prepared::prepare(&fw, family, &mpdu, parameters()).unwrap();
+        let at = if family == Family::Ax200 { 2 } else { 4 };
+        assert_eq!(plan.command_and_mac()[at..at + 2], 0x4d00u16.to_le_bytes());
+        let encoded = plan.encode(3, 1).unwrap();
+        // The command header, the TX command and the MAC header, no pad.
+        let command = if family == Family::Ax200 { 20 } else { 28 };
+        assert_eq!(encoded.command().len(), 4 + command + 26);
+        assert_eq!(encoded.command()[4 + command..], mpdu[..26]);
+        assert_eq!(encoded.payload(), &mpdu[26..]);
+    }
+}
+#[test]
 fn source_short_header_full_queue_echo_and_exact_three_dma_ranges() {
     for family in [Family::Ax200, Family::Ax210] {
         let b = firmware(&rows(family));

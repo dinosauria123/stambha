@@ -95,6 +95,7 @@ const ALL: &[(&str, &[Recipe], Port)] = &[
     ("Realtek USB Ethernet", recipes::REALTEK_USB, Port::Always),
     ("Realtek Wi-Fi", recipes::REALTEK_WIFI, Port::Always),
     ("MediaTek Wi-Fi", recipes::MEDIATEK_WIFI, Port::Always),
+    ("Broadcom Wi-Fi", recipes::BROADCOM_WIFI, Port::Always),
     ("Intel Wi-Fi", recipes::INTEL_WIFI, Port::Always),
     (
         "MediaTek Bluetooth",

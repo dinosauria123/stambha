@@ -123,6 +123,28 @@ pub struct IntelPackage {
     pub package_status: Option<u64>,
 }
 
+impl IntelPackage {
+    /// The power the package is made or set to hold, in milliwatts: the
+    /// lowest of its enabled PL1 limits and its design power. Firmware may
+    /// report a higher PL1 than the package then holds (an i5-1235U, design
+    /// power 15 W, with both PL1 copies at 25 W ran at 15.0 W).
+    pub fn budget(&self) -> Option<u64> {
+        let units = Units::decode(self.units?);
+        let design = self
+            .info
+            .map(|info| units.milliwatts(info))
+            .filter(|&milliwatts| milliwatts != 0);
+        [self.limit, plausible(self.mmio_limit)]
+            .into_iter()
+            .flatten()
+            .map(|value| units.limit(value))
+            .filter(|limit| limit.enabled && limit.milliwatts != 0)
+            .map(|limit| limit.milliwatts)
+            .chain(design)
+            .min()
+    }
+}
+
 /// A memory-mapped limit that reads as all ones or zero is no register.
 fn plausible(value: Option<u64>) -> Option<u64> {
     value.filter(|&value| value != u64::MAX && value != 0)
@@ -274,6 +296,36 @@ mod tests {
             "HOST POWER LIMITS vendor=intel msr=- mmio=- tcc_activation=- tcc_offset=- \
              package_log=-\n"
         );
+    }
+
+    #[test]
+    fn the_budget_is_the_lowest_enabled_limit_or_the_design_power() {
+        let pl = |watts: u64, enabled: u64| (watts * 8) | enabled << 15;
+        let package = |msr, mmio, design: Option<u64>| IntelPackage {
+            units: Some(UNITS),
+            limit: Some(msr),
+            mmio_limit: mmio,
+            info: design.map(|watts| watts * 8),
+            ..IntelPackage::default()
+        };
+        // i5-1035G1 (Inspiron 5400), i5-1235U, i7-13700H, Core 5 210H.
+        let budget =
+            |msr, mmio, design| package(pl(msr, 1), Some(pl(mmio, 1)), Some(design)).budget();
+        assert_eq!(budget(46, 15, 15), Some(15_000));
+        assert_eq!(budget(25, 25, 15), Some(15_000));
+        assert_eq!(budget(70, 45, 45), Some(45_000));
+        assert_eq!(budget(45, 22, 45), Some(22_000));
+        // A disabled limit, a copy that is no register and a design power
+        // of zero do not count.
+        assert_eq!(
+            package(pl(45, 1), Some(pl(15, 0)), None).budget(),
+            Some(45_000)
+        );
+        assert_eq!(
+            package(pl(45, 1), Some(u64::MAX), Some(0)).budget(),
+            Some(45_000)
+        );
+        assert_eq!(IntelPackage::default().budget(), None);
     }
 
     #[test]

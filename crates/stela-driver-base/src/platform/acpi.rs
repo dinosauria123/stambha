@@ -217,6 +217,7 @@ unsafe extern "C" {
     fn stela_acpi_bound_begin(ticks: u64);
     fn stela_acpi_bound_end(out: *mut RawLocation) -> u8;
     fn stela_acpi_enable_hardware() -> Status;
+    fn stela_acpi_enter_acpi_mode(entered: *mut u8) -> Status;
     fn stela_acpi_initialize_devices() -> Status;
     fn stela_acpi_status_name(status: Status) -> *const c_char;
     fn stela_acpi_osi_windows() -> u8;
@@ -412,6 +413,19 @@ impl Session {
         guard.check()?;
         self.hardware.set(HardwareState::Enabled);
         Ok(())
+    }
+    /// Enter ACPI mode alone, before the EC's `_REG` runs, as Linux does:
+    /// firmware whose `ACPI_ENABLE` handler resets what `_REG` told it and
+    /// its EC would otherwise lose it. True when this call changed the mode.
+    /// [`Self::enable_hardware`] then finds it entered.
+    pub fn enter_acpi_mode(&self) -> Result<bool, Error> {
+        let guard = self.guard()?;
+        let mut entered = 0;
+        // SAFETY: the live session owns ACPICA and the native provider, and
+        // `entered` outlives the call.
+        checked(unsafe { stela_acpi_enter_acpi_mode(&mut entered) })?;
+        guard.check()?;
+        Ok(entered != 0)
     }
     /// Initialize the namespace's devices without ACPI mode or events, as
     /// an operating system's start does before it looks for devices: `\_INI`,

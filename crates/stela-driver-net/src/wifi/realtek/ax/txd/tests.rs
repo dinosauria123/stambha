@@ -615,3 +615,201 @@ fn eapol_under_the_ptk_matches_linux() {
         ]
     );
 }
+
+/// An RTL8852BE head's 12 dwords: body 0-5, then info 0-5.
+fn words_v0(head: &WdHead) -> [u32; 12] {
+    let WdHead::V0(head) = head else {
+        panic!("not an RTL8852BE head");
+    };
+    core::array::from_fn(|i| {
+        u32::from_le_bytes([
+            head[4 * i],
+            head[4 * i + 1],
+            head[4 * i + 2],
+            head[4 * i + 3],
+        ])
+    })
+}
+
+#[test]
+fn rtl8852b_auth_on_5g_matches_linux_fill_txdesc() {
+    let f = auth(5);
+    let (ch, head) = management_variant(&f, HwBand::G5, 0, Variant::Rtl8852B).unwrap();
+    assert_eq!(ch, TxChannel::Ch8);
+    assert_eq!(
+        words_v0(&head),
+        [
+            0x0048_0080, // B0: WD_INFO_EN, CHANNEL_DMA 8, WD_PAGE
+            0,           // B1: not filled by rtw89_core_fill_txdesc
+            0x0024_001E, // B2: QSEL B0_MGMT 0x12, TXPKT_SIZE 30
+            5,           // B3: SW_SEQ
+            0,
+            0,
+            0x4004_0400, // I0: USE_RATE b30, DATA_RATE OFDM6, DISDATAFB
+            0,
+            0,
+            0,
+            0x8800_0000, // I4: HW_RTS_EN, RTS_EN
+            0,
+        ]
+    );
+    // A broadcast frame has no RTS, on 2.4 GHz CCK1 (rate 0).
+    let f = frame(DEAUTH, BROADCAST, 1, &[3, 0]);
+    let (_, head) = management_variant(&f, HwBand::G2, 0, Variant::Rtl8852B).unwrap();
+    let w = words_v0(&head);
+    assert_eq!(w[6], 0x4000_0400);
+    assert_eq!(w[10], 0x8000_0000);
+}
+
+#[test]
+fn rtl8852b_ccmp_qos_keeps_its_header_and_carries_the_key_in_info2() {
+    let mut body = PN_HEADER.to_vec();
+    body.extend_from_slice(&PLAINTEXT);
+    let f = qos(QOS_PROTECTED, 6, 7, &body);
+    assert_eq!(f.len(), 44);
+    let caps = RateCaps {
+        stbc: true,
+        ldpc: false,
+    };
+    let (ch, head) = data_variant(
+        &f,
+        6,
+        false,
+        HwBand::G2,
+        0b100,
+        caps,
+        sec(0, 5, PN),
+        Variant::Rtl8852B,
+    )
+    .unwrap();
+    assert_eq!(ch, TxChannel::Ach3);
+    assert_eq!(
+        words_v0(&head),
+        [
+            // B0: WP_OFFSET 0, WD_INFO_EN, CHANNEL_DMA 3, HDR_LLC_LEN 13, WD_PAGE
+            0x0043_6880,
+            0,
+            0x0006_002C, // B2: QSEL VO_0, TXPKT_SIZE 44 (the IV included)
+            7,           // B3: SW_SEQ
+            0,
+            0,
+            0x0000_1000, // I0: STBC
+            0x0002_0000, // I1: DATA_RTY_LOWEST_RATE CCK 5.5
+            0x0000_0D05, // I2: SEC_TYPE CCMP128, SEC_HW_ENC, SEC_CAM_IDX 5
+            0,
+            0x8800_0000,
+            0,
+        ]
+    );
+    // Key ID 2 and an unprotected EAPOL frame on BE with BK.
+    let mut body = vec![0x01, 0x02, 0x00, 0xA0, 0x03, 0x04, 0x05, 0x06];
+    body.extend_from_slice(&PLAINTEXT);
+    let f = frame(DATA_PROTECTED, AP, 2, &body);
+    let (ch, head) = data_variant(
+        &f,
+        0,
+        false,
+        HwBand::G2,
+        0,
+        NO_CAPS,
+        sec(2, 9, PN),
+        Variant::Rtl8852B,
+    )
+    .unwrap();
+    assert_eq!(ch, TxChannel::Ach0);
+    assert_eq!(words_v0(&head)[8], 0x0000_0D09);
+    let f = frame(DATA, AP, 3, &EAPOL_BODY);
+    let (_, head) =
+        data_variant(&f, 0, true, HwBand::G5, 0, NO_CAPS, None, Variant::Rtl8852B).unwrap();
+    let w = words_v0(&head);
+    assert_eq!(w[0], 0x0040_6080);
+    assert_eq!(w[3], 3 | 1 << 13);
+    assert_eq!(w[7], 0x0004_0000);
+    assert_eq!(w[8], 0);
+}
+
+#[test]
+fn rtl8852b_refuses_a_ccmp_header_other_than_the_reservation() {
+    let mut body = PN_HEADER.to_vec();
+    body.extend_from_slice(&PLAINTEXT);
+    let f = qos(QOS_PROTECTED, 0, 7, &body);
+    let go =
+        |f: &[u8], sec| data_variant(f, 0, false, HwBand::G2, 0, NO_CAPS, sec, Variant::Rtl8852B);
+    assert_eq!(
+        go(&f, sec(0, 5, PN + 1)),
+        Err(AxError::Tx("CCMP header does not match its reservation"))
+    );
+    assert_eq!(
+        go(&f, sec(1, 5, PN)),
+        Err(AxError::Tx("CCMP header does not match its reservation"))
+    );
+    assert_eq!(
+        go(&f[..30], sec(0, 5, PN)),
+        Err(AxError::Tx("frame shorter than its CCMP header"))
+    );
+    assert_eq!(
+        go(&f, sec(0, 128, PN)),
+        Err(AxError::Tx("a security CAM index past 127"))
+    );
+    assert_eq!(
+        go(&f, sec(4, 5, PN)),
+        Err(AxError::Tx("a CCMP key ID past 3"))
+    );
+    assert_eq!(
+        go(&f, None),
+        Err(AxError::Tx("a protected data frame without its key"))
+    );
+    assert!(go(&f, sec(0, 5, PN)).is_ok());
+}
+
+/// The RTL8852CE's heads are the same bytes through the variant switch.
+#[test]
+fn rtl8852c_heads_are_unchanged_through_the_variant() {
+    let mut body = PN_HEADER.to_vec();
+    body.extend_from_slice(&PLAINTEXT);
+    let mut stripped = qos(QOS_PROTECTED, 5, 9, &body);
+    strip_ccmp(&mut stripped, PN, 0).unwrap();
+    let caps = RateCaps {
+        stbc: true,
+        ldpc: true,
+    };
+    let datas: [(Vec<u8>, u8, bool, Option<TxSec>); 4] = [
+        (stripped, 5, false, sec(0, 3, PN)),
+        (frame(DATA, AP, 3, &EAPOL_BODY), 0, true, None),
+        (qos(QOS, 2, 4, &PLAINTEXT), 2, false, None),
+        (frame(DATA, MULTICAST, 8, &PLAINTEXT), 0, false, None),
+    ];
+    for (f, tid, eapol, key) in &datas {
+        for band in [HwBand::G2, HwBand::G5] {
+            let old = data(f, *tid, *eapol, band, 0x30, caps, *key);
+            let new = data_variant(f, *tid, *eapol, band, 0x30, caps, *key, Variant::Rtl8852C);
+            assert_eq!(old.map(|(ch, h)| (ch, WdHead::V1(h))), new);
+        }
+    }
+    for f in [
+        auth(5),
+        frame(DEAUTH, BROADCAST, 1, &[3, 0]),
+        frame(NULL, AP, 2, &[]),
+    ] {
+        for band in [HwBand::G2, HwBand::G5] {
+            let old = management(&f, band, 0x150);
+            let new = management_variant(&f, band, 0x150, Variant::Rtl8852C);
+            assert_eq!(old.map(|(ch, h)| (ch, WdHead::V1(h))), new);
+        }
+    }
+    // Refusals too.
+    let f = frame(DATA_PROTECTED, AP, 1, &PLAINTEXT);
+    assert_eq!(
+        data(&f, 0, false, HwBand::G2, 0, NO_CAPS, None).map(|(c, h)| (c, WdHead::V1(h))),
+        data_variant(
+            &f,
+            0,
+            false,
+            HwBand::G2,
+            0,
+            NO_CAPS,
+            None,
+            Variant::Rtl8852C
+        )
+    );
+}

@@ -1154,3 +1154,136 @@ fn the_submission_is_validated_before_scanofld() {
     );
     assert_eq!(kicks(&io.trace).len(), 16);
 }
+
+/// The class and function of a recorded RTL8852BE H2C, from its header
+/// after the 24-byte descriptor, and its cat.
+fn b_h2c(p: &[u8]) -> (u8, u8, u8) {
+    (p[24] & 0x3, p[24] >> 2, p[25])
+}
+
+/// The RTL8852BE's passive scan through the scripted firmware: its own
+/// scan start registers, H2Cs after a 24-byte descriptor, its receiver
+/// (element channels, PPDU RPL conversion), and the restore.
+#[test]
+fn rtl8852b_passive_scan_and_restore_take_its_registers_and_receiver() {
+    use crate::wifi::realtek::ax::pci::tests::rtl8852b_rings;
+    use crate::wifi::realtek::ax::variant::Variant;
+    let (m, mut rings, mut io) = rtl8852b_rings();
+    io.emulate_rf();
+    io.set32(0xC000, 1 << 30);
+    io.set32(0xCE20, 0x0317_44BE);
+    let mut fw = Firmware::new(&m);
+    fw.beacon(CH6, HOME, b"Home", 0x70);
+    fw.probe_response(CH36, OFFICE, b"Office", 0x50);
+    let sent = fw.install_8852b(&mut io);
+    let mut h2c = H2c::after_download_variant(Variant::Rtl8852B);
+    let inputs = ScanInputs {
+        mac: TEST_MAC,
+        firmware: (0, 29, 29, 18),
+    };
+    let mut dig = Dig::default();
+    let (got, scan_end) = {
+        let mut session = Session::new(&mut rings, &mut h2c, BOOT_CHANNEL);
+        // SAFETY: `io` is the modeled requester `rtl8852b_rings` programmed
+        // with these rings through `pre_init`; the model domain lets no
+        // real device reach the published IOVAs, and this test is the only
+        // worker.
+        let got = unsafe { passive_with_edcca(&mut io, &mut session, &inputs, &mut dig) };
+        let scan_end = io.trace.len();
+        let (_, edcca) = got.unwrap_or_else(|e| panic!("{e:?}"));
+        // SAFETY: as above.
+        unsafe {
+            hw_scan_complete(
+                &mut io,
+                &mut session,
+                TEST_MAC,
+                &edcca,
+                &mut dig,
+                &mut |_| {},
+            )
+        }
+        .unwrap();
+        assert_eq!(session.rx.mode(), Mode::Station);
+        (got, scan_end)
+    };
+    let (r, _) = got.unwrap();
+    assert_eq!((r.channels, r.entered, r.end), (38, 38, ScanEnd::Ok));
+    assert_eq!((r.frames, r.without_rssi, r.networks_total), (2, 0, 2));
+    // Neither scripted status is A1-matched, so no RPL is read and
+    // __rtw8852bx_convert_rpl_to_rssi adds 0 - RSSI_AVG (0x80) to both
+    // paths, as Linux's u8 arithmetic does: 0x70 reads 0xF0 (10 dBm), 0x50
+    // 0xD0 (-6 dBm). The 2.4 GHz beacon's DS channel 6 tags it; the 5 GHz
+    // probe response, with no element channel, keeps ENTER_CH's 36, whose
+    // band the RTL8852BE takes from the channel.
+    assert_eq!(
+        r.networks[0],
+        Some(network(HOME, HwBand::G2, 6, Some(10), b"Home"))
+    );
+    assert_eq!(
+        r.networks[1],
+        Some(network(OFFICE, HwBand::G5, 36, Some(-6), b"Office"))
+    );
+    let t = &io.trace;
+    // rtw89_core_scan_start's RX interrupt mitigation off in R_AX_INT_MIT_RX,
+    // EDCCA at its maximum in R_SEG0R_EDCCA_LVL_V1, DIG suspended in
+    // R_SEG0R_PD_V1; none of the RTL8852C's registers.
+    assert!(t.contains(&Op::W32(0x10D4, 0)));
+    assert!(t[..scan_end].contains(&Op::W32(0x14884, 0xF9)));
+    for reg in [0x1184, 0x14840, 0x1481C] {
+        assert!(
+            !t.iter().any(|o| matches!(o, Op::W32(r, _) if *r == reg)),
+            "{reg:#x}"
+        );
+    }
+    let dig_writes = |range: &[Op]| {
+        range
+            .iter()
+            .filter(|o| matches!(o, Op::W32(0x14860, _)))
+            .count()
+    };
+    // Suspend: lower bound and spatial reuse; resume after the restore: the
+    // same two.
+    assert_eq!(
+        (dig_writes(&t[..scan_end]), dig_writes(&t[scan_end..])),
+        (2, 2)
+    );
+    assert!(!dig.paused());
+    // The restore wrote EDCCA's backup (0) back and TSF sync on.
+    assert_eq!(io.get32(0x14884), 0);
+    assert_eq!(io.get32(0xC400) & 1 << 3, 1 << 3);
+    // The H2Cs: the scan start's address CAM (ADDR_CAM_ENT_SIZE 0x40),
+    // ADD_SCANOFLD_CH, SCANOFLD, then the restore's address CAM, each after
+    // the 24-byte descriptor.
+    let sent = sent.borrow();
+    let ids: Vec<(u8, u8, u8)> = sent.iter().map(|p| b_h2c(p)).collect();
+    assert_eq!(ids, [(1, 6, 0), (1, 9, 0x16), (1, 9, 0x17), (1, 6, 0)]);
+    for cam in [&sent[0], &sent[3]] {
+        assert_eq!(cam.len(), 24 + 8 + 60);
+        assert_eq!(cam[32 + 4..32 + 8], 0x0040_0000u32.to_le_bytes());
+    }
+    assert_eq!(h2c, {
+        let mut want = H2c::after_download_variant(Variant::Rtl8852B);
+        for _ in 0..4 {
+            want.fw_log();
+        }
+        want
+    });
+}
+
+#[test]
+fn the_rtl8852b_firmware_gate_is_0_29_29_0() {
+    use crate::wifi::realtek::ax::variant::Variant;
+    let b = |v| check_firmware_variant(v, Variant::Rtl8852B);
+    assert_eq!(b((0, 29, 29, 0)), Ok(()));
+    assert_eq!(b((0, 29, 29, 18)), Ok(()));
+    assert_eq!(
+        b((0, 29, 28, 255)),
+        Err(AxError::Scan("firmware predates SCAN_OFFLOAD (0.29.29.0)"))
+    );
+    for v in [(0, 27, 36, 0), (0, 27, 35, 9), (0, 29, 29, 0), (0, 0, 0, 0)] {
+        assert_eq!(
+            check_firmware_variant(v, Variant::Rtl8852C),
+            check_firmware(v)
+        );
+    }
+}

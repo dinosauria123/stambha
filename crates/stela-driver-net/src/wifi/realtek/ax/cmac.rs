@@ -22,6 +22,7 @@ use super::io::{
     AxError, AxIo, Polled, clear8, clear32, field8, field32, poll_sample, poll32_atomic, set8,
     set32,
 };
+use super::variant::Variant;
 
 // reg.h (pinned rtw89).
 const R_AX_CMAC_FUNC_EN: u32 = 0xC000;
@@ -356,6 +357,11 @@ fn rst_bacam<I: AxIo + ?Sized>(io: &mut I) -> Result<bool, AxError> {
 /// `rmac_init_ax` (`mac.c:2919`), band 0, 8852C. The result is whether
 /// `rst_bacam` timed out.
 fn rmac_init<I: AxIo + ?Sized>(io: &mut I) -> Result<bool, AxError> {
+    rmac_init_quota(io, C0_RX_QTA)
+}
+
+/// [`rmac_init`] for a layout whose `c0_rx_qta` is `c0_rx_qta`.
+fn rmac_init_quota<I: AxIo + ?Sized>(io: &mut I, c0_rx_qta: u32) -> Result<bool, AxError> {
     check_cmac_en(io)?;
     let bacam_reset_timed_out = rst_bacam(io)?;
     set8(io, R_AX_RESPBA_CAM_CTRL, B_AX_SSN_SEL)?;
@@ -365,7 +371,7 @@ fn rmac_init<I: AxIo + ?Sized>(io: &mut I) -> Result<bool, AxError> {
     value = (value & !B_AX_RX_DLK_CCA_TIME_MASK) | (TRXCFG_RMAC_CCA_TO << 8);
     io.write16(R_AX_DLK_PROTECT_CTL, value)?;
     field8(io, R_AX_RCR, B_AX_CH_EN_MASK, 0x1)?;
-    let rx_qta = C0_RX_QTA.min(PLD_RLS_MAX_PG);
+    let rx_qta = c0_rx_qta.min(PLD_RLS_MAX_PG);
     let rx_max_len = (rx_qta * PLE_PG_SIZE).min(RX_SPEC_MAX_LEN) / RX_MAX_LEN_UNIT;
     field32(io, R_AX_RX_FLTR_OPT, B_AX_RX_MPDU_MAX_LEN_MASK, rx_max_len)?;
     clear8(io, R_AX_PLCP_HDR_FLTR, B_AX_VHT_SU_SIGB_CRC_CHK)?;
@@ -417,6 +423,91 @@ pub fn init<I: AxIo + ?Sized>(io: &mut I) -> Result<bool, AxError> {
     let bacam_reset_timed_out = rmac_init(io)?;
     cmac_com_init(io)?;
     ptcl_init(io)?;
+    Ok(bacam_reset_timed_out)
+}
+
+// The RTL8852BE's (`reg.h`, `rtw8852b.c:203-206`, `mac.c:2591-3092`).
+const SIFS_MACTXEN_T1: u32 = 0x47;
+const R_AX_SCH_EXT_CTRL: u32 = 0xC3FC;
+const B_AX_PORT_RST_TSF_ADV: u32 = 1 << 1;
+/// `WMAC_SPEC_SIFS_OFDM_52B`, the RTL8852C's value too.
+const WMAC_SPEC_SIFS_OFDM_52B: u32 = 0x11;
+const B_AX_WMAC_RESP_RSC_MASK: u32 = 0x0C00; // GENMASK(11, 10)
+const B_AX_RRSR_RATE_EN_MASK: u32 = 0x0F00; // GENMASK(11, 8)
+const RRSR_OFDM_CCK_EN: u32 = 3;
+const R_AX_AGG_LEN_VHT_0: u32 = 0xC618;
+const B_AX_AMPDU_MAX_LEN_VHT_MASK: u32 = 0x000F_FFFF; // GENMASK(19, 0)
+const R_AX_RXDMA_CTRL_0: u32 = 0xC804;
+/// `RX_FULL_MODE`: RU0-RU3, CSI and RXSTS pointer full modes, bits 0-5.
+const RX_FULL_MODE: u8 = 0x3F;
+/// `dle_info.c0_rx_qta`: `ple_qt18`'s `cma0_dma` (`mac.c:1845`).
+const C0_RX_QTA_8852B: u32 = 89;
+
+/// [`init`] for `variant`. The RTL8852BE's `cmac_init_ax` differs in its
+/// scheduler (`SIFS_MACTXEN_T1`, the TSF port reset advance, the
+/// pre-backoff time set unconditionally), `_patch_dis_resp_chk`'s 8852B
+/// branch (the response checks cleared), its RRSR configs and RX quota,
+/// the 885xB RRSR rate enable, VHT A-MPDU length and `cmac_dma_init_ax`.
+pub fn init_variant<I: AxIo + ?Sized>(io: &mut I, variant: Variant) -> Result<bool, AxError> {
+    if variant == Variant::Rtl8852C {
+        return init(io);
+    }
+    // scheduler_init_ax (mac.c:2591).
+    check_cmac_en(io)?;
+    field32(
+        io,
+        R_AX_PREBKF_CFG_1,
+        B_AX_SIFS_MACTXEN_T1_MASK,
+        SIFS_MACTXEN_T1,
+    )?;
+    set32(io, R_AX_SCH_EXT_CTRL, B_AX_PORT_RST_TSF_ADV)?;
+    clear32(io, R_AX_CCA_CFG_0, B_AX_BTCCA_EN)?;
+    field32(
+        io,
+        R_AX_PREBKF_CFG_0,
+        B_AX_PREBKF_TIME_MASK,
+        SCH_PREBKF_24US,
+    )?;
+    addr_cam_init(io)?;
+    rx_fltr_init(io)?;
+    // cca_ctrl_init_ax with _patch_dis_resp_chk's RTL8852B branch.
+    check_cmac_en(io)?;
+    let value = io.read32(R_AX_CCA_CONTROL)?;
+    io.write32(
+        R_AX_CCA_CONTROL,
+        (value | CCA_CONTROL_SET) & !CCA_CONTROL_CLEAR,
+    )?;
+    let value = io.read32(R_AX_RSP_CHK_SIG)? & !RSP_CHK_NAV;
+    io.write32(R_AX_RSP_CHK_SIG, value)?;
+    let value = io.read32(R_AX_TRXPTCL_RESP_0)? & !RSP_CHK_CCA;
+    io.write32(R_AX_TRXPTCL_RESP_0, value)?;
+    nav_ctrl_init(io)?;
+    spatial_reuse_init(io)?;
+    tmac_init(io)?;
+    // trxptcl_init_ax with rtw8852b_rrsr_cfgs.
+    check_cmac_en(io)?;
+    let mut value = io.read32(R_AX_TRXPTCL_RESP_0)?;
+    value = (value & !B_AX_WMAC_SPEC_SIFS_CCK_MASK) | WMAC_SPEC_SIFS_CCK;
+    value = (value & !B_AX_WMAC_SPEC_SIFS_OFDM_MASK) | (WMAC_SPEC_SIFS_OFDM_52B << 8);
+    io.write32(R_AX_TRXPTCL_RESP_0, value)?;
+    set32(io, R_AX_RXTRIG_TEST_USER_2, B_AX_RXTRIG_FCSCHK_EN)?;
+    field32(io, R_AX_TRXPTCL_RRSR_CTL_0, B_AX_WMAC_RESP_REF_RATE_SEL, 0)?;
+    field32(io, R_AX_TRXPTCL_RRSR_CTL_0, B_AX_WMAC_RESP_RSC_MASK, 2)?;
+    let bacam_reset_timed_out = rmac_init_quota(io, C0_RX_QTA_8852B)?;
+    // cmac_com_init_ax with its 885xB RRSR rate enable.
+    cmac_com_init(io)?;
+    field32(
+        io,
+        R_AX_PTCL_RRSR1,
+        B_AX_RRSR_RATE_EN_MASK,
+        RRSR_OFDM_CCK_EN,
+    )?;
+    // ptcl_init_ax with its 885xB VHT A-MPDU length.
+    ptcl_init(io)?;
+    field32(io, R_AX_AGG_LEN_VHT_0, B_AX_AMPDU_MAX_LEN_VHT_MASK, 0x3FF80)?;
+    // cmac_dma_init_ax (mac.c:3075).
+    check_cmac_en(io)?;
+    clear8(io, R_AX_RXDMA_CTRL_0, RX_FULL_MODE)?;
     Ok(bacam_reset_timed_out)
 }
 

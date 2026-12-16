@@ -1803,10 +1803,17 @@ pub struct Selection<'a> {
     pub log: Option<Guid>,
     /// Required host-owned durable FDR file volume, when explicitly staged.
     pub fdr: Option<Guid>,
+    /// The stick's data partition that holds an update's undo journal
+    /// (`--undo-journal`).
+    pub journal: Option<Guid>,
     /// Whole USB disks for the guest, by serial number.
     pub usb_disks: &'a [String],
     /// The Wi-Fi network to join; without one a Wi-Fi adapter stays down.
     pub wifi: Option<&'a stela_drivers::net::wifi::network::Network>,
+    /// Bind a trusted iPhone's USB tethering interface
+    /// (`--iphone-tethering`), whose Personal Hotspot can be the guest's
+    /// network.
+    pub iphone_tethering: bool,
     /// With `--external-disks`, the guest hub's free ports, which every disk
     /// left over fills in probe order.
     pub external: Option<usize>,
@@ -1852,8 +1859,10 @@ pub unsafe fn open(
         store,
         log,
         fdr,
+        journal,
         usb_disks,
         wifi,
+        iphone_tethering,
         external,
         boot_disk,
         device_skips,
@@ -1893,7 +1902,10 @@ pub unsafe fn open(
             &mut dma,
             firmware,
             services,
-            wifi,
+            stela_drivers::probe::NetworkOptions {
+                wifi,
+                iphone_tethering,
+            },
             &mut observer,
         )
     };
@@ -1965,6 +1977,7 @@ pub unsafe fn open(
         .chain(medium.map(Named::Unique))
         .chain(preboot.map(|target| Named::Disk(target.clone())))
         .chain(fdr.map(Named::Host))
+        .chain(journal.map(Named::Unique))
         .collect();
     let service = |partition: PartitionDevice<Window>, role: &str| -> Box<dyn BlockDevice> {
         output::arguments(format_args!(
@@ -2225,10 +2238,38 @@ pub unsafe fn open(
         devices: core::mem::take(&mut devices.inputs),
         root,
     };
-    let links = super::network::Links {
+    let mut links = super::network::Links {
         devices: core::mem::take(&mut devices.nics),
         root,
     };
+    // The phone's own state line, from its bind: the tethering link says
+    // which receive framing it negotiated and whether the phone has opened
+    // the data path. Only the iPhone is asked, so no other adapter's report
+    // gains a state line.
+    for device in &mut links.devices {
+        // Each phone sharing its connection over USB is named, so a boot
+        // log shows the phone was found and used like a USB Ethernet port.
+        // An iPhone's driver is experimental, and the line says so.
+        if let Some(phone) = device.tethering() {
+            match device {
+                stela_drivers::probe::Adapter::UsbIphone(_) => output::arguments(format_args!(
+                    "USB tethering: {phone} (iPhone, experimental)\n"
+                )),
+                _ => output::arguments(format_args!(
+                    "USB tethering: {phone} ({}, {})\n",
+                    device.driver(),
+                    device.location()
+                )),
+            }
+        }
+        let stela_drivers::probe::Adapter::UsbIphone(phone) = device else {
+            continue;
+        };
+        use stela_drivers::net::Link as _;
+        if let Some(state) = phone.diagnostic() {
+            output::arguments(format_args!("USB iphone {}: {state}\n", phone.location));
+        }
+    }
     let usb = super::usb::HostUsb::new(
         core::mem::take(&mut devices.usb_hosts),
         core::mem::take(&mut devices.usb4_hosts),
@@ -2249,6 +2290,7 @@ pub unsafe fn open(
         .chain(medium.map(Named::Unique))
         .chain(preboot.map(|target| Named::Disk(target.clone())))
         .chain(fdr.map(Named::Host))
+        .chain(journal.map(Named::Unique))
         .collect();
     let required = named.len();
     let mut optional: Vec<(Named, Optional)> = store
@@ -2260,7 +2302,8 @@ pub unsafe fn open(
     let not_driven = devices
         .unsupported
         .iter()
-        .filter(|(_, class, _)| class[0] == 0x01)
+        // Mass storage, or an SD and eMMC host.
+        .filter(|(_, class, _)| matches!(class, [0x01, ..] | [0x08, 0x05, _]))
         .map(|(address, _, why)| format!("{address} {why}"))
         .chain(
             devices
@@ -2358,6 +2401,12 @@ pub unsafe fn open(
             Optional::Log => log_partition = partition,
         }
     }
+    let journal = journal.map(|_| {
+        service(
+            opened.pop().expect("the update's undo journal"),
+            " (update undo journal)",
+        )
+    });
     let fdr = fdr.map(|_| service(opened.pop().expect("FDR storage"), " (FDR storage)"));
     let preboot = preboot.map(|_| {
         service(
@@ -2427,6 +2476,7 @@ pub unsafe fn open(
         store: store_partition,
         log: log_partition,
         fdr,
+        journal,
         inputs,
         links,
         network_account,
@@ -2861,6 +2911,8 @@ pub struct Opened {
     /// The partition holding the USB's boot log, found by its GUID.
     pub log: Option<Box<dyn BlockDevice>>,
     pub fdr: Option<Box<dyn BlockDevice>>,
+    /// The stick's data partition with the update's undo journal.
+    pub journal: Option<Box<dyn BlockDevice>>,
     pub inputs: Inputs,
     pub links: super::network::Links,
     /// Each network adapter found and not started, and why

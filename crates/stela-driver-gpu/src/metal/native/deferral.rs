@@ -314,6 +314,15 @@ impl Wanted<'_> {
         }
     }
 
+    /// Whether its calls can go on without it
+    /// ([`crate::metal::deferred::COMPILING`]).
+    fn passable(self) -> bool {
+        match self {
+            Self::Compute(_) => false,
+            Self::Graphics(info) => info.passable(),
+        }
+    }
+
     /// The bytes its stages' NIR holds ([`IN_TURN_NIR_BYTES`]).
     fn nir_bytes(self) -> usize {
         let bytes = |code: crate::metal::vulkan::object::ShaderCode| {
@@ -652,7 +661,8 @@ impl NativeBackend {
         let layout = self.layout;
         let gone = self.deferral.gone.clone();
         let from_archive = archive.is_some();
-        Some(Job::new(key, Owner::Backend, move || {
+        let passable = wanted.passable();
+        let job = Job::new(key, Owner::Backend, move || {
             let wanted = owned.wanted();
             let mut feedback = vk::PipelineCreationFeedback::default();
             let mut not_archived = false;
@@ -724,7 +734,8 @@ impl NativeBackend {
                 gone,
                 device,
             }) as Made
-        }))
+        });
+        Some(job.with_passable(passable))
     }
 }
 

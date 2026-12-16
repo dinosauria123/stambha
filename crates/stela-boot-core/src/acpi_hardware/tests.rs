@@ -326,3 +326,17 @@ fn each_query_number_is_named_once() {
     assert!(ec.first(0));
     assert!(!ec.first(0xff));
 }
+
+#[test]
+fn repeated_queries_are_logged_up_to_a_bound_of_each_kind() {
+    let mut ec = EcGovernor::new(0);
+    for _ in 0..LOGGED_REPEATS {
+        assert!(ec.repeated(0));
+    }
+    assert!(!ec.repeated(0));
+    // Those that called the firmware's SMIs keep their own lines.
+    for _ in 0..LOGGED_REPEATS {
+        assert!(ec.repeated(2));
+    }
+    assert!(!ec.repeated(1));
+}

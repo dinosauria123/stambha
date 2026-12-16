@@ -586,3 +586,175 @@ fn nothing_stays_down_after_any_sequence() {
         assert!(matches!(hand.guest.tablet.last(), None | Some(0)));
     }
 }
+
+/// The gate's `POINTER` value of these settings.
+fn raw(trackpad: u64, mouse: u64, corner: u64, clicking: u64) -> u64 {
+    use stela_contracts::gate::window::*;
+    trackpad
+        | mouse << POINTER_MOUSE_SHIFT
+        | corner << POINTER_CORNER_SHIFT
+        | clicking << POINTER_CLICKING_SHIFT
+}
+
+#[test]
+fn the_gate_names_macos_settings() {
+    let shared = Shared::new();
+    assert_eq!(shared.settings(), Settings::default());
+    shared.set_settings(raw(45_056, 0xff_ffff, 2, 1));
+    let settings = shared.settings();
+    assert_eq!(
+        settings,
+        Settings {
+            trackpad: Some(45_056),
+            mouse: None,
+            corner: Some(Corner::Right),
+            clicking: Some(false),
+        }
+    );
+    assert_eq!(
+        alloc::format!("{settings}"),
+        "trackpad_speed=0.687 trackpad_gain=100% mouse_speed=none mouse_gain=100% \
+         corner_click=right tap_to_click=off"
+    );
+}
+
+/// How far right a finger and a mouse move the pointer at these settings.
+fn reach(settings: Option<u64>) -> (i32, i32) {
+    let mut hand = Hand::new();
+    if let Some(settings) = settings {
+        hand.shared.set_settings(settings);
+    }
+    let start = hand.shared.position().0;
+    hand.glide(40, 0, &[(1, (30_000, 40_000), (170, 0))]);
+    hand.off(50);
+    let finger = hand.shared.position().0;
+    for _ in 0..20 {
+        hand.time += STEP;
+        hand.run(vec![Input::Motion { dx: 9, dy: 0 }]);
+    }
+    (finger - start, hand.shared.position().0 - finger)
+}
+
+/// macOS's tracking speeds move the pointer each its own device's way, and
+/// at macOS's default, or with none known, it moves as it always did.
+#[test]
+fn the_tracking_speeds_scale_the_pointer_and_the_default_changes_nothing() {
+    let plain = reach(None);
+    assert_eq!(reach(Some(raw(45_056, 45_056, 0, 1))), plain);
+    let mut last = (0, 0);
+    for speed in [
+        0, 8_192, 32_768, 45_056, 57_344, 65_536, 98_304, 131_072, 163_840, 196_608,
+    ] {
+        let now = reach(Some(raw(speed, speed, 0, 1)));
+        assert!(
+            now.0 > last.0 && now.1 > last.1,
+            "{speed}: {last:?} {now:?}"
+        );
+        last = now;
+    }
+    assert!(last.0 >= plain.0 * 2 && last.1 >= plain.1 * 2);
+    // Each device has its own; the finger may leave another part of a pixel.
+    assert!((reach(Some(raw(196_608, 45_056, 0, 1))).1 - plain.1).abs() <= 1);
+    assert_eq!(reach(Some(raw(45_056, 0, 0, 1))).0, plain.0);
+}
+
+/// The tablet's buttons of a one-finger press at `at` of a 126.9 by 82 mm
+/// pad with macOS's corner setting at `corner`.
+fn press_at(corner: u64, at: (i64, i64)) -> Vec<u8> {
+    let mut hand = Hand::new();
+    hand.shared.set_settings(raw(45_056, 45_056, corner, 1));
+    hand.pointer.set_surface(Surface {
+        width_um: 126_900,
+        height_um: 82_000,
+    });
+    hand.glide(30, 0, &[(1, at, STILL)]);
+    hand.glide(10, 1, &[(1, at, STILL)]);
+    // Dragged out of the corner, the press stays what it began as.
+    hand.glide(10, 1, &[(1, at, (-400, -400))]);
+    hand.off(50);
+    assert!(hand.guest.button.is_empty());
+    hand.guest.tablet
+}
+
+#[test]
+fn a_press_in_macos_corner_is_a_secondary_click() {
+    let (left, right, middle) = ((15_000, 75_000), (115_000, 75_000), (63_000, 75_000));
+    assert_eq!(press_at(2, right), [2, 0]);
+    assert_eq!(press_at(1, left), [2, 0]);
+    for (corner, at) in [
+        (0, right),
+        (0, left),
+        (1, right),
+        (2, left),
+        (2, middle),
+        (2, (115_000, 40_000)),
+    ] {
+        assert_eq!(press_at(corner, at), [1, 0], "{corner} {at:?}");
+    }
+}
+
+/// A finger that rolls under a millimetre as it presses clicks where it
+/// was: the release is not beside the press.
+#[test]
+fn a_finger_rolling_in_a_press_does_not_drag() {
+    let mut hand = Hand::new();
+    hand.glide(40, 0, &[(1, (50_000, 40_000), STILL)]);
+    let at = hand.shared.position();
+    hand.glide(12, 1, &[(1, (50_000, 40_000), (70, 50))]);
+    hand.glide(3, 0, &[(1, (50_770, 40_550), STILL)]);
+    assert_eq!(hand.shared.position(), at);
+    assert_eq!(hand.guest.tablet, [1, 0]);
+    // Further, it drags, from where it was without a jump.
+    hand.glide(10, 1, &[(1, (50_770, 40_550), STILL)]);
+    let mut before = hand.shared.position().0;
+    for n in 1..40 {
+        hand.pad(1, &[f(1, 50_770 + n * 200, 40_550)]);
+        let now = hand.shared.position().0;
+        assert!((0..20).contains(&(now - before)), "{before} to {now}");
+        before = now;
+    }
+    assert!(before > at.0 + 150);
+}
+
+/// A finger that lands, rolls and presses at once clicks where it landed.
+#[test]
+fn a_quick_press_clicks_where_the_finger_landed() {
+    let mut hand = Hand::new();
+    let at = hand.shared.position();
+    hand.glide(8, 0, &[(1, (50_000, 40_000), (100, 60))]);
+    assert_ne!(hand.shared.position(), at);
+    hand.glide(8, 1, &[(1, (50_800, 40_480), STILL)]);
+    assert_eq!(hand.shared.position(), at);
+    hand.off(50);
+    assert_eq!(hand.guest.tablet, [1, 0]);
+}
+
+/// A finger already moving as the button goes down drags on at once.
+#[test]
+fn a_press_in_motion_keeps_moving() {
+    let mut hand = Hand::new();
+    hand.glide(40, 0, &[(1, (30_000, 40_000), (400, 0))]);
+    let at = hand.shared.position().0;
+    hand.pad(1, &[f(1, 46_000, 40_000)]);
+    assert!(hand.shared.position().0 > at);
+}
+
+#[test]
+fn a_click_is_told_with_its_place_and_when_macos_read_it() {
+    let mut hand = Hand::new();
+    hand.glide(40, 0, &[(1, (50_000, 40_000), STILL)]);
+    hand.glide(1, 1, &[(1, (50_000, 40_000), STILL)]);
+    hand.shared.buttons_waiting(true);
+    hand.glide(9, 1, &[(1, (50_000, 40_000), STILL)]);
+    hand.off(50);
+    assert!(hand.pointer.take_clicks().is_empty());
+    hand.shared.buttons_waiting(false);
+    hand.off(5);
+    let clicks = hand.pointer.take_clicks();
+    assert_eq!(clicks.len(), 1);
+    assert_eq!(
+        alloc::format!("{}", clicks[0]),
+        "buttons=0x1 at=1280,800 shown=none held_ms=70 moved_px=0 macos_read_ms=57 \
+         since_last_ms=first"
+    );
+}

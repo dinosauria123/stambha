@@ -53,10 +53,11 @@ struct stela_linux_services {
 	void *(*map_device)(void *context, u64 physical, size_t size,
 			    bool write_combining);
 	void (*unmap_device)(void *context, void *address);
-	/* Map count pages contiguously, write-back or write-combining, or
-	 * return NULL. */
+	/* Map count pages contiguously, cached as the PWT and PCD bits of the
+	 * page protection say (PAGE_KERNEL, pgprot_writecombine or
+	 * pgprot_noncached of it), or return NULL. */
 	void *(*map_pages)(void *context, const u64 *physical, size_t count,
-			   bool write_combining);
+			   u64 protection);
 	void (*unmap_pages)(void *context, void *address, size_t count);
 	/* Action is already linked before enable. Initialize *unexposed=false;
 	 * set true only with actual no-publication plus exact owner/event cleanup

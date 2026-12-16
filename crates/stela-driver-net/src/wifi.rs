@@ -9,6 +9,7 @@
 //! WPA-Personal (PSK or SAE) authentication.
 
 mod allocation;
+pub mod broadcom;
 pub mod connection;
 pub mod frame;
 pub mod intel;

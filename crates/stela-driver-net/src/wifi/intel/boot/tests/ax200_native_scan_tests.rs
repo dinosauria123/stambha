@@ -1214,3 +1214,78 @@ fn pre_scan_raw_drain_native_fault_is_sticky_before_any_request_publication() {
 
 mod phy_tests;
 mod retirement_tests;
+
+/// A card whose answer allows channels keeps exactly them: none of the
+/// world fallback is added, each keeps its own flags, and probes stay where
+/// they were allowed.
+#[test]
+fn a_card_that_allows_channels_keeps_them_without_the_world_fallback() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let bytes = bytes();
+    let catalog = catalog_for(&profile(), Family::Ax200.firmware_name(), &bytes);
+    let empty = resources::Catalog::from_handoff(vec![]).unwrap();
+    let native = Native::default();
+    let source = Source::default();
+    let policy = Arc::new(PolicyState::default());
+    let (mut scan, ..) = ready(&catalog, &empty, &source, &native, &policy, false);
+    assert!(!scan.world_fallback());
+    let channels = scan.channels();
+    assert!(!channels.is_empty());
+    let regulated = scan.regulated_channels();
+    assert_eq!(
+        regulated
+            .iter()
+            .map(|&(channel, _)| channel)
+            .collect::<Vec<_>>(),
+        channels
+    );
+    // The fixture's card allows 2.4 GHz channels 1 and 2 alone.
+    assert_eq!(channels, vec![channel(1), channel(2)]);
+    assert!(!scan.answer().unwrap().contains("mcc_valid=0 "));
+}
+
+/// A card whose answer allows no channel on any band scans 2.4 GHz 1 to 11
+/// and 5 GHz 36 to 48, each marked NO_IR so that it is listened on only.
+#[test]
+fn a_card_that_allows_no_channel_listens_on_the_world_channels() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let bytes = bytes();
+    let catalog = catalog_for(&profile(), Family::Ax200.firmware_name(), &bytes);
+    let empty = resources::Catalog::from_handoff(vec![]).unwrap();
+    let native = Native::default();
+    let source = Source::default();
+    let policy = Arc::new(PolicyState::default());
+    let (mut scan, ..) = ready(&catalog, &empty, &source, &native, &policy, false);
+    scan.start_on_an_answer_allowing_nothing();
+    assert!(scan.world_fallback());
+    let mut expected: Vec<Channel> = (1..=11).map(channel).collect();
+    expected.extend([36, 40, 44, 48].map(|number| Channel {
+        band: Band::Ghz5,
+        number,
+        frequency_mhz: 5000 + number * 5,
+    }));
+    assert_eq!(scan.channels(), expected);
+    let regulated = scan.regulated_channels();
+    assert_eq!(
+        regulated
+            .iter()
+            .map(|&(channel, _)| channel)
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert!(
+        regulated
+            .iter()
+            .all(|&(_, flags)| flags == regulatory::channel::NO_IR)
+    );
+    assert!(scan.answer().unwrap().contains("mcc_valid=0"));
+    // The firmware is asked to listen there: a passive scan of them starts.
+    let passive = scan::Request::new(expected, vec![], vec![]).unwrap();
+    // SAFETY: the fixture's `source` hands out fresh exclusive pages for its sole simulated
+    // requester domain.
+    unsafe { scan.start(passive, 30_000_000, &source) }.unwrap();
+}

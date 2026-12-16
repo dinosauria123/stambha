@@ -62,6 +62,11 @@ private:
 	 */
 	static void installPlugin(void *parameter, wait_result_t);
 	/*
+	 * Tells the gate macOS's pointer settings whenever they change. A kernel
+	 * thread's, holding a reference on `parameter`.
+	 */
+	static void watchPointer(void *parameter, wait_result_t);
+	/*
 	 * Publishes the provider's stela-host record (host_record.h) as the
 	 * StelaHost dictionary: what stela.efi knows of the PC.
 	 */

@@ -496,6 +496,7 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Phy<'a, Q, B, O> {
                 board: parts.board,
                 selection: parts.selection,
                 channels: parts.channels,
+                world: parts.world,
                 native: self.scan.native,
             };
             let os = policy::Os {

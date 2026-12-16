@@ -483,7 +483,7 @@ impl Offers {
         };
         let macos = record
             .filter(|_| settled(stick))
-            .and_then(|record| Some((newer_macos(record)?, record)))
+            .and_then(|record| Some((newer_macos(environment, record)?, record)))
             .map(|(newest, record)| (newest, macos_text(environment, record, newest.build)));
         Self {
             finish_bytes,
@@ -814,10 +814,12 @@ fn update_text(environment: &Environment<'_>, record: Option<&Record>) -> String
 }
 
 /// The newest tested macOS, when it is newer than the one `record`
-/// installs.
-fn newer_macos(record: &Record) -> Option<&'static builds::Build> {
+/// installs and this release changes the stick's macOS
+/// (`Environment::macos_updates`).
+fn newer_macos(environment: &Environment<'_>, record: &Record) -> Option<&'static builds::Build> {
     let newest = builds::DEFAULT;
-    (record.build != newest.build
+    (environment.macos_updates
+        && record.build != newest.build
         && builds::build_major(&record.build) <= builds::build_major(newest.build))
     .then_some(newest)
 }
@@ -828,7 +830,7 @@ fn newer_macos(record: &Record) -> Option<&'static builds::Build> {
 fn offer_macos(environment: &Environment<'_>, request: &Request, volume: &Path) -> Result<()> {
     let ui = environment.ui;
     let record = read_record(environment, volume)?;
-    let Some(newest) = newer_macos(&record) else {
+    let Some(newest) = newer_macos(environment, &record) else {
         return ui.outro(DONE);
     };
     let offer = macos_text(environment, &record, newest.build);

@@ -531,3 +531,21 @@ fn the_native_keyboard_and_pointer_reach_the_host_through_a_hub() {
     );
     assert!(!keyboard.failed() && !pointer.failed() && !mouse.failed());
 }
+
+#[test]
+fn a_press_waits_until_the_guest_read_it() {
+    let mut device = Peripheral::new();
+    device.configuration = 1;
+    device.input(Input::Move { x: 5, y: 5 }).unwrap();
+    assert!(!device.buttons_wait());
+    device.input(Input::Buttons(1)).unwrap();
+    device.input(Input::Buttons(0)).unwrap();
+    let mut report = [0; POINTER_REPORT];
+    for (buttons, waits) in [(0, true), (1, true), (0, false)] {
+        assert!(matches!(
+            device.interrupt_in(POINTER_ENDPOINT, &mut report),
+            Reply::Ack(POINTER_REPORT)
+        ));
+        assert_eq!((report[0], device.buttons_wait()), (buttons, waits));
+    }
+}

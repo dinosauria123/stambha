@@ -29,8 +29,10 @@ use crate::{
                 self as realtek_wifi,
                 ax::{
                     AttachError, AxError, AxIo, BringUpError, FirmwareFile, Host, Live, NativeAxIo,
-                    Rings, Running, Wifi, bring_up, elements::phy_tables, phy::check_tables,
-                    quiesce,
+                    Rings, Running, Variant, Wifi, bring_up,
+                    elements::phy_tables,
+                    phy::{check_tables, check_tables_variant},
+                    quiesce, quiesce_variant,
                 },
             },
         },
@@ -41,6 +43,7 @@ use crate::{
 use alloc::{boxed::Box, rc::Rc, string::String, sync::Arc, vec::Vec};
 use core::{any::Any, cell::RefCell};
 
+pub mod broadcom_wifi;
 pub mod hda;
 pub mod usb4;
 pub mod wifi_claim;
@@ -102,6 +105,9 @@ impl<L: Link> Link for Located<L> {
     fn request_scan(&mut self) -> bool {
         self.link.request_scan()
     }
+    fn hold_joins(&mut self, hold: bool) {
+        self.link.hold_joins(hold);
+    }
     fn join_network(&mut self, ssid: &[u8], secret: crate::net::wifi::network::Secret) -> bool {
         self.link.join_network(ssid, secret)
     }
@@ -126,9 +132,12 @@ pub(super) enum Kind {
     MediatekWifi,
     /// A Realtek Wi-Fi function; only RTL8822C attaches.
     RealtekWifi,
-    /// An RTL8852CE, attached as a station kept connected to the `--wifi`
-    /// network.
+    /// An RTL8852CE, or an RTL8852BE (experimental), attached as a station
+    /// kept connected to the `--wifi` network.
     Rtw89Wifi,
+    /// A Broadcom BCM4350 (14e4:43a3), experimental: a FullMAC station kept
+    /// connected to the `--wifi` network ([`broadcom_wifi`]).
+    BroadcomWifi,
     /// An Intel PCIe Bluetooth function, as `btintel_pcie_table` lists them.
     IntelBluetooth,
     /// A Broadcom PCIe Bluetooth function, as `bcm4377_devid_table` lists
@@ -175,8 +184,12 @@ impl Kind {
                     .contains(&function.device))
         {
             Some(Self::RealtekWifi)
-        } else if super::rtl8852ce(function) {
+        } else if super::rtl8852ce(function) || super::rtl8852be(function) {
             Some(Self::Rtw89Wifi)
+        } else if function.class[..2] == [2, 0x80]
+            && crate::net::wifi::broadcom::Chip::of_pci(function.vendor, function.device).is_some()
+        {
+            Some(Self::BroadcomWifi)
         } else if function.vendor == 0x8086 && intel_pcie::DEVICE_IDS.contains(&function.device) {
             Some(Self::IntelBluetooth)
         } else if function.vendor == 0x14e4
@@ -211,11 +224,43 @@ impl Kind {
             Self::MediatekWifi => "MT7921/MT7922/MT7925 Wi-Fi (with --wifi)",
             Self::RealtekWifi => "rtw88 RTL8822CE/RTL8821CE Wi-Fi (with --wifi)",
             Self::Rtw89Wifi => "rtw89 Wi-Fi (with --wifi)",
+            Self::BroadcomWifi => "Broadcom BCM4350 Wi-Fi, experimental (with --wifi)",
             Self::IntelBluetooth => "Intel PCIe Bluetooth",
             Self::Bcm4377 => "bcm4377 Bluetooth",
             Self::Hda => "HD Audio",
             Self::Usb4 => "USB4/Thunderbolt NHI",
         }
+    }
+}
+
+/// The boot log's name of a MediaTek Wi-Fi function
+/// ([`Kind::MediatekWifi`]) by its PCI ID, so a card reads as what it is
+/// sold as: AMD's RZ608, RZ616 and RZ717 modules with the chip each is
+/// (`mt7921_pci_device_table`, `mt7925_pci_device_table`), and the chip
+/// alone otherwise. The MT7920 is experimental: no such card has run here.
+pub(super) fn mediatek_wifi_driver(function: &crate::bus::pci::Identity) -> &'static str {
+    match (function.vendor, function.device) {
+        (0x14c3, 0x0608) => "RZ608 (MT7921) Wi-Fi (with --wifi)",
+        (0x14c3, 0x0616) => "RZ616 (MT7922) Wi-Fi (with --wifi)",
+        (0x14c3, 0x0717) => "RZ717 (MT7925) Wi-Fi (with --wifi)",
+        (0x14c3, 0x7902) => "MT7902 Wi-Fi (with --wifi)",
+        (0x14c3, 0x7920) => "MT7920 Wi-Fi, experimental (with --wifi)",
+        (0x14c3, 0x7961) => "MT7921 Wi-Fi (with --wifi)",
+        (0x14c3 | 0x0b48, 0x7922) => "MT7922 Wi-Fi (with --wifi)",
+        (0x14c3, 0x7925) => "MT7925 Wi-Fi (with --wifi)",
+        _ => Kind::MediatekWifi.driver(),
+    }
+}
+
+/// The boot log's name of an rtw89 Wi-Fi function ([`Kind::Rtw89Wifi`]):
+/// the RTL8852CE's as it always read, and an RTL8852BE (10ec:b852 or
+/// 10ec:b85b, `rtw8852be.c`) by its chip, experimental: no such card has run
+/// here.
+pub(super) fn rtw89_wifi_driver(function: &crate::bus::pci::Identity) -> &'static str {
+    if super::rtl8852be(function) {
+        "RTL8852BE Wi-Fi, experimental (with --wifi)"
+    } else {
+        Kind::Rtw89Wifi.driver()
     }
 }
 
@@ -1213,7 +1258,8 @@ where
                    domain: Arc<dyn DmaDomain>,
                    cut: u8,
                    file: FirmwareFile<'_>,
-                   host: Host| {
+                   host: Host,
+                   variant: Variant| {
         let io = window.take().ok_or(Error::Rtw89Wifi(BringUpError::new(
             "register window",
             AxError::OutOfWindow { register: 0 },
@@ -1224,7 +1270,9 @@ where
         // function's caller keeps it for as long as the station runs, whose
         // window this is from here on.
         let attached = unsafe {
-            realtek_wifi::ax::attach::attach_reporting(io, pages, domain, cut, file, host, inputs)
+            realtek_wifi::ax::attach::attach_reporting_variant(
+                io, pages, domain, cut, file, host, inputs, variant,
+            )
         };
         attached.map_err(|(error, returned)| {
             if let Some((io, rings)) = returned {
@@ -1237,8 +1285,9 @@ where
             }
         })
     };
-    // SAFETY: this function's contract is `rtw89_attach_with`'s.
-    let attached = unsafe { rtw89_attach_with(device, observed, firmware, pages, station) };
+    // SAFETY: this function's contract is `rtw89_attach_with`'s, which is
+    // `rtw89_attach_chips`'.
+    let attached = unsafe { rtw89_attach_chips(device, observed, firmware, pages, true, station) };
     match attached {
         Ok(((wifi, running), was_on)) => Ok((wifi, running, was_on)),
         Err((error, was_on)) => Err(Rtw89Refused {
@@ -1498,28 +1547,95 @@ pub unsafe fn rtw89_attach_with<D: Rtw89Device + ?Sized, T>(
         Host,
     ) -> Result<T, Error>,
 ) -> Result<(T, bool), (Error, bool)> {
+    // SAFETY: this function's contract is `rtw89_attach_chips`'.
+    unsafe {
+        rtw89_attach_chips(
+            device,
+            observed,
+            firmware,
+            pages,
+            false,
+            |io, pages, domain, cut, file, host, _| run(io, pages, domain, cut, file, host),
+        )
+    }
+}
+
+/// [`rtw89_attach_with`] for the chips `rtl8852be` admits: the RTL8852CE
+/// alone, or with `rtl8852be` an RTL8852BE too (`rtw8852be.c`'s 10ec:b852
+/// and 10ec:b85b), as a normal boot's station starts it, experimental.
+/// The RTL8852CE's steps run unchanged; an RTL8852BE's stage
+/// `rtw89/rtw8852b_fw-2.bin`, check its PHY tables in its own slot order
+/// ([`check_tables_variant`]), and [`quiesce_variant`] it through its own
+/// registers. `run` is also given the chip's [`Variant`].
+///
+/// # Safety
+/// As for [`rtw89_attach`], for the RTL8852CE or RTL8852BE requester
+/// `observed` describes.
+#[expect(
+    clippy::result_large_err,
+    reason = "The shared error preserves exact source and cleanup causes without allocating on propagation."
+)]
+unsafe fn rtw89_attach_chips<D: Rtw89Device + ?Sized, T>(
+    device: &mut D,
+    observed: realtek_wifi::identity::Observed,
+    firmware: &dyn crate::firmware::Provider,
+    pages: &dyn PageSource,
+    rtl8852be: bool,
+    run: impl FnOnce(
+        &mut D::Io,
+        &dyn PageSource,
+        Arc<dyn DmaDomain>,
+        u8,
+        FirmwareFile<'_>,
+        Host,
+        Variant,
+    ) -> Result<T, Error>,
+) -> Result<(T, bool), (Error, bool)> {
     use realtek_wifi::firmware::Layout;
     let fail = |step, error| (Error::Rtw89Wifi(BringUpError::new(step, error)), false);
-    let (profile, staged) =
-        rtw89_stage(observed, firmware).map_err(|error| (Error::Rtw89Wifi(error), false))?;
+    let staged = if rtl8852be {
+        rtw89_stage_station(observed, firmware)
+    } else {
+        rtw89_stage(observed, firmware)
+    };
+    let (profile, staged) = staged.map_err(|error| (Error::Rtw89Wifi(error), false))?;
+    // Staging returned an RTL8852CE or, for a station, an RTL8852BE.
+    let variant = Variant::of_chip(profile.chip()).unwrap_or(Variant::Rtl8852C);
+    let (not_rtw89, unreadable) = match variant {
+        Variant::Rtl8852C => (
+            "rtw89/rtw8852c_fw-2.bin is not an rtw89 image",
+            "rtw89/rtw8852c_fw-2.bin elements are unreadable",
+        ),
+        Variant::Rtl8852B => (
+            "rtw89/rtw8852b_fw-2.bin is not an rtw89 image",
+            "rtw89/rtw8852b_fw-2.bin elements are unreadable",
+        ),
+    };
     let Layout::Rtw89(parsed) = &staged.layout else {
-        return Err(fail(
-            "firmware",
-            AxError::FirmwareFile("rtw89/rtw8852c_fw-2.bin is not an rtw89 image"),
-        ));
+        return Err(fail("firmware", AxError::FirmwareFile(not_rtw89)));
     };
     // The PHY tables the radio steps apply are the file's own elements
     // (`rtw89_build_phy_tbl_from_elm`, fw.c:1099); a file without them is
     // refused here, before any register access.
-    let tables = phy_tables(staged.image.bytes(), 0).map_err(|_| {
-        fail(
-            "phy tables",
-            AxError::FirmwareFile("rtw89/rtw8852c_fw-2.bin elements are unreadable"),
-        )
-    })?;
-    check_tables(&tables).map_err(|error| fail("phy tables", error))?;
-    let was_on = quiesce(device.io()).map_err(|error| fail("quiesce", error))?;
+    let tables = phy_tables(staged.image.bytes(), 0)
+        .map_err(|_| fail("phy tables", AxError::FirmwareFile(unreadable)))?;
+    let checked = match variant {
+        Variant::Rtl8852C => check_tables(&tables),
+        Variant::Rtl8852B => check_tables_variant(&tables, variant),
+    };
+    checked.map_err(|error| fail("phy tables", error))?;
+    let quiesced = match variant {
+        Variant::Rtl8852C => quiesce(device.io()),
+        Variant::Rtl8852B => quiesce_variant(device.io(), variant, profile.cut()),
+    };
+    let was_on = quiesced.map_err(|error| fail("quiesce", error))?;
     let file = staged.image.bytes();
+    let run = |io: &mut D::Io,
+               pages: &dyn PageSource,
+               domain: Arc<dyn DmaDomain>,
+               cut: u8,
+               file: FirmwareFile<'_>,
+               host: Host| run(io, pages, domain, cut, file, host, variant);
     // SAFETY: this function's contract, with the chip just quiesced.
     match unsafe { rtw89_take_over(device, profile.cut(), &parsed.image, file, pages, run) } {
         Ok(ran) => Ok((ran, was_on)),
@@ -1640,53 +1756,96 @@ fn rtw89_stage(
     Ok((profile, staged))
 }
 
-/// Why `rtw89/rtw8852c_fw-2.bin` could not be staged, in words.
-fn staging(error: &realtek_wifi::identity::StageError) -> &'static str {
-    use crate::firmware::ErrorKind;
-    use realtek_wifi::{firmware::ParseError, identity::StageError};
-    match error {
-        StageError::Resource(error) => match error.kind {
-            ErrorKind::Missing => "rtw89/rtw8852c_fw-2.bin is not on the USB stick",
-            ErrorKind::WrongTarget => {
-                "rtw89/rtw8852c_fw-2.bin is on the USB stick only for another adapter, neither \
-                 this one nor the RTL8852CE chip binding"
-            }
-            ErrorKind::Truncated { .. } => {
-                "rtw89/rtw8852c_fw-2.bin on the USB stick is shorter than an rtw89 header"
-            }
-            ErrorKind::LengthMismatch { .. } | ErrorKind::DigestMismatch { .. } => {
-                "rtw89/rtw8852c_fw-2.bin on the USB stick does not match its pinned length and \
-                 SHA-256"
-            }
-            ErrorKind::Duplicate | ErrorKind::Conflict => {
-                "rtw89/rtw8852c_fw-2.bin is on the USB stick twice or with conflicting manifests"
-            }
-            ErrorKind::InvalidName
-            | ErrorKind::InvalidTarget(_)
-            | ErrorKind::InvalidProvenance(_)
-            | ErrorKind::InvalidRequirement => "the request for rtw89/rtw8852c_fw-2.bin is invalid",
-        },
-        StageError::Format(error) => match error {
-            ParseError::NoCompatibleFirmware { .. } => {
-                "rtw89/rtw8852c_fw-2.bin has no image for this chip cut"
-            }
-            ParseError::UnsupportedHeader(_) => {
-                "rtw89/rtw8852c_fw-2.bin has a firmware header version other than 0"
-            }
-            ParseError::UnsupportedFormattedSecurity(_) => {
-                "rtw89/rtw8852c_fw-2.bin has a security section format not supported here"
-            }
-            ParseError::Truncated { .. } => "rtw89/rtw8852c_fw-2.bin is truncated",
-            ParseError::ResourceLimit
-            | ParseError::Length
-            | ParseError::AddressOverflow
-            | ParseError::Signature
-            | ParseError::EmptyContainer
-            | ParseError::TooManySections(_)
-            | ParseError::DynamicHeader => "rtw89/rtw8852c_fw-2.bin is malformed",
-        },
+/// [`rtw89_stage`] for a normal boot's station, which starts an RTL8852BE
+/// too (experimental): its profile, and `rtw89/rtw8852b_fw-2.bin` staged
+/// from `firmware`, before any register write. Every other function is
+/// [`rtw89_stage`]'s, unchanged.
+fn rtw89_stage_station(
+    observed: realtek_wifi::identity::Observed,
+    firmware: &dyn crate::firmware::Provider,
+) -> Result<
+    (
+        realtek_wifi::identity::Profile,
+        realtek_wifi::identity::Staged<'_>,
+    ),
+    BringUpError,
+> {
+    use realtek_wifi::identity::{Chip, Profile};
+    match Profile::select(observed) {
+        Ok(profile) if profile.chip() == Chip::Rtl8852B => {
+            let staged = profile.stage(firmware).map_err(|error| {
+                BringUpError::new("firmware", AxError::FirmwareFile(staging_8852b(&error)))
+            })?;
+            Ok((profile, staged))
+        }
+        _ => rtw89_stage(observed, firmware),
     }
 }
+
+/// `staging` and `staging_8852b`: why a chip's one rtw89 file could not be
+/// staged, in words.
+macro_rules! staging_words {
+    ($name:ident, $file:literal, $chip:literal) => {
+        #[doc = concat!("Why `", $file, "` could not be staged, in words.")]
+        fn $name(error: &realtek_wifi::identity::StageError) -> &'static str {
+            use crate::firmware::ErrorKind;
+            use realtek_wifi::{firmware::ParseError, identity::StageError};
+            match error {
+                StageError::Resource(error) => match error.kind {
+                    ErrorKind::Missing => concat!($file, " is not on the USB stick"),
+                    ErrorKind::WrongTarget => concat!(
+                        $file,
+                        " is on the USB stick only for another adapter, neither this one nor \
+                         the ",
+                        $chip,
+                        " chip binding"
+                    ),
+                    ErrorKind::Truncated { .. } => {
+                        concat!($file, " on the USB stick is shorter than an rtw89 header")
+                    }
+                    ErrorKind::LengthMismatch { .. } | ErrorKind::DigestMismatch { .. } => {
+                        concat!(
+                            $file,
+                            " on the USB stick does not match its pinned length and SHA-256"
+                        )
+                    }
+                    ErrorKind::Duplicate | ErrorKind::Conflict => concat!(
+                        $file,
+                        " is on the USB stick twice or with conflicting manifests"
+                    ),
+                    ErrorKind::InvalidName
+                    | ErrorKind::InvalidTarget(_)
+                    | ErrorKind::InvalidProvenance(_)
+                    | ErrorKind::InvalidRequirement => {
+                        concat!("the request for ", $file, " is invalid")
+                    }
+                },
+                StageError::Format(error) => match error {
+                    ParseError::NoCompatibleFirmware { .. } => {
+                        concat!($file, " has no image for this chip cut")
+                    }
+                    ParseError::UnsupportedHeader(_) => {
+                        concat!($file, " has a firmware header version other than 0")
+                    }
+                    ParseError::UnsupportedFormattedSecurity(_) => {
+                        concat!($file, " has a security section format not supported here")
+                    }
+                    ParseError::Truncated { .. } => concat!($file, " is truncated"),
+                    ParseError::ResourceLimit
+                    | ParseError::Length
+                    | ParseError::AddressOverflow
+                    | ParseError::Signature
+                    | ParseError::EmptyContainer
+                    | ParseError::TooManySections(_)
+                    | ParseError::DynamicHeader => concat!($file, " is malformed"),
+                },
+            }
+        }
+    };
+}
+
+staging_words!(staging, "rtw89/rtw8852c_fw-2.bin", "RTL8852CE");
+staging_words!(staging_8852b, "rtw89/rtw8852b_fw-2.bin", "RTL8852BE");
 
 /// Attach an Intel Wi-Fi function: BAR0 holds its CSRs.
 ///
@@ -3711,8 +3870,220 @@ mod tests {
             Some(Kind::RealtekWifi)
         );
         assert_eq!(Kind::of_identity(&identity(0xc852, [2, 0, 0])), None);
-        // RTL8852BE still has no driver here.
-        assert_eq!(Kind::of_identity(&identity(0xb852, [2, 0x80, 0])), None);
+        // An RTL8852BE goes to the same bring-up, experimental.
+        assert_eq!(
+            Kind::of_identity(&identity(0xb852, [2, 0x80, 0])),
+            Some(Kind::Rtw89Wifi)
+        );
+    }
+
+    /// `rtw8852be.c`'s two devices, as Wi-Fi functions, go to the rtw89
+    /// bring-up, and the boot log and the plan name them as RTL8852BE,
+    /// experimental; the RTL8852CE's line reads as it always did. The
+    /// RTL8852BT (b520) and RTL8851BE (b851) are other chips, and an
+    /// RTL8852BE ID of another class is no Wi-Fi.
+    #[test]
+    fn rtl8852be_routes_to_rtw89_kind_as_experimental() {
+        let identity = |device, class| crate::bus::pci::Identity {
+            address: address(),
+            vendor: 0x10ec,
+            device,
+            class,
+        };
+        for device in [0xb852, 0xb85b] {
+            let function = identity(device, [2, 0x80, 0]);
+            assert_eq!(Kind::of_identity(&function), Some(Kind::Rtw89Wifi));
+            assert!(super::super::rtl8852be(&function));
+            assert!(!super::super::rtl8852ce(&function));
+            assert!(super::super::wifi_starts(&function));
+            assert_eq!(
+                rtw89_wifi_driver(&function),
+                "RTL8852BE Wi-Fi, experimental (with --wifi)"
+            );
+            assert_eq!(
+                super::super::plan(&function, &[]),
+                "RTL8852BE Wi-Fi, experimental (with --wifi)"
+            );
+            assert_eq!(Kind::of_identity(&identity(device, [2, 0, 0])), None);
+        }
+        let c852 = identity(0xc852, [2, 0x80, 0]);
+        assert_eq!(rtw89_wifi_driver(&c852), "rtw89 Wi-Fi (with --wifi)");
+        assert_eq!(super::super::plan(&c852, &[]), "rtw89 Wi-Fi (with --wifi)");
+        for device in [0xb520, 0xb851] {
+            let function = identity(device, [2, 0x80, 0]);
+            assert_eq!(Kind::of_identity(&function), None);
+            assert!(!super::super::rtl8852be(&function));
+            assert!(!super::super::wifi_starts(&function));
+        }
+    }
+
+    /// An RTL8852BE, cut 1 (CBV) in SYS_CFG1.
+    fn rtl8852be() -> realtek_wifi::identity::Observed {
+        realtek_wifi::identity::Observed {
+            device: 0xb852,
+            sys_cfg1: 1 << 12,
+            ..rtl8852ce()
+        }
+    }
+
+    /// A catalog holding `bytes` as `rtw89/rtw8852b_fw-2.bin` for the
+    /// RTL8852BE's chip binding.
+    fn catalog_8852b(bytes: Vec<u8>) -> crate::firmware::Catalog {
+        use sha2::{Digest, Sha256};
+        crate::firmware::Catalog::from_handoff(alloc::vec![crate::firmware::Resource {
+            name: "rtw89/rtw8852b_fw-2.bin",
+            target: crate::firmware::Target {
+                driver: "realtek-wifi",
+                hardware: "pci:10ec:b852",
+                revision: realtek_wifi::identity::CHIP_REVISION,
+                board: None,
+            },
+            provenance: crate::firmware::Provenance {
+                source: "synthetic-fixtures",
+                revision: "v1",
+                member: "fixtures/rtw8852b_fw-2.bin",
+                license: "CC0-1.0",
+            },
+            expected_length: bytes.len(),
+            expected_sha256: Sha256::digest(&bytes).into(),
+            bytes,
+        }])
+        .unwrap()
+    }
+
+    /// What [`attach_chips`] returns: the chip step 5 ran for, and whether
+    /// the MAC was on.
+    type AttachedChip = Result<(Variant, bool), (Error, bool)>;
+
+    /// A step 5 that only reports the chip it was given.
+    #[expect(
+        clippy::result_large_err,
+        reason = "rtw89_attach_chips' step 5 returns the probe's own error."
+    )]
+    fn report_variant(
+        _: &mut Chip,
+        _: &dyn PageSource,
+        _: Arc<dyn DmaDomain>,
+        _: u8,
+        _: FirmwareFile<'_>,
+        _: Host,
+        variant: Variant,
+    ) -> Result<Variant, Error> {
+        Ok(variant)
+    }
+
+    /// Run [`rtw89_attach_chips`] for `observed` on a chip whose MAC reads
+    /// `mac`, with a step 5 that only reports the chip it was given.
+    fn attach_chips(
+        observed: realtek_wifi::identity::Observed,
+        mac: u32,
+        rtl8852be: bool,
+        firmware: &dyn crate::firmware::Provider,
+    ) -> (Vec<Event>, AttachedChip) {
+        let mut device = Device {
+            chip: Chip {
+                events: Vec::new(),
+                mac,
+                now: 0,
+            },
+            refuse: false,
+        };
+        let services = Refusing::default();
+        // SAFETY: `Device` is a model, not a device, and `NoDomain` maps
+        // nothing, so nothing is programmed anywhere.
+        let result = unsafe {
+            rtw89_attach_chips(
+                &mut device,
+                observed,
+                firmware,
+                services.pages(),
+                rtl8852be,
+                report_variant,
+            )
+        };
+        (device.chip.events, result)
+    }
+
+    /// A normal boot's station attach takes an RTL8852BE through its own
+    /// firmware file and runs its step 5 as the RTL8852BE: the MAC state is
+    /// read, the requester bound and mastered, then the station starts for
+    /// `Variant::Rtl8852B`. An RTL8852CE still runs as one.
+    #[test]
+    fn a_station_attach_runs_an_rtl8852be_as_its_variant() {
+        // Radio A in slot 0 and B in slot 1, as the RTL8852BE's file has
+        // them.
+        let catalog = catalog_8852b(container(&[(2, 0), (3, 0), (4, 0), (5, 1), (8, 0)]));
+        let provider = crate::firmware::HandoffProvider::new(Some(&catalog));
+        let (events, result) = attach_chips(rtl8852be(), 0, true, &provider);
+        let Ok((variant, was_on)) = result else {
+            panic!("an RTL8852BE station attach failed: {:?}", result.err())
+        };
+        assert_eq!(variant, Variant::Rtl8852B);
+        assert!(!was_on);
+        assert_eq!(
+            events,
+            [Event::Read(0x03F0), Event::Finalize, Event::Master]
+        );
+        let catalog = empty_image();
+        let provider = crate::firmware::HandoffProvider::new(Some(&catalog));
+        let (events, result) = attach_chips(rtl8852ce(), 0, true, &provider);
+        assert_eq!(result.ok(), Some((Variant::Rtl8852C, false)));
+        assert_eq!(
+            events,
+            [Event::Read(0x03F0), Event::Finalize, Event::Master]
+        );
+    }
+
+    /// The host check's attach (`rtw89_attach`) still refuses an RTL8852BE
+    /// by its identity; the station's stages its own file, and names it
+    /// when the stick lacks it, before any register access.
+    #[test]
+    fn an_rtl8852be_without_its_firmware_fails_naming_its_file() {
+        let provider = crate::firmware::HandoffProvider::new(None);
+        let (events, result) = attach_chips(rtl8852be(), 0, false, &provider);
+        assert!(events.is_empty(), "{events:x?}");
+        let Err((error, false)) = result else {
+            panic!("an RTL8852BE was taken by the host check's attach")
+        };
+        assert_eq!(
+            alloc::format!("{error}"),
+            "rtw89: RTL8852CE bring-up: identity: its PCI vendor and device IDs are not the \
+             RTL8852CE's 10ec:c852"
+        );
+        let (events, result) = attach_chips(rtl8852be(), 0, true, &provider);
+        assert!(events.is_empty(), "{events:x?}");
+        let Err((error, false)) = result else {
+            panic!("an RTL8852BE came up with no firmware, or its MAC read on")
+        };
+        let error = super::super::rtw89_error(error, Variant::Rtl8852B);
+        assert_eq!(
+            alloc::format!("{error}"),
+            "rtw89: RTL8852BE bring-up: firmware: rtw89/rtw8852b_fw-2.bin is not on the USB stick"
+        );
+        assert_eq!(
+            alloc::format!("{}", super::super::plain(&error)),
+            "RTL8852BE bring-up: firmware: rtw89/rtw8852b_fw-2.bin is not on the USB stick"
+        );
+        let devices = crate::probe::Devices::default();
+        assert_eq!(devices.subsystem(address(), &error), "Wi-Fi");
+    }
+
+    /// An RTL8852BE whose PHY tables are in the RTL8852CE's slot order is
+    /// refused at `"phy tables"` in its own words, before any register
+    /// access.
+    #[test]
+    fn an_rtl8852be_checks_its_own_radio_slot_order() {
+        let catalog = catalog_8852b(container(&[(2, 0), (3, 0), (5, 0), (4, 1), (8, 0)]));
+        let provider = crate::firmware::HandoffProvider::new(Some(&catalog));
+        let (events, result) = attach_chips(rtl8852be(), 0, true, &provider);
+        assert!(events.is_empty(), "{events:x?}");
+        let Err((error, false)) = result else {
+            panic!("an RTL8852BE came up on the RTL8852CE's slot order")
+        };
+        assert_eq!(
+            alloc::format!("{}", super::super::rtw89_error(error, Variant::Rtl8852B)),
+            "rtw89: RTL8852BE bring-up: phy tables: firmware radio slots are not A then B"
+        );
     }
 
     /// A function the startup menu offers Wi-Fi for is one the scan routes
@@ -3737,6 +4108,7 @@ mod tests {
         let mut started = alloc::vec![(0x14c3, 0x7925, Kind::MediatekWifi)];
         for (vendor, device) in [
             (0x14c3, 0x0717),
+            (0x14c3, 0x7920),
             (0x14c3, 0x7961),
             (0x14c3, 0x0608),
             (0x14c3, 0x7922),
@@ -3768,10 +4140,9 @@ mod tests {
                 "8086:{device:04x}"
             );
         }
-        // MT7920 and an Intel 9000-series radio route to a driver that
-        // refuses them; a Wi-Fi ID of another class is no Wi-Fi.
+        // An Intel 9000-series radio routes to a driver that refuses it; a
+        // Wi-Fi ID of another class is no Wi-Fi.
         for (vendor, device, class) in [
-            (0x14c3, 0x7920, [2, 0x80, 0]),
             (0x8086, 0x9df0, [2, 0x80, 0]),
             (0x10ec, 0xc852, [2, 0, 0]),
             (0x14c3, 0x7925, [2, 0, 0]),
@@ -3781,6 +4152,58 @@ mod tests {
                 !super::super::wifi_starts(&identity(vendor, device, class)),
                 "{vendor:04x}:{device:04x}"
             );
+        }
+    }
+
+    /// The BCM4350 (DW1820A) starts with `--wifi`, experimental; the other
+    /// Broadcom FullMAC chips stay unsupported.
+    #[test]
+    fn the_bcm4350_routes_to_its_fullmac_station() {
+        let identity = |device| crate::bus::pci::Identity {
+            address: address(),
+            vendor: 0x14e4,
+            device,
+            class: [2, 0x80, 0],
+        };
+        let bcm4350 = identity(0x43a3);
+        assert_eq!(Kind::of_identity(&bcm4350), Some(Kind::BroadcomWifi));
+        assert!(super::super::wifi_starts(&bcm4350));
+        assert_eq!(
+            super::super::plan(&bcm4350, &[]),
+            "Broadcom BCM4350 Wi-Fi, experimental (with --wifi)"
+        );
+        // BCM4356 and BCM43602.
+        for device in [0x43ec, 0x43ba] {
+            let other = identity(device);
+            assert_eq!(Kind::of_identity(&other), None);
+            assert!(!super::super::wifi_starts(&other));
+            assert!(
+                super::super::plan(&other, &[]).starts_with("unsupported: Broadcom FullMAC chip")
+            );
+        }
+        assert_eq!(wifi_claim::Chip::Bcm4350.name(), "BCM4350");
+    }
+
+    /// A MediaTek card's plan names it as it is sold: RZ616 is an MT7922.
+    #[test]
+    fn mediatek_wifi_reads_as_its_card() {
+        let identity = |vendor, device, class| crate::bus::pci::Identity {
+            address: address(),
+            vendor,
+            device,
+            class,
+        };
+        for (vendor, device, name) in [
+            (0x14c3, 0x0616, "RZ616 (MT7922) Wi-Fi (with --wifi)"),
+            (0x14c3, 0x0608, "RZ608 (MT7921) Wi-Fi (with --wifi)"),
+            (0x14c3, 0x0717, "RZ717 (MT7925) Wi-Fi (with --wifi)"),
+            (0x14c3, 0x7922, "MT7922 Wi-Fi (with --wifi)"),
+            (0x0b48, 0x7922, "MT7922 Wi-Fi (with --wifi)"),
+            (0x14c3, 0x7920, "MT7920 Wi-Fi, experimental (with --wifi)"),
+        ] {
+            let function = identity(vendor, device, [2, 0x80, 0]);
+            assert_eq!(Kind::of_identity(&function), Some(Kind::MediatekWifi));
+            assert_eq!(super::super::plan(&function, &[]), name);
         }
     }
 

@@ -11,7 +11,10 @@
 //! `MAC_AX_NOTIFY_TP_MAJOR` and its efuse read belong to the caller. This
 //! module does not handle USB or SDIO, an unplugged device, or the vcore
 //! reset of thermal protection.
-use super::io::{AxError, AxIo, clear8, clear32, field32, poll32, poll32_value, set8, set32};
+use super::io::{
+    AxError, AxIo, clear8, clear32, field16, field32, poll32, poll32_value, set8, set32,
+};
+use super::variant::{CHIP_CBV, PowerInputs, Variant};
 
 // reg.h / mac.h (pinned rtw89), PCIe AX.
 const R_AX_SYS_ISO_CTRL: u32 = 0x0000;
@@ -382,6 +385,239 @@ pub(crate) fn power_off<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
     set32(io, R_AX_SYS_PW_CTRL, B_AX_APFM_SWLPS)
 }
 
+// RTL8852BE (`rtw8852b.c`, `reg.h`, `mac.h`), PCIe.
+const R_AX_AFE_LDO_CTRL: u32 = 0x0020;
+const B_AX_AON_OFF_PC_EN: u32 = bit(23);
+const R_AX_HCI_LDO_CTRL: u32 = 0x007A;
+const B_AX_R_AX_VADJ_MASK: u16 = 0x000F; // GENMASK(3, 0)
+const B_AX_VREFPFM_L_MASK: u32 = 0x03C0_0000; // GENMASK(25, 22)
+const B_AX_VOL_L1_MASK: u32 = 0x0000_000F; // GENMASK(3, 0)
+const R_AX_SPS_ANA_ON_CTRL2: u32 = 0x0228;
+const RTL8852B_RFE_05_SPS_ANA: u16 = 0x4A82;
+const R_AX_EECS_EESK_FUNC_SEL: u32 = 0x02D8;
+const B_AX_PINMUX_EESK_FUNC_SEL_MASK: u32 = 0x0000_00F0; // GENMASK(7, 4)
+const R_AX_SPS_DIG_OFF_CTRL0: u32 = 0x0400;
+const B_AX_R1_L1_MASK: u32 = 0xC0; // GENMASK(7, 6)
+const B_AX_C3_L1_MASK: u32 = 0x30; // GENMASK(5, 4)
+const B_AX_C2_L1_MASK: u32 = 0x0C; // GENMASK(3, 2)
+const B_AX_C1_L1_MASK: u32 = 0x03; // GENMASK(1, 0)
+const XTAL_SI_SRAM_CTRL: u8 = 0xA1;
+const XTAL_SI_SRAM_DIS: u8 = 1 << 1;
+// MAC_FUNC_EN .. DMACREG_GCKEN: bits 30 down to 15 (no H_AXIDMA_EN).
+const DMAC_FUNC_EN_8852B: u32 = 0x7FFF_8000;
+/// `rtw8852b_pwr_sps_ana`/`_dig_off`'s RFE type with its own regulator setting.
+const RFE_TYPE_SPS_05: u8 = 0x5;
+
+/// `rtw89_mac_pwr_on` for `variant`: [`power_on`] for the RTL8852CE, the
+/// RTL8852BE's otherwise ([`pwr_on_func_8852b`]), with the same retry.
+pub fn power_on_variant<I: AxIo + ?Sized>(
+    io: &mut I,
+    variant: Variant,
+    inputs: PowerInputs,
+) -> Result<(), PowerOnError> {
+    match variant {
+        Variant::Rtl8852C => power_on(io),
+        Variant::Rtl8852B => {
+            let Err(first) = power_on_once_8852b(io, inputs) else {
+                return Ok(());
+            };
+            let _ = power_switch_off_variant(io, variant, inputs);
+            power_on_once_8852b(io, inputs).map_err(|retry| PowerOnError { first, retry })
+        }
+    }
+}
+
+/// `rtw89_mac_power_switch(false)` for `variant`: [`power_switch_off`] for
+/// the RTL8852CE; the RTL8852BE's off function, then the same scoreboard.
+pub(crate) fn power_switch_off_variant<I: AxIo + ?Sized>(
+    io: &mut I,
+    variant: Variant,
+    inputs: PowerInputs,
+) -> Result<(), AxError> {
+    match variant {
+        Variant::Rtl8852C => power_switch_off(io),
+        Variant::Rtl8852B => {
+            pwr_off_func_8852b(io, inputs)?;
+            io.write8(R_AX_SCOREBOARD + 3, MAC_AX_NOTIFY_PWR_MAJOR)
+        }
+    }
+}
+
+fn power_on_once_8852b<I: AxIo + ?Sized>(io: &mut I, inputs: PowerInputs) -> Result<(), AxError> {
+    reset_pwr_state(io)?;
+    pwr_on_func_8852b(io, inputs)
+}
+
+/// `rtw8852b_pwr_sps_ana` (`rtw8852b.c:356-362`).
+fn sps_ana_8852b<I: AxIo + ?Sized>(io: &mut I, inputs: PowerInputs) -> Result<(), AxError> {
+    if inputs.rfe_type == RFE_TYPE_SPS_05 {
+        io.write16(R_AX_SPS_ANA_ON_CTRL2, RTL8852B_RFE_05_SPS_ANA)?;
+    }
+    Ok(())
+}
+
+/// `rtw8852b_pwr_sps_dig_off` (`rtw8852b.c:364-383`).
+fn sps_dig_off_8852b<I: AxIo + ?Sized>(io: &mut I, inputs: PowerInputs) -> Result<(), AxError> {
+    if inputs.rfe_type == RFE_TYPE_SPS_05 {
+        field32(io, R_AX_SPS_DIG_OFF_CTRL0, B_AX_C1_L1_MASK, 0x1)?;
+        field32(io, R_AX_SPS_DIG_OFF_CTRL0, B_AX_C2_L1_MASK, 0x1)?;
+        field32(io, R_AX_SPS_DIG_OFF_CTRL0, B_AX_C3_L1_MASK, 0x2)?;
+        field32(io, R_AX_SPS_DIG_OFF_CTRL0, B_AX_R1_L1_MASK, 0x1)
+    } else {
+        field32(io, R_AX_SPS_DIG_OFF_CTRL0, B_AX_C1_L1_MASK, 0x1)?;
+        field32(io, R_AX_SPS_DIG_OFF_CTRL0, B_AX_C3_L1_MASK, 0x3)
+    }
+}
+
+/// `rtw8852b_pwr_on_func` (`rtw8852b.c:385-509`), PCIe.
+fn pwr_on_func_8852b<I: AxIo + ?Sized>(io: &mut I, inputs: PowerInputs) -> Result<(), AxError> {
+    sps_ana_8852b(io, inputs)?;
+
+    clear32(
+        io,
+        R_AX_SYS_PW_CTRL,
+        B_AX_AFSM_WLSUS_EN | B_AX_AFSM_PCIE_SUS_EN,
+    )?;
+    set32(io, R_AX_SYS_PW_CTRL, B_AX_DIS_WLBT_PDNSUSEN_SOPC)?;
+    set32(io, R_AX_WLLPS_CTRL, B_AX_DIS_WLBT_LPSEN_LOPC)?;
+    clear32(io, R_AX_SYS_PW_CTRL, B_AX_APDM_HPDN)?;
+    clear32(io, R_AX_SYS_PW_CTRL, B_AX_APFM_SWLPS)?;
+
+    poll32(
+        io,
+        R_AX_SYS_PW_CTRL,
+        B_AX_RDY_SYSPWR,
+        B_AX_RDY_SYSPWR,
+        PWR_POLL_INTERVAL_US,
+        PWR_POLL_TIMEOUT_US,
+    )?;
+
+    set32(io, R_AX_AFE_LDO_CTRL, B_AX_AON_OFF_PC_EN)?;
+    poll32(
+        io,
+        R_AX_AFE_LDO_CTRL,
+        B_AX_AON_OFF_PC_EN,
+        B_AX_AON_OFF_PC_EN,
+        PWR_POLL_INTERVAL_US,
+        PWR_POLL_TIMEOUT_US,
+    )?;
+
+    sps_dig_off_8852b(io, inputs)?;
+    set32(io, R_AX_SYS_PW_CTRL, B_AX_EN_WLON)?;
+    set32(io, R_AX_SYS_PW_CTRL, B_AX_APFN_ONMAC)?;
+
+    poll32(
+        io,
+        R_AX_SYS_PW_CTRL,
+        B_AX_APFN_ONMAC,
+        0,
+        PWR_POLL_INTERVAL_US,
+        PWR_POLL_TIMEOUT_US,
+    )?;
+
+    set8(io, R_AX_PLATFORM_ENABLE, B_AX_PLATFORM_EN)?;
+    clear8(io, R_AX_PLATFORM_ENABLE, B_AX_PLATFORM_EN)?;
+    set8(io, R_AX_PLATFORM_ENABLE, B_AX_PLATFORM_EN)?;
+    clear8(io, R_AX_PLATFORM_ENABLE, B_AX_PLATFORM_EN)?;
+
+    set8(io, R_AX_PLATFORM_ENABLE, B_AX_PLATFORM_EN)?;
+    clear32(io, R_AX_SYS_SDIO_CTRL, B_AX_PCIE_CALIB_EN_V1)?;
+
+    set32(io, R_AX_SYS_ADIE_PAD_PWR_CTRL, B_AX_SYM_PADPDN_WL_PTA_1P3)?;
+    xtal_si_write(
+        io,
+        XTAL_SI_ANAPAR_WL,
+        XTAL_SI_GND_SHDN_WL,
+        XTAL_SI_GND_SHDN_WL,
+    )?;
+    set32(io, R_AX_SYS_ADIE_PAD_PWR_CTRL, B_AX_SYM_PADPDN_WL_RFC_1P3)?;
+
+    xtal_si_write(io, XTAL_SI_ANAPAR_WL, XTAL_SI_SHDN_WL, XTAL_SI_SHDN_WL)?;
+    xtal_si_write(io, XTAL_SI_ANAPAR_WL, XTAL_SI_OFF_WEI, XTAL_SI_OFF_WEI)?;
+    xtal_si_write(io, XTAL_SI_ANAPAR_WL, XTAL_SI_OFF_EI, XTAL_SI_OFF_EI)?;
+    xtal_si_write(io, XTAL_SI_ANAPAR_WL, 0, XTAL_SI_RFC2RF)?;
+    xtal_si_write(io, XTAL_SI_ANAPAR_WL, XTAL_SI_PON_WEI, XTAL_SI_PON_WEI)?;
+    xtal_si_write(io, XTAL_SI_ANAPAR_WL, XTAL_SI_PON_EI, XTAL_SI_PON_EI)?;
+    xtal_si_write(io, XTAL_SI_ANAPAR_WL, 0, XTAL_SI_SRAM2RFC)?;
+    xtal_si_write(io, XTAL_SI_SRAM_CTRL, 0, XTAL_SI_SRAM_DIS)?;
+    xtal_si_write(io, XTAL_SI_XTAL_XMD_2, 0, XTAL_SI_LDO_LPS)?;
+    xtal_si_write(io, XTAL_SI_XTAL_XMD_4, 0, XTAL_SI_LPS_CAP)?;
+
+    set32(io, R_AX_PMC_DBG_CTRL2, B_AX_SYSON_DIS_PMCR_AX_WRMSK)?;
+    set32(io, R_AX_SYS_ISO_CTRL, B_AX_ISO_EB2CORE)?;
+    clear32(io, R_AX_SYS_ISO_CTRL, B_AX_PWC_EV2EF_B15)?;
+
+    io.delay_us(1000);
+
+    clear32(io, R_AX_SYS_ISO_CTRL, B_AX_PWC_EV2EF_B14)?;
+    clear32(io, R_AX_PMC_DBG_CTRL2, B_AX_SYSON_DIS_PMCR_AX_WRMSK)?;
+
+    // rtw8852b.c:482: only an efuse read without its own power calibration
+    // trims the regulators (never on a probe's first power-on).
+    if inputs.efuse_valid && !inputs.power_k_valid {
+        field32(io, R_AX_SPS_DIG_ON_CTRL0, B_AX_VOL_L1_MASK, 0x9)?;
+        field32(io, R_AX_SPS_DIG_ON_CTRL0, B_AX_VREFPFM_L_MASK, 0xA)?;
+        if inputs.cut == CHIP_CBV {
+            set32(io, R_AX_PMC_DBG_CTRL2, B_AX_SYSON_DIS_PMCR_AX_WRMSK)?;
+            field16(io, R_AX_HCI_LDO_CTRL, B_AX_R_AX_VADJ_MASK, 0xA)?;
+            clear32(io, R_AX_PMC_DBG_CTRL2, B_AX_SYSON_DIS_PMCR_AX_WRMSK)?;
+        }
+    }
+
+    set32(io, R_AX_DMAC_FUNC_EN, DMAC_FUNC_EN_8852B)?;
+    set32(io, R_AX_CMAC_FUNC_EN, CMAC_FUNC_EN_ALL)?;
+
+    field32(
+        io,
+        R_AX_EECS_EESK_FUNC_SEL,
+        B_AX_PINMUX_EESK_FUNC_SEL_MASK,
+        PINMUX_EESK_FUNC_SEL_BT_LOG,
+    )
+}
+
+/// `rtw8852b_pwr_off_func` (`rtw8852b.c:511-588`), PCIe.
+fn pwr_off_func_8852b<I: AxIo + ?Sized>(io: &mut I, inputs: PowerInputs) -> Result<(), AxError> {
+    sps_ana_8852b(io, inputs)?;
+
+    xtal_si_write(io, XTAL_SI_ANAPAR_WL, XTAL_SI_RFC2RF, XTAL_SI_RFC2RF)?;
+    xtal_si_write(io, XTAL_SI_ANAPAR_WL, 0, XTAL_SI_OFF_EI)?;
+    xtal_si_write(io, XTAL_SI_ANAPAR_WL, 0, XTAL_SI_OFF_WEI)?;
+    xtal_si_write(io, XTAL_SI_WL_RFC_S0, 0, XTAL_SI_RF00)?;
+    xtal_si_write(io, XTAL_SI_WL_RFC_S1, 0, XTAL_SI_RF10)?;
+    xtal_si_write(io, XTAL_SI_ANAPAR_WL, XTAL_SI_SRAM2RFC, XTAL_SI_SRAM2RFC)?;
+    xtal_si_write(io, XTAL_SI_ANAPAR_WL, 0, XTAL_SI_PON_EI)?;
+    xtal_si_write(io, XTAL_SI_ANAPAR_WL, 0, XTAL_SI_PON_WEI)?;
+
+    set32(io, R_AX_SYS_PW_CTRL, B_AX_EN_WLON)?;
+    clear32(io, R_AX_WLRF_CTRL, B_AX_AFC_AFEDIG)?;
+    clear8(io, R_AX_SYS_FUNC_EN, B_AX_FEN_BB_GLB_RSTN | B_AX_FEN_BBRSTB)?;
+    clear32(io, R_AX_SYS_ADIE_PAD_PWR_CTRL, B_AX_SYM_PADPDN_WL_RFC_1P3)?;
+
+    xtal_si_write(io, XTAL_SI_ANAPAR_WL, 0, XTAL_SI_SHDN_WL)?;
+
+    clear32(io, R_AX_SYS_ADIE_PAD_PWR_CTRL, B_AX_SYM_PADPDN_WL_PTA_1P3)?;
+
+    xtal_si_write(io, XTAL_SI_ANAPAR_WL, 0, XTAL_SI_GND_SHDN_WL)?;
+
+    set32(io, R_AX_SYS_PW_CTRL, B_AX_APFM_OFFMAC)?;
+
+    poll32(
+        io,
+        R_AX_SYS_PW_CTRL,
+        B_AX_APFM_OFFMAC,
+        0,
+        PWR_POLL_INTERVAL_US,
+        PWR_POLL_TIMEOUT_US,
+    )?;
+
+    io.write32(R_AX_WLLPS_CTRL, SW_LPS_OPTION)?;
+
+    set32(io, R_AX_SYS_SWR_CTRL1, B_AX_SYM_CTRL_SPS_PWMFREQ)?;
+    field32(io, R_AX_SPS_DIG_ON_CTRL0, B_AX_REG_ZCDC_H_MASK, 0x3)?;
+
+    set32(io, R_AX_SYS_PW_CTRL, B_AX_APFM_SWLPS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -729,5 +965,206 @@ mod tests {
                 mask: 1 << 9
             })
         );
+    }
+
+    /// `settled()` with the RTL8852BE's AON_OFF_PC_EN (0x0020 bit23) reading
+    /// set once written.
+    fn settled_8852b() -> RegisterModel {
+        let mut m = settled();
+        m.on_read(
+            0x0020,
+            Box::new(|m: &mut RegisterModel| m.get32(0x0020) | 1 << 23),
+        );
+        m
+    }
+
+    /// `rtw8852b_pwr_on_func` (`rtw8852b.c:385-509`) on a probe's first
+    /// power-on: a zeroed efuse, so RFE type 0 and no regulator trim.
+    fn on_trace_8852b(head: Vec<Op>, dig_off: Vec<Op>, trim: Vec<Op>) -> Vec<Op> {
+        let mut ops = head;
+        ops.extend([
+            // 392-397: SYS_PW_CTRL and WLLPS_CTRL as the RTL8852CE's.
+            Op::W32(0x0004, 0x0002_0000),
+            Op::W32(0x0004, 0x0006_0000),
+            Op::W32(0x0090, 0x0002),
+            Op::W32(0x0004, 0x0006_0000),
+            Op::W32(0x0004, 0x0006_0000),
+            // 404: write32_set AFE_LDO_CTRL AON_OFF_PC_EN (polled 405-406).
+            Op::W32(0x0020, 0x0080_0000),
+        ]);
+        ops.extend(dig_off);
+        ops.extend([
+            // 411-412: EN_WLON, APFN_ONMAC (polled 414-415).
+            Op::W32(0x0004, 0x0007_0000),
+            Op::W32(0x0004, 0x0007_0100),
+            // 419-424: PLATFORM_EN set/clr/set/clr/set.
+            Op::W8(0x0088, 1),
+            Op::W8(0x0088, 0),
+            Op::W8(0x0088, 1),
+            Op::W8(0x0088, 0),
+            Op::W8(0x0088, 1),
+            // 425-426: PCIe: SYS_SDIO_CTRL PCIE_CALIB_EN_V1 cleared.
+            Op::W32(0x0070, 0),
+            // 428-436: PADPDN_WL_PTA_1P3, GND_SHDN_WL, PADPDN_WL_RFC_1P3.
+            Op::W32(0x0018, 0x40),
+            xtal(0x90, 0x40, 0x40),
+            Op::W32(0x0018, 0x60),
+            // 438-465: ANAPAR_WL as the RTL8852CE's, then SRAM_CTRL's
+            // SRAM_DIS cleared, XMD_2 LDO_LPS = 0 and XMD_4 LPS_CAP = 0.
+            xtal(0x90, 0x20, 0x20),
+            xtal(0x90, 0x04, 0x04),
+            xtal(0x90, 0x08, 0x08),
+            xtal(0x90, 0, 0x10),
+            xtal(0x90, 0x01, 0x01),
+            xtal(0x90, 0x02, 0x02),
+            xtal(0x90, 0, 0x80),
+            xtal(0xA1, 0, 0x02),
+            xtal(0x24, 0, 0x70),
+            xtal(0x26, 0, 0x0F),
+            // 467-474.
+            Op::W32(0x00CC, 0x04),
+            Op::W32(0x0000, 0x0100),
+            Op::W32(0x0000, 0x0100),
+            Op::Delay(1000),
+            Op::W32(0x0000, 0x0100),
+            Op::W32(0x00CC, 0),
+        ]);
+        ops.extend(trim);
+        ops.extend([
+            // 495-506: DMAC_FUNC_EN bits 30..15, CMAC_FUNC_EN as the RTL8852CE's.
+            Op::W32(0x8400, 0x7FFF_8000),
+            Op::W32(0xC000, 0x7000_803F),
+            // 508-509: EECS_EESK_FUNC_SEL PINMUX_EESK_FUNC_SEL = BT_LOG (1).
+            Op::W32(0x02D8, 0x10),
+        ]);
+        ops
+    }
+
+    #[test]
+    fn rtl8852b_power_on_matches_linux_on_a_first_power_on() {
+        let mut m = settled_8852b();
+        power_on_variant(&mut m, Variant::Rtl8852B, PowerInputs::default()).unwrap();
+        // 364-383: RFE type 0: C1_L1 = 1, then C3_L1 = 3.
+        let dig_off = vec![Op::W32(0x0400, 0x01), Op::W32(0x0400, 0x31)];
+        assert_eq!(m.writes(), on_trace_8852b(vec![], dig_off, vec![]));
+        // The scoreboard write belongs to the caller, as the RTL8852CE's.
+        assert!(!m.trace.iter().any(|op| matches!(op, Op::W8(0x00AF, _))));
+    }
+
+    #[test]
+    fn rtl8852b_power_on_with_rfe_5_and_a_parsed_efuse_trims_the_regulators() {
+        let mut m = settled_8852b();
+        let inputs = PowerInputs {
+            rfe_type: 5,
+            efuse_valid: true,
+            power_k_valid: false,
+            cut: CHIP_CBV,
+        };
+        power_on_variant(&mut m, Variant::Rtl8852B, inputs).unwrap();
+        // 360-361: RFE 5's SPS_ANA_ON_CTRL2 word.
+        let head = vec![Op::W16(0x0228, 0x4A82)];
+        // 368-376: C1_L1 = 1, C2_L1 = 1, C3_L1 = 2, R1_L1 = 1.
+        let dig_off = vec![
+            Op::W32(0x0400, 0x01),
+            Op::W32(0x0400, 0x05),
+            Op::W32(0x0400, 0x25),
+            Op::W32(0x0400, 0x65),
+        ];
+        let trim = vec![
+            // 485-486: SPS_DIG_ON_CTRL0 VOL_L1 = 9, VREFPFM_L = 0xA.
+            Op::W32(0x0200, 0x09),
+            Op::W32(0x0200, 0x0280_0009),
+            // 488-492: CBV over PCIe: HCI_LDO_CTRL VADJ = 0xA inside WRMSK.
+            Op::W32(0x00CC, 0x04),
+            Op::W16(0x007A, 0x0A),
+            Op::W32(0x00CC, 0),
+        ];
+        assert_eq!(m.writes(), on_trace_8852b(head, dig_off, trim));
+
+        // Its own power calibration, or the A cut, skips the trim or VADJ.
+        let mut k = settled_8852b();
+        let calibrated = PowerInputs {
+            power_k_valid: true,
+            ..inputs
+        };
+        power_on_variant(&mut k, Variant::Rtl8852B, calibrated).unwrap();
+        assert!(!k.trace.iter().any(|op| matches!(op, Op::W32(0x0200, _))));
+        let mut a = settled_8852b();
+        power_on_variant(&mut a, Variant::Rtl8852B, PowerInputs { cut: 0, ..inputs }).unwrap();
+        assert!(a.trace.iter().any(|op| matches!(op, Op::W32(0x0200, _))));
+        assert!(!a.trace.iter().any(|op| matches!(op, Op::W16(0x007A, _))));
+    }
+
+    #[test]
+    fn rtl8852b_power_off_matches_linux() {
+        let mut m = settled();
+        power_switch_off_variant(&mut m, Variant::Rtl8852B, PowerInputs::default()).unwrap();
+        let expected = vec![
+            // rtw8852b.c:518-541: the RTL8852CE's eight XTAL SI words.
+            xtal(0x90, 0x10, 0x10),
+            xtal(0x90, 0, 0x08),
+            xtal(0x90, 0, 0x04),
+            xtal(0x80, 0, 0x01),
+            xtal(0x81, 0, 0x01),
+            xtal(0x90, 0x80, 0x80),
+            xtal(0x90, 0, 0x02),
+            xtal(0x90, 0, 0x01),
+            // 543-546: EN_WLON, AFC_AFEDIG, BB resets, PADPDN_WL_RFC_1P3; no
+            // SYS_ISO_CTRL_EXTEND write, which the RTL8852CE has.
+            Op::W32(0x0004, 0x0003_0000),
+            Op::W32(0x02F0, 0),
+            Op::W8(0x0002, 0),
+            Op::W32(0x0018, 0),
+            xtal(0x90, 0, 0x20),
+            Op::W32(0x0018, 0),
+            xtal(0x90, 0, 0x40),
+            // 558: APFM_OFFMAC (polled).
+            Op::W32(0x0004, 0x0003_0200),
+            // 565-566: PCIe: WLLPS_CTRL = SW_LPS_OPTION; no XTAL_OFF_A_DIE clear.
+            Op::W32(0x0090, 0x0001_A0B2),
+            // 570-571.
+            Op::W32(0x0010, 0x0400),
+            Op::W32(0x0200, 0x0006_0000),
+            // 573-574: PCIe: APFM_SWLPS.
+            Op::W32(0x0004, 0x0003_0400),
+            // mac.c:1580: MAC_AX_NOTIFY_PWR_MAJOR.
+            Op::W8(0x00AF, 0x80),
+        ];
+        assert_eq!(m.writes(), expected);
+    }
+
+    /// The RTL8852CE's path through the switch is the one its own tests pin.
+    #[test]
+    fn the_variant_switch_runs_the_rtl8852c_path_unchanged() {
+        let mut direct = settled();
+        let mut switched = settled();
+        power_on(&mut direct).unwrap();
+        power_on_variant(&mut switched, Variant::Rtl8852C, PowerInputs::default()).unwrap();
+        assert_eq!(direct.trace, switched.trace);
+        let mut direct = settled();
+        let mut switched = settled();
+        power_switch_off(&mut direct).unwrap();
+        power_switch_off_variant(&mut switched, Variant::Rtl8852C, PowerInputs::default()).unwrap();
+        assert_eq!(direct.trace, switched.trace);
+    }
+
+    #[test]
+    fn rtl8852b_power_on_waits_for_aon_off_pc_en() {
+        // AON_OFF_PC_EN never reads back: 1 ms interval, 20 ms timeout, after
+        // which the retry powers off and fails the same way.
+        let mut m = settled();
+        m.on_read(
+            0x0020,
+            Box::new(|m: &mut RegisterModel| m.get32(0x0020) & !(1 << 23)),
+        );
+        let error =
+            power_on_variant(&mut m, Variant::Rtl8852B, PowerInputs::default()).unwrap_err();
+        let timeout = AxError::Timeout {
+            register: 0x0020,
+            mask: 1 << 23,
+        };
+        assert_eq!(error.first, timeout);
+        assert_eq!(error.retry, timeout);
+        assert!(m.trace.contains(&Op::Delay(1000)));
     }
 }

@@ -30,7 +30,10 @@ pub(crate) unsafe fn initialize_amd_tables(
     let bytes = usize::try_from(region.bytes).map_err(|_| MemoryError::InvalidSize)?;
     let cpu = crate::layout::physical(region.physical);
     // SAFETY: the caller retains this reservation and all shared mappings.
-    unsafe { qualify_reserved_writeback(cpu, region.physical, bytes) }?;
+    if let Err(error) = unsafe { qualify_reserved_writeback(cpu, region.physical, bytes) } {
+        cache::explain(cpu, region.physical, bytes, SOURCE.table_offset());
+        return Err(error);
+    }
     // SAFETY: unused firmware-owned RAM; the AMD table heap is its only owner.
     unsafe {
         AMD_TABLE_HEAP.initialize(cpu as *mut u8, bytes);
@@ -126,7 +129,10 @@ pub(crate) unsafe fn initialize_low_dma(region: crate::handoff::Region) -> Resul
         .ok_or(MemoryError::InvalidSize)?;
     let cpu = crate::layout::physical(region.physical);
     // SAFETY: the caller retains this reservation and all shared mappings.
-    unsafe { qualify_reserved_writeback(cpu, region.physical, bytes) }?;
+    if let Err(error) = unsafe { qualify_reserved_writeback(cpu, region.physical, bytes) } {
+        cache::explain(cpu, region.physical, bytes, SOURCE.table_offset());
+        return Err(error);
+    }
     // SAFETY: unused firmware-owned RAM; the low DMA heap is its only owner.
     unsafe {
         LOW_DMA_HEAP.initialize(cpu as *mut u8, bytes);
@@ -208,13 +214,21 @@ static GPU_PAGES_HELD: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 /// The heap region's bytes, the share's among them.
 static HEAP_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Records the integrated GPU's share of the heap the loader planned, the
-/// bound on Linux's pages and whether the plan holds Linux to it, and the
-/// heap region's bytes. The Metal device of an integrated GPU budgets its
+/// Records the integrated GPU's bound on Linux's pages in the heap the
+/// loader planned (its share and the heap's slack), the bound on Linux's
+/// pages and whether the plan holds Linux to it, and the heap region's
+/// bytes; with a bound, Linux's pages leave the heap its spike room
+/// (`NativeMemory::keep_room`). The Metal device of an integrated GPU budgets its
 /// allocations by what Linux holds of that bound ([`share_state`]); a
 /// discrete GPU's never is (`share::budget`).
 pub(crate) fn set_gpu_share(share: u64, pages: u64, held: bool, heap: u64) {
     GPU_SHARE.store(share, core::sync::atomic::Ordering::Relaxed);
+    // An integrated GPU's bound and the heap are one pool: its pages take a
+    // new arena only while the heap keeps the spike room beside them.
+    SOURCE.keep_room(match share {
+        0 => 0,
+        _ => stela_boot_core::host_memory::SPIKE_RESERVE as usize,
+    });
     GPU_PAGES.store(pages, core::sync::atomic::Ordering::Relaxed);
     GPU_PAGES_HELD.store(held, core::sync::atomic::Ordering::Relaxed);
     HEAP_BYTES.store(heap, core::sync::atomic::Ordering::Relaxed);
@@ -248,10 +262,23 @@ fn share_state() -> Option<stela_drivers::gpu::metal::device::share::ShareState>
     if limit == 0 {
         return None;
     }
-    let state = stela_drivers::gpu::metal::device::share::ShareState {
-        held: held as u64 * PAGE as u64,
-        limit,
+    let held = held as u64 * PAGE as u64;
+    // With a bound that takes the heap's slack (`host_memory::page_bound`),
+    // the device sees only what Linux can still have: the free runs of its
+    // arenas and the heap's room past the spike room it keeps for the
+    // engine (`NativeMemory::keep_room`), so the Metal device refuses an
+    // allocation before Linux's page allocator does.
+    let limit = match GPU_SHARE.load(Ordering::Relaxed) {
+        0 => limit,
+        _ => {
+            let runs = SOURCE.run_usage();
+            let idle = runs.arena_bytes.saturating_sub(runs.used) as u64;
+            let room = (crate::ALLOCATOR.room() as u64)
+                .saturating_sub(stela_boot_core::host_memory::SPIKE_RESERVE);
+            limit.min(held.saturating_add(idle).saturating_add(room))
+        }
     };
+    let state = stela_drivers::gpu::metal::device::share::ShareState { held, limit };
     if GPU_SHARE.load(Ordering::Relaxed) == 0 && !SAID.swap(true, Ordering::Relaxed) {
         crate::output::arguments(format_args!(
             "GPU MEMORY an integrated GPU draws without a share of its own, as the plan gave the \

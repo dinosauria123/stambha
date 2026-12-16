@@ -90,11 +90,11 @@ fn a_record_round_trips_through_its_line() {
     }
     assert_eq!(
         panicked(Driver::OlyHal).line(),
-        "WIFI NATIVE RECORD panicked driver=AppleOLYHAL build=0.6.5\n"
+        "WIFI NATIVE RECORD panicked driver=AppleOLYHAL build=0.6.6\n"
     );
     assert_eq!(
         kept(Driver::BcmWlan).line(),
-        "WIFI NATIVE RECORD kept-off driver=AppleBCMWLAN build=0.6.5\n"
+        "WIFI NATIVE RECORD kept-off driver=AppleBCMWLAN build=0.6.6\n"
     );
 }
 
@@ -105,8 +105,8 @@ fn a_quoted_malformed_or_foreign_record_is_no_record_of_this_build() {
     assert_eq!(Record::parse(&format!("PREVIOUS BOOT {line}")), None);
     assert_eq!(Record::parse(&format!("GUEST| {line}")), None);
     for broken in [
-        "WIFI NATIVE RECORD crashed driver=AppleOLYHAL build=0.6.5",
-        "WIFI NATIVE RECORD panicked driver=AppleSomething build=0.6.5",
+        "WIFI NATIVE RECORD crashed driver=AppleOLYHAL build=0.6.6",
+        "WIFI NATIVE RECORD panicked driver=AppleSomething build=0.6.6",
         "WIFI NATIVE RECORD panicked driver=AppleOLYHAL",
         "WIFI NATIVE RECORD panicked",
     ] {

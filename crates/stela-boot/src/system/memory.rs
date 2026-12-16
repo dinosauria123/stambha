@@ -31,8 +31,9 @@ pub(super) struct EngineMemory {
     /// The heap bytes for compiled code beside the window
     /// (`host_memory::Sizes::kept`).
     pub kept_code: u64,
-    /// The integrated GPU's share of `heap` (`host_memory::Sizes::gpu`) when
-    /// it bounds Linux's pages, the most they hold at once; zero otherwise,
+    /// The integrated GPU's bound on Linux's pages in `heap`
+    /// (`host_memory::page_bound`: its share and the heap's slack past the
+    /// heap's floor), the most they hold at once; zero otherwise,
     /// as for a display's pages beside a discrete GPU, which only grow the
     /// heap.
     pub gpu: u64,
@@ -202,15 +203,18 @@ pub(super) fn reserve(
         },
     ));
     output::arguments(format_args!("HOST MEMORY gpu: {}\n", plan.describe(&sizes)));
-    if gpu.limits_pages() && sizes.gpu < stela_boot_core::host_memory::GPU_FLOOR {
+    // The carve-out past what the bounds were measured beside counts too.
+    let room = stela_boot_core::host_memory::gpu_room(&sizes, plan);
+    if gpu.limits_pages() && room < stela_boot_core::host_memory::GPU_FLOOR {
         output::arguments(format_args!(
-            "HOST MEMORY the integrated GPU gets {}M of this PC's RAM, under the {}M a macOS \
-             desktop needs beside the guest's floor: its allocations past it fail as a full \
-             GPU's do\n",
-            sizes.gpu >> 20,
+            "HOST MEMORY the integrated GPU gets {}M of this PC's RAM ({}M with its carve-out \
+             past 512M), under the {}M a macOS desktop needs beside the guest's floor: its \
+             allocations past it fail as a full GPU's do\n",
+            pages >> 20,
+            room >> 20,
             stela_boot_core::host_memory::GPU_FLOOR >> 20,
         ));
-        let tenths = sizes.gpu / 100_000_000;
+        let tenths = room / 100_000_000;
         crate::status::warning(&format!(
             "this PC's RAM leaves the graphics built into its processor {}.{} GB; some windows \
              may not draw",
@@ -286,7 +290,9 @@ pub(super) fn reserve(
     Ok(EngineMemory {
         heap,
         kept_code: sizes.kept,
-        gpu: if gpu.limits_pages() { sizes.gpu } else { 0 },
+        // The integrated GPU's bound: its share and the heap's slack, one
+        // pool (`host_memory::page_bound`).
+        gpu: if gpu.limits_pages() { pages } else { 0 },
         pages,
         pages_held: held.is_some(),
         native_resources,

@@ -339,6 +339,126 @@ pub fn mac_address(logical: &[u8]) -> [u8; 6] {
     mac
 }
 
+/// The RTL8852BE's `chip->phycap_addr` and `phycap_size` (`rtw8852b.c:1029-1030`).
+pub const PHYCAP_ADDR_8852B: u16 = 0x580;
+pub const PHYCAP_SIZE_8852B: usize = 128;
+/// `PWR_K_CHK_OFFSET` and `PWR_K_CHK_VALUE` (`rtw8852b_common.c:273-274`).
+const POWER_K_CHECK: usize = 0x5E9;
+const POWER_K_VALID: u8 = 0xAA;
+/// `tssi_trim_addr` (`rtw8852b_common.c:284`), each the first of
+/// `TSSI_TRIM_CH_GROUP_NUM` (8) addresses in decreasing order.
+const TSSI_TRIM_8852B: [usize; 2] = [0x5D6, 0x5AB];
+pub const TSSI_TRIM_GROUPS: usize = 8;
+/// `comp_addrs` (`rtw8852b_common.c:411-414`), per path, indexed by
+/// `enum rtw89_subband` up to `RTW89_CH_5G_BAND_4`; 0 is no cell.
+const GAIN_COMP_8852B: [[usize; 5]; 2] = [
+    [0x5BB, 0x5BA, 0, 0x5B9, 0x5B8],
+    [0x590, 0x58F, 0, 0x58E, 0x58D],
+];
+/// The RX gain offsets an RTL8852BE carries: `rx_gain_2g_cck`, `_2g_ofdm` and
+/// `_5g_{low,mid,high}` of `struct rtw8852bx_efuse` (`rtw8852b_common.h:36-92`),
+/// at the RTL8852CE's offsets; it has no 6 GHz entries.
+const RX_GAIN_OFFSETS_8852B: usize = 5;
+
+/// `rtw89_parse_phycap_map_ax` for the RTL8852BE: physical `0x580..0x600`.
+pub fn phycap_8852b<I: AxIo + ?Sized>(io: &mut I) -> Result<[u8; PHYCAP_SIZE_8852B], AxError> {
+    let mut window = [0u8; PHYCAP_SIZE_8852B];
+    read_physical(io, PHYCAP_ADDR_8852B, &mut window)?;
+    Ok(window)
+}
+
+/// What `__rtw8852bx_read_efuse` and `__rtw8852bx_read_phycap`
+/// (`rtw8852b_common.c:241-443`) leave beyond [`PhyEfuse`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhyEfuse8852b {
+    /// The RFE type, crystal cap and trims, at the RTL8852CE's addresses.
+    pub phy: PhyEfuse,
+    /// `efuse.power_k_valid`: phycap 0x5E9 reads 0xAA.
+    pub power_k_valid: bool,
+    /// `tssi.tssi_trim`, all zero when no cell is programmed.
+    pub tssi_trim: [[u8; TSSI_TRIM_GROUPS]; 2],
+    /// `efuse_gain.comp[path][subband]` and `comp_valid`.
+    pub gain_comp: [[i8; 5]; 2],
+    pub gain_comp_valid: bool,
+}
+
+fn window_byte(window: &[u8], at: usize) -> u8 {
+    window[at - usize::from(PHYCAP_ADDR_8852B)]
+}
+
+fn trim_8852b(window: &[u8], addrs: [usize; 2]) -> Option<[u8; 2]> {
+    let v = [window_byte(window, addrs[0]), window_byte(window, addrs[1])];
+    (v[0] != 0xFF || v[1] != 0xFF).then_some(v)
+}
+
+/// The RTL8852BE's [`phy_efuse`]: the same logical fields and trim cells,
+/// read through its larger phycap window, with the power calibration check,
+/// TSSI trims and gain compensation `__rtw8852bx_read_phycap` adds.
+pub fn phy_efuse_8852b(logical: &[u8], phycap: &[u8]) -> Result<PhyEfuse8852b, AxError> {
+    if logical.len() < LOGICAL_EFUSE_SIZE {
+        return Err(AxError::Efuse("logical map is shorter than 2048 bytes"));
+    }
+    if phycap.len() < PHYCAP_SIZE_8852B {
+        return Err(AxError::Efuse("phycap window is shorter than 128 bytes"));
+    }
+    let mut tssi_trim = [[0u8; TSSI_TRIM_GROUPS]; 2];
+    let mut programmed = false;
+    for (path, &first) in TSSI_TRIM_8852B.iter().enumerate() {
+        for (group, trim) in tssi_trim[path].iter_mut().enumerate() {
+            *trim = window_byte(phycap, first - group);
+            programmed |= *trim != 0xFF;
+        }
+    }
+    if !programmed {
+        tssi_trim = [[0; TSSI_TRIM_GROUPS]; 2];
+    }
+    let mut gain_comp = [[0i8; 5]; 2];
+    let mut gain_comp_valid = false;
+    for (path, addrs) in GAIN_COMP_8852B.iter().enumerate() {
+        for (subband, &at) in addrs.iter().enumerate() {
+            if at == 0 {
+                continue;
+            }
+            let data = window_byte(phycap, at);
+            gain_comp[path][subband] = ((data << 4) as i8) >> 4;
+            gain_comp_valid |= data != 0xFF;
+        }
+    }
+    Ok(PhyEfuse8852b {
+        phy: PhyEfuse {
+            rfe_type: logical[RFE_TYPE_OFFSET],
+            xtal_cap: logical[XTAL_K_OFFSET],
+            thermal_trim: trim_8852b(phycap, THERMAL_TRIM),
+            pa_bias_trim: trim_8852b(phycap, PA_BIAS_TRIM),
+        },
+        power_k_valid: window_byte(phycap, POWER_K_CHECK) == POWER_K_VALID,
+        tssi_trim,
+        gain_comp,
+        gain_comp_valid,
+    })
+}
+
+/// `rtw8852bx_efuse_parsing_gain_offset` (`rtw8852b_common.c:216-239`): the
+/// RTL8852CE's decoding of its first five bytes; the 6 GHz entries stay 0
+/// and do not count toward `offset_valid`.
+pub fn rx_gain_8852b(logical: &[u8]) -> RxGain {
+    let mut gain = RxGain {
+        valid: false,
+        offset: [[0; 13]; 2],
+    };
+    for (i, &at) in RX_GAIN_OFFSETS
+        .iter()
+        .take(RX_GAIN_OFFSETS_8852B)
+        .enumerate()
+    {
+        let data = logical.get(at).copied().unwrap_or(0xFF);
+        gain.offset[0][i] = (data as i8) >> 4;
+        gain.offset[1][i] = ((data << 4) as i8) >> 4;
+        gain.valid |= data != 0xFF;
+    }
+    gain
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -892,5 +1012,82 @@ mod budget_tests {
             .filter(|o| **o == Op::R32(R_AX_EFUSE_CTRL))
             .count();
         assert_eq!(polls, 999_002);
+    }
+
+    #[test]
+    fn rtl8852b_phycap_reads_its_window_and_cells() {
+        use alloc::vec;
+        let base = usize::from(PHYCAP_ADDR_8852B);
+        let mut window = [0xFFu8; PHYCAP_SIZE_8852B];
+        let mut logical = vec![0xFFu8; LOGICAL_EFUSE_SIZE];
+        logical[RFE_TYPE_OFFSET] = 1;
+        logical[XTAL_K_OFFSET] = 0x3C;
+        // Nothing programmed: no trims, no TSSI trim (zeroed), no gain comp.
+        let blank = phy_efuse_8852b(&logical, &window).unwrap();
+        assert_eq!(blank.phy.rfe_type, 1);
+        assert_eq!(blank.phy.xtal_cap, 0x3C);
+        assert_eq!(blank.phy.thermal_trim, None);
+        assert_eq!(blank.tssi_trim, [[0; 8]; 2]);
+        assert!(!blank.power_k_valid && !blank.gain_comp_valid);
+        // rtw8852b_common.c:273-278: 0x5E9 == 0xAA.
+        window[0x5E9 - base] = 0xAA;
+        // 284-292: path A 0x5D6 down to 0x5CF, path B 0x5AB down to 0x5A4.
+        window[0x5D6 - base] = 0x11;
+        window[0x5CF - base] = 0x18;
+        window[0x5A4 - base] = 0x28;
+        // 317, 365: thermal 0x5DF/0x5DC, PA bias 0x5DE/0x5DB.
+        window[0x5DF - base] = 0x12;
+        window[0x5DB - base] = 0x34;
+        // 411-428: path B's 5G band 4 at 0x58D, its low nibble signed.
+        window[0x58D - base] = 0xFE;
+        let e = phy_efuse_8852b(&logical, &window).unwrap();
+        assert!(e.power_k_valid);
+        assert_eq!(e.tssi_trim[0][0], 0x11);
+        assert_eq!(e.tssi_trim[0][7], 0x18);
+        assert_eq!(e.tssi_trim[1][7], 0x28);
+        assert_eq!(e.tssi_trim[1][0], 0xFF);
+        assert_eq!(e.phy.thermal_trim, Some([0x12, 0xFF]));
+        assert_eq!(e.phy.pa_bias_trim, Some([0xFF, 0x34]));
+        assert!(e.gain_comp_valid);
+        assert_eq!(e.gain_comp[1][4], -2);
+        // Path A unprogrammed: each 0xFF reads -1; subband 2 has no cell.
+        assert_eq!(e.gain_comp[0], [-1, -1, 0, -1, -1]);
+        assert!(phy_efuse_8852b(&logical, &window[..127]).is_err());
+    }
+
+    #[test]
+    fn rtl8852b_rx_gain_reads_five_bytes_and_no_6ghz() {
+        use alloc::vec;
+        let mut logical = vec![0xFFu8; LOGICAL_EFUSE_SIZE];
+        logical[0x3A8] = 0x12; // an RTL8852CE 6 GHz cell
+        assert!(!rx_gain_8852b(&logical).valid);
+        logical[0x2D6] = 0x1F; // 2G CCK: A = 1, B = -1
+        let gain = rx_gain_8852b(&logical);
+        assert!(gain.valid);
+        assert_eq!((gain.offset[0][0], gain.offset[1][0]), (1, -1));
+        assert_eq!(gain.offset[0][5..], [0; 8]);
+    }
+
+    #[test]
+    fn rtl8852b_phycap_dumps_0x580_to_0x600() {
+        use alloc::{boxed::Box, vec::Vec};
+        let mut m = RegisterModel::new();
+        m.on_read(
+            0x0030,
+            Box::new(|m: &mut RegisterModel| m.get32(0x0030) | 1 << 29),
+        );
+        let window = phycap_8852b(&mut m).unwrap();
+        assert_eq!(window.len(), 128);
+        // The first and last cells the DDV dump asks for.
+        let addrs: Vec<u32> = m
+            .writes()
+            .iter()
+            .filter_map(|op| match op {
+                Op::W32(0x0030, v) => Some((v >> 16) & 0x7FF),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(addrs.first(), Some(&0x580));
+        assert_eq!(addrs.last(), Some(&0x5FF));
     }
 }

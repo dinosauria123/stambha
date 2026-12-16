@@ -478,9 +478,12 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> ManagedLink<I, Q
                 Ok(_) => {}
                 // ieee80211_rx_handlers drops a frame it refuses (a replay,
                 // another key or BSS, a malformed or unexpected frame) and
-                // the link goes on; the frames before it were kept.
+                // the link goes on; the frames before it were kept. So does
+                // ieee80211_rx_h_decrypt with a frame no installed key fits:
+                // the AP's group traffic before message 3's GTK.
                 Err(PolicyError::Client(
                     error @ (Error::WrongProfile
+                    | Error::NoKey
                     | Error::Rx(_)
                     | Error::Frame(_)
                     | Error::Data(_)

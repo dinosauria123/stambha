@@ -19,6 +19,8 @@ use stela_drivers::platform::acpi::processor::{
 const MWAIT: u32 = 1 << 3;
 /// CPUID.06H:EAX[2], the always-running APIC timer.
 const ARAT: u32 = 1 << 2;
+/// CPUID.06H:EAX[7], hardware-controlled P-states (`X86_FEATURE_HWP`).
+const HWP: u32 = 1 << 7;
 /// CPUID.80000007H:EDX[8], the invariant TSC.
 const INVARIANT_TSC: u32 = 1 << 8;
 
@@ -90,7 +92,10 @@ fn doorbell_hint() -> Option<u32> {
 /// The processor capabilities to declare to the firmware, from the
 /// bootstrap processor's CPUID as Linux reads `cpu_data(0)`.
 pub(crate) fn capabilities() -> u32 {
-    processor::capabilities(__cpuid(1).ecx & MWAIT != 0)
+    processor::capabilities(
+        __cpuid(1).ecx & MWAIT != 0,
+        __cpuid(0).eax >= 6 && __cpuid(6).eax & HWP != 0,
+    )
 }
 
 /// Install the firmware's idle declaration, or report why idle halts.

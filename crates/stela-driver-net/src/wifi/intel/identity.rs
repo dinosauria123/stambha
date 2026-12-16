@@ -159,8 +159,8 @@ pub const fn cnvi_bring_up(device: u16) -> bool {
     matches!(device, 0x51f1)
 }
 
-/// `--intel-wifi-wide`: PR #48's bring-up on every CNVi function
-/// ([`wide_bring_up`]), not on the 51f1 alone. The boot sets it once from
+/// `--intel-wifi-wide`: PR #48's bring-up on every function that
+/// [`wide_bring_up`] names, not on the 51f1 alone. The boot sets it once from
 /// its options, before any device starts: on unless `--no-intel-wifi-wide`.
 pub static WIDE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -169,9 +169,9 @@ pub fn wide() -> bool {
     WIDE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether `--intel-wifi-wide` puts `id` on PR #48's bring-up: an admitted
-/// integrated (CNVi) function, as AX201 (Qu/QuZ), AX211 (So/Ma) and BE201
-/// (Bz). Each of that PR's steps is what the pinned Linux does for every
+/// Whether `--intel-wifi-wide` puts `id` on PR #48's bring-up: every
+/// admitted function but the discrete AX200, as AX201 (Qu/QuZ), AX210 (Ty),
+/// AX211 (So/Ma), BE200 (Gl) and BE201 (Bz). Each of that PR's steps is what the pinned Linux does for every
 /// gen2 family: `iwl_pcie_gen2_apm_init` and `iwl_pcie_prepare_card_hw` set
 /// their bits with `iwl_set_bit`, never read back; both iwlmvm's and
 /// iwlmld's `link_changed` send the beacon interval, leave the HE
@@ -180,17 +180,21 @@ pub fn wide() -> bool {
 /// (`mvm/mac80211.c`, `mld/mcc.c`); and `iwl_pcie_txq_alloc_response`
 /// never reads the queue reply's flags. Qu and So firmware advertise the
 /// MLD API (capability 110) that the station path takes, as Bz's does.
-/// The discrete AX200, AX210 and BE200 keep their path.
+/// The discrete AX200 keeps its path, which is whole. The discrete AX210 and
+/// BE200 had none: only AX200's family and this bring-up go past the setup
+/// stage (`begin_ax200_setup`), so every one of them ended with
+/// `Refused("setup")` and no scan of it ever completed (0.6.5, 8086:2725).
 pub const fn wide_bring_up(id: u16) -> bool {
     match device(id) {
-        Some((_, platform)) => platform.integrated,
+        Some((Family::Ax200, platform)) => platform.integrated,
+        Some(_) => true,
         None => false,
     }
 }
 
 /// Whether `id` takes PR #48's bring-up: the 51f1 always
-/// ([`cnvi_bring_up`]), and every CNVi function with `wide`
-/// ([`wide_bring_up`]).
+/// ([`cnvi_bring_up`]), and every function [`wide_bring_up`] names with
+/// `wide`.
 pub const fn bring_up(id: u16, wide: bool) -> bool {
     cnvi_bring_up(id) || (wide && wide_bring_up(id))
 }
@@ -205,8 +209,12 @@ pub const fn wide_note(id: u16, wide: bool) -> Option<&'static str> {
     Some(match device(id) {
         None => return None,
         Some(_) if cnvi_bring_up(id) => "already on PR #48's bring-up without the option",
-        Some((_, platform)) if !platform.integrated => {
-            "not taken: a discrete card keeps the path it had"
+        Some((Family::Ax200, platform)) if !platform.integrated => {
+            "not taken: the discrete AX200 keeps the path it had"
+        }
+        Some((Family::Ax210, platform)) if !platform.integrated => {
+            "Ty (discrete AX210): the whole PR #48 path, setup past AX200's included; \
+             untested on this card"
         }
         Some((Family::Ax200, _)) => {
             "Qu/QuZ (AX201 class, iwlmvm firmware with the MLD API): APM bits set unread, \
@@ -219,7 +227,7 @@ pub const fn wide_note(id: u16, wide: bool) -> Option<&'static str> {
              as the 51f1 takes it"
         }
         Some(_) => {
-            "Bz/Sc (BE201 class, iwlmld firmware): the whole PR #48 path, setup past \
+            "Bz/Gl/Sc (BE200 and BE201 class, iwlmld firmware): the whole PR #48 path, setup past \
              AX200's included; untested on this family"
         }
     })
@@ -1314,11 +1322,12 @@ mod tests {
         }
     }
 
-    /// `--intel-wifi-wide` puts every CNVi function on PR #48's bring-up,
-    /// AX201 and BE201 among them, and leaves the discrete AX200, AX210 and
-    /// BE200 as they were; without it only the 51f1 takes that bring-up.
+    /// `--intel-wifi-wide` puts every function on PR #48's bring-up but the
+    /// discrete AX200, whose own path is whole: the discrete AX210 and BE200
+    /// end at `Refused("setup")` without it. Without the option only the
+    /// 51f1 takes that bring-up.
     #[test]
-    fn intel_wifi_wide_takes_the_cnvi_functions_alone() {
+    fn intel_wifi_wide_takes_every_function_but_the_discrete_ax200() {
         let fm = RF_FM << 12 | STEP_C << 8;
         let be201 = Observed {
             radio_id: fm,
@@ -1342,8 +1351,8 @@ mod tests {
             (integrated(0x7a70, 0x370, RF_GF, 0x0090), false, true),
             (be201, false, true),
             (observed(AX200), false, false),
-            (observed(AX210), false, false),
-            (be200, false, false),
+            (observed(AX210), false, true),
+            (be200, false, true),
         ] {
             let profile = Profile::select(observed).unwrap();
             assert_eq!(profile.cnvi_bring_up(), default, "{observed:?}");
@@ -1358,13 +1367,13 @@ mod tests {
         for device in [
             0x02f0, 0x06f0, 0x34f0, 0x3df0, 0x4df0, 0x43f0, 0xa0f0, 0x7af0, 0x7f70, 0x51f0, 0x54f0,
             0x7a70, 0x2729, 0x7e40, BZ_LISTED, 0x7740, 0x4d40, 0xe440, 0xe340, 0xd340, 0x6e70,
-            0xd240,
+            0xd240, AX210, BE200,
         ] {
             assert!(wide_bring_up(device), "{device:#x}");
             assert!(!bring_up(device, false), "{device:#x}");
             assert!(bring_up(device, true), "{device:#x}");
         }
-        for device in [AX200, AX210, BE200, 0x24fd, 0x2720] {
+        for device in [AX200, 0x24fd, 0x2720] {
             assert!(!wide_bring_up(device), "{device:#x}");
             assert!(!bring_up(device, true), "{device:#x}");
         }
@@ -1380,14 +1389,14 @@ mod tests {
         let note = |device| wide_note(device, true).unwrap();
         assert!(note(0x43f0).starts_with("Qu/QuZ (AX201 class"));
         assert!(note(0x51f0).starts_with("So/Ma (AX211 class"));
-        assert!(note(BZ_LISTED).starts_with("Bz/Sc (BE201 class"));
+        assert!(note(BZ_LISTED).starts_with("Bz/Gl/Sc (BE200 and BE201 class"));
+        assert!(note(BE200).starts_with("Bz/Gl/Sc (BE200 and BE201 class"));
+        assert!(note(AX210).starts_with("Ty (discrete AX210)"));
         assert_eq!(
             note(0x51f1),
             "already on PR #48's bring-up without the option"
         );
-        for device in [AX200, AX210, BE200] {
-            assert!(note(device).starts_with("not taken"), "{device:#x}");
-        }
+        assert!(note(AX200).starts_with("not taken"));
         assert_eq!(wide_note(0x24fd, true), None);
     }
 }

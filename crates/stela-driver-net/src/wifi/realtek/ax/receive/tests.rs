@@ -1495,3 +1495,156 @@ fn station_frames_carry_what_the_pn_check_reads() {
         (true, false, false)
     );
 }
+
+/// A beacon (`fc0` 0x80) or probe response (0x50): the 24-byte header, the
+/// 12-byte fixed body, `ies`, then the FCS.
+fn with_ies(fc0: u8, ies: &[u8]) -> Vec<u8> {
+    let mut b = frame(fc0, 1);
+    b.truncate(36);
+    b.extend_from_slice(ies);
+    b.extend_from_slice(&FCS);
+    b
+}
+
+/// An HT Operation element (22 bytes of data) with primary channel `ch`.
+fn ht_operation(ch: u8) -> Vec<u8> {
+    let mut e = vec![61, 22, ch];
+    e.resize(24, 0);
+    e
+}
+
+#[test]
+fn rtl8852b_scan_frames_take_their_element_channel_last() {
+    let g5_100 = Tag {
+        band: HwBand::G5,
+        channel: 100,
+    };
+    let mut rx = Receiver::new_variant(G2_1, Variant::Rtl8852B);
+    // SSID, then DS Parameter Set channel 11; the IE01 index (100 on 5 GHz)
+    // is overridden, as the element channel is applied last.
+    let ds = with_ies(0x80, &[0, 2, b'a', b'b', 3, 1, 11]);
+    // No DS Parameter Set: the HT Operation's primary channel 36.
+    let ht = with_ies(0x50, &[&[0u8, 0][..], &ht_operation(36)].concat());
+    // Neither, or a DS element of the wrong length: the tag stands.
+    let none = with_ies(0x80, &[0, 1, b'x', 3, 2, 6, 0]);
+    let seen = feed(
+        &mut rx,
+        &[
+            rx_buffer(&mgnt(1), &ds),
+            rx_buffer(&mgnt(1), &ht),
+            rx_buffer(&mgnt(1), &none),
+            rx_buffer(&stat(1), &phy_status(0x70, 0x60, 0x30)),
+        ],
+    );
+    let tags: Vec<Tag> = frames(&seen).iter().map(|f| f.tag).collect();
+    assert_eq!(
+        tags,
+        [
+            Tag {
+                band: HwBand::G2,
+                channel: 11
+            },
+            Tag {
+                band: HwBand::G5,
+                channel: 36
+            },
+            g5_100,
+        ]
+    );
+    // Delivered at once (a short descriptor) and flushed frames take it too.
+    let short = Desc {
+        long: false,
+        ..mgnt(2)
+    };
+    let seen = feed(&mut rx, &[rx_buffer(&short, &ds), rx_buffer(&mgnt(2), &ht)]);
+    assert_eq!(frames(&seen)[0].tag.channel, 11);
+    let mut flushed = Vec::new();
+    rx.flush(&mut |e| {
+        if let Event::Frame(f) = e {
+            flushed.push(f.tag);
+        }
+    });
+    assert_eq!(flushed[0].channel, 36);
+    // A station keeps the tuned channel.
+    rx.set_mode(Mode::Station);
+    let seen = feed(&mut rx, &[rx_buffer(&short, &ds)]);
+    assert_eq!(frames(&seen)[0].tag, G2_1);
+}
+
+#[test]
+fn rtl8852b_element_walk_stops_at_a_truncated_element() {
+    // An element whose length runs past the frame (FCS included) ends the
+    // walk before the DS Parameter Set.
+    let mut b = frame(0x80, 1);
+    b.truncate(36);
+    b.extend_from_slice(&[3, 1, 9]);
+    b.extend_from_slice(&FCS);
+    assert_eq!(
+        ie_channel(&b),
+        Some(Tag {
+            band: HwBand::G2,
+            channel: 9
+        })
+    );
+    let mut cut = frame(0x80, 1);
+    cut.truncate(36);
+    cut.extend_from_slice(&[221, 9, 0, 0, 3, 1, 9]);
+    assert_eq!(ie_channel(&cut), None);
+    // Nothing past the fixed body; another subtype.
+    let mut bare = frame(0x80, 1);
+    bare.truncate(36);
+    assert_eq!(ie_channel(&bare), None);
+    assert_eq!(ie_channel(&with_ies(0x40, &[3, 1, 9])), None);
+    for n in 0..b.len() {
+        let _ = ie_channel(&b[..n]);
+    }
+}
+
+#[test]
+fn rtl8852b_scan_band_comes_from_the_channel() {
+    let mut rx = Receiver::new_variant(G2_1, Variant::Rtl8852B);
+    feed(&mut rx, &[scanofld(c2h::SCAN_ENTER_CH, 0, 36)]);
+    assert_eq!(
+        rx.tag(),
+        Tag {
+            band: HwBand::G5,
+            channel: 36
+        }
+    );
+    feed(&mut rx, &[scanofld(c2h::SCAN_ENTER_CH, 2, 6)]);
+    assert_eq!(
+        rx.tag(),
+        Tag {
+            band: HwBand::G2,
+            channel: 6
+        }
+    );
+    feed(&mut rx, &[scanofld(c2h::SCAN_ENTER_CH, 1, 14)]);
+    assert_eq!(rx.tag().band, HwBand::G2);
+}
+
+/// The RTL8852CE's receiver gives the same events and counts through the
+/// variant, element channels and band included.
+#[test]
+fn rtl8852c_receiver_is_unchanged_through_the_variant() {
+    let ds = with_ies(0x80, &[3, 1, 11]);
+    let buffers = [
+        rx_buffer(&mgnt(1), &ds),
+        rx_buffer(&mgnt(1), &beacon(2)),
+        scanofld(c2h::SCAN_ENTER_CH, 2, 37),
+        rx_buffer(&stat(1), &phy_status(0x70, 0x60, 0x30)),
+        rx_buffer(&mgnt(2), &with_ies(0x50, &ht_operation(36))),
+        rx_buffer(&Desc { bw: 7, ..mgnt(3) }, &ds),
+        rx_buffer(&stat(3), &phy_status(0x10, 0x20, 1)),
+        rx_buffer(&mgnt(4), &frame(0x40, 3)),
+    ];
+    let mut a = Receiver::new(G2_1);
+    let mut b = Receiver::new_variant(G2_1, Variant::Rtl8852C);
+    let seen_a = feed(&mut a, &buffers);
+    let seen_b = feed(&mut b, &buffers);
+    assert_eq!(seen_a, seen_b);
+    assert_eq!(a.counts, b.counts);
+    assert_eq!((a.tag(), a.pending()), (b.tag(), b.pending()));
+    // And element channels are never applied.
+    assert!(frames(&seen_a).iter().all(|f| f.tag.channel != 11));
+}

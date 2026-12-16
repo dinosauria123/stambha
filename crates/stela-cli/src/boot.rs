@@ -554,19 +554,33 @@ pub(crate) fn restore_inputs_in<R: std::io::Read + std::io::Seek>(
     let profile = components::Profile::of(model)?;
     let manifest = restore::archive::build_manifest(archive)?;
     let report = restore::manifest::inspect(&manifest, None)?;
-    let identity = components::identity(&report, &profile, Purpose::Erase)?;
-    Ok(members::names(
-        &mut |name| Ok(archive.index_for_name(name).is_some()),
-        &members::Choice {
-            report: &report,
-            profile: &profile,
-            identity,
-            roles: &RESTORE,
-            cryptex_trust_caches: false,
-        },
-    )?
-    .into_iter()
-    .collect())
+    // The erase restore's members and the update restore's, which differ in
+    // their ramdisk and its trust cache.
+    let mut names: Vec<String> = Vec::new();
+    for purpose in [Purpose::Erase, Purpose::Update] {
+        let Ok(identity) = components::identity(&report, &profile, purpose) else {
+            continue;
+        };
+        for name in members::names(
+            &mut |name| Ok(archive.index_for_name(name).is_some()),
+            &members::Choice {
+                report: &report,
+                profile: &profile,
+                identity,
+                roles: &RESTORE,
+                cryptex_trust_caches: false,
+            },
+        )? {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    anyhow::ensure!(
+        !names.is_empty(),
+        "the image has no restore identity for {model}"
+    );
+    Ok(names)
 }
 
 impl BootCommand {
@@ -1110,6 +1124,7 @@ impl Prepare {
             sep_firmware: sep.as_ref().map(input),
             boot_manifest: boot_manifest.as_ref().map(input),
             cryptex1_manifest: cryptex1_manifest.as_ref().map(input),
+            sfr_manifest: None,
             extra_trust_caches: cryptex_trust_caches
                 .iter()
                 .chain(&kext_code)

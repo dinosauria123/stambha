@@ -657,3 +657,304 @@ fn ctrl_btg_bt_rx_2g_is_cfg_txrx_paths_block() {
         .collect();
     assert_eq!(m.trace, want);
 }
+
+// The RTL8852BE's chip ops.
+
+#[test]
+fn rtl8852b_stat_init_reads_both_thermals_without_trim() {
+    let mut m = rf_model(0x3C, 0x7E);
+    assert_eq!(stat_init_8852b(&mut m), Ok([0x1E, 0x3F]));
+    let mut want = thermal_ops(0);
+    want.extend(thermal_ops(1));
+    assert_eq!(m.rf_ops(), want);
+}
+
+#[test]
+fn rtl8852b_bb_sethw_matches_linux_sequence() {
+    let mut m = RegisterModel::new();
+    m.set32(0x10D7C, 0xFFFF_FFFF);
+    m.set32(0x12D7C, 0x0000_0002);
+    // R_P0_RPL1 [7:0] = -16, R_P1_RPL1 [7:0] = 5.
+    m.set32(0x149B0, 0x0808_06F0);
+    m.set32(0x14A00, 0xFFFF_FF05);
+    assert_eq!(bb_sethw_8852b(&mut m), Ok([-16, 5]));
+    let mut want = Vec::new();
+    want.extend(rmw(0x10D7C, 0xFFFF_FFFD));
+    want.extend(rmw(0x12D7C, 0));
+    for addr in (0xD36C..=0xD568).step_by(4) {
+        want.push(Op::W32(addr, 0));
+    }
+    want.extend([Op::R32(0x149B0), Op::R32(0x14A00)]);
+    assert_eq!(m.trace, want);
+}
+
+#[test]
+fn rtl8852b_dig_init_matches_linux_sequence() {
+    // Cut B: support_cckpd.
+    let mut m = RegisterModel::new();
+    m.set32(0x14860, 0xFFFF_FFFF);
+    dig_init_8852b(&mut m, 1).unwrap();
+    let mut want = Vec::new();
+    want.extend(rmw(0x14860, 0xFFFF_F83F));
+    want.extend(rmw(0x14860, 0xBFFF_F83F));
+    want.extend(rmw(0x14B74, 0));
+    want.extend(rmw(0x14B64, 0x8000_0000));
+    for reg in [0x146E8, 0x146EC, 0x147A8, 0x147AC] {
+        want.extend(rmw(reg, 0));
+    }
+    assert_eq!(m.trace, want);
+    // Cut A: no CCK PD.
+    let mut m = RegisterModel::new();
+    dig_init_8852b(&mut m, 0).unwrap();
+    assert!(
+        !m.trace
+            .iter()
+            .any(|op| matches!(op, Op::R32(0x14B74 | 0x14B64)))
+    );
+    assert_eq!(m.trace.len(), 12);
+}
+
+#[test]
+fn rtl8852b_cfo_init_uses_the_hardware_cfo_compensation() {
+    let mut m = xtal_model(|_, stored| stored);
+    m.set32(0xD248, 0x0776_3333);
+    assert_eq!(cfo_init_8852b(&mut m, 0xAF), Ok((0x2F, 0x2F)));
+    let writes: Vec<Op> = m
+        .trace
+        .iter()
+        .copied()
+        .filter(|o| matches!(o, Op::W32(..)))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            Op::W32(0x0270, 0x80FF_2F05),
+            Op::W32(0x0270, 0x80FF_2F04),
+            Op::W32(0x0270, 0x8100_0005),
+            Op::W32(0x0270, 0x8100_0004),
+            Op::W32(0x14494, 0x2000_0000),
+            Op::W32(0x14490, 0x0800_0000),
+            Op::W32(0xD248, 0x0776_3336),
+        ]
+    );
+    let tail = &m.trace[m.trace.len() - 6..];
+    let mut want = Vec::new();
+    want.extend(rmw(0x14494, 0x2000_0000));
+    want.extend(rmw(0x14490, 0x0800_0000));
+    want.extend(rmw(0xD248, 0x0776_3336));
+    assert_eq!(tail, want.as_slice());
+}
+
+#[test]
+fn rtl8852b_power_trim_keeps_four_bits_of_the_thermal_trim() {
+    // 0x1C: [4:1] = 0xE, sign clear; the RTL8852C's setting keeps 0x6.
+    let mut m = rf_model(0, 0);
+    power_trim_8852b(&mut m, &phy_efuse(Some([0x1C, 0x15]), Some([0x5A, 0xFF]))).unwrap();
+    assert_eq!(
+        m.rf_ops(),
+        [
+            Op::RfW(0, 0x43, 0xF_0000, 0xE_0000),
+            // 0x15: sign b3 over [4:1] = 0xA.
+            Op::RfW(1, 0x43, 0xF_0000, 0xA_0000),
+            Op::RfW(0, 0x60, 0xF000, 0xA000),
+            Op::RfW(0, 0x60, 0xF_0000, 0x5_0000),
+            Op::RfW(1, 0x60, 0xF000, 0xF000),
+            Op::RfW(1, 0x60, 0xF_0000, 0xF_0000),
+        ]
+    );
+    assert_eq!(thm_setting_8852b(0xFF), 0xF);
+    assert_eq!(thm_setting(0x1C), 0x6);
+    let mut m = rf_model(0, 0);
+    power_trim_8852b(&mut m, &phy_efuse(None, None)).unwrap();
+    assert!(m.rf_ops().is_empty());
+}
+
+#[test]
+fn rtl8852b_ctrl_btg_bt_rx_matches_linux() {
+    use crate::wifi::realtek::ax::tests::model::Expect;
+    for en in [true, false] {
+        let mut m = RegisterModel::new();
+        ctrl_btg_bt_rx_8852b(&mut m, en).unwrap();
+        let on = u32::from(en);
+        let mut want = Expect::new();
+        want.bb(0x4738, 1 << 19, on);
+        want.bb(0x4738, 1 << 22, 0);
+        want.bb(0x476C, 0xFF00_0000, if en { 0x20 } else { 0x1A });
+        want.bb(0x4778, 0xFF, if en { 0x30 } else { 0x2A });
+        want.bb(0x4AA4, 1 << 19, on);
+        want.bb(0x4AA4, 1 << 22, on);
+        want.bb(0x0980, 0x1E_0000, if en { 0 } else { 0xC });
+        want.bb(0x49C4, 1 << 14, on);
+        want.bb(0x49C0, 0x03C0_0000, if en { 2 } else { 0 });
+        want.bb(0x4420, 1 << 31, 1);
+        want.bb(0x0C6C, 1 << 21, on);
+        assert_eq!(m.trace, want.ops, "en {en}");
+    }
+}
+
+/// Path A offsets: CCK -1, OFDM 2; path B: OFDM -3 (`offset[path][i]`).
+fn rx_gain() -> RxGain {
+    let mut offset = [[0i8; 13]; 2];
+    offset[0][0] = -1;
+    offset[0][1] = 2;
+    offset[1][1] = -3;
+    RxGain {
+        valid: true,
+        offset,
+    }
+}
+
+#[test]
+fn rtl8852b_cfg_txrx_path_matches_linux_sequence() {
+    use crate::wifi::realtek::ax::tests::model::Expect;
+    let gain_rx = rx_gain();
+    let mut comp = [[0i8; 5]; 2];
+    comp[0][0] = 3;
+    comp[1][0] = -8;
+    let gain = GainOffset8852b {
+        rx_gain: &gain_rx,
+        gain_comp: Some(comp),
+        bases: [-16, 5],
+    };
+    let mut m = RegisterModel::new();
+    cfg_txrx_path_8852b(&mut m, &gain).unwrap();
+    let mut want = Expect::new();
+    // __rtw8852bx_bb_ctrl_rx_path(RF_AB).
+    want.bb(0x49C4, 0xF, 3);
+    want.bb(0x49C0, 0x3_C000, 3);
+    want.bb(0x49C0, 0x3C_0000, 3);
+    want.bb(0x0D18, 0x300, 1);
+    want.bb(0x0D18, 0x60_0000, 1);
+    want.bb(0x0D80, 0x3FC0, 4);
+    want.bb(0x0D80, 0x1_C000, 1);
+    want.bb(0x0D80, 0x380_0000, 1);
+    // rtw8852bx_set_gain_offset(RTW89_CH_2G): comp << 2 into byte 0.
+    want.bb(0x4ACC, 0xFF, 12);
+    want.bb(0x4AD8, 0xFF, (-32i32) as u32);
+    // -((offset_a << 2) + (offset_base >> 2)): offset_a = -2, base -16.
+    want.bb(0x4694, 0xFF_0000, 12);
+    // offset_b = 3: -(12 - 4) = -8.
+    want.bb(0x4778, 0xFF_0000, (-8i32) as u32);
+    // (offset_ofdm << 4) + offset_base = -32 - 16; + rssi_base = -32 + 5.
+    want.bb(0x49B0, 0xFF, (-48i32) as u32);
+    want.bb(0x4A00, 0xFF, (-27i32) as u32);
+    // (offset_cck << 3) + (offset_base >> 1) = 8 - 8.
+    want.bb(0x23AC, 0x7F, 0);
+    // rtw8852bx_ctrl_btg_bt_rx(true).
+    want.bb(0x4738, 1 << 19, 1);
+    want.bb(0x4738, 1 << 22, 0);
+    want.bb(0x476C, 0xFF00_0000, 0x20);
+    want.bb(0x4778, 0xFF, 0x30);
+    want.bb(0x4AA4, 1 << 19, 1);
+    want.bb(0x4AA4, 1 << 22, 1);
+    want.bb(0x0980, 0x1E_0000, 0);
+    want.bb(0x49C4, 1 << 14, 1);
+    want.bb(0x49C0, 0x03C0_0000, 2);
+    want.bb(0x4420, 1 << 31, 1);
+    want.bb(0x0C6C, 1 << 21, 1);
+    // Path B's TX power reset only.
+    want.bb(0x78DC, 0xC000_0000, 1);
+    want.bb(0x78DC, 0xC000_0000, 3);
+    // rtw8852bx_bb_ctrl_rf_mode_rx_path(RF_AB).
+    want.bb(0x12AC, 0xFFFF_FFF0, 0x123_3312);
+    want.bb(0x12B0, 0xFFF, 0x333);
+    want.bb(0x32AC, 0xFFFF_FFF0, 0x123_3312);
+    want.bb(0x32B0, 0xFFF, 0x333);
+    // rx_nss 2.
+    want.bb(0x0D18, 0x300, 1);
+    want.bb(0x0D18, 0x60_0000, 1);
+    want.bb(0x0D80, 0x1_C000, 1);
+    want.bb(0x0D80, 0x380_0000, 1);
+    want.bb(0x09A4, 0x1C, 0);
+    assert_eq!(m.trace, want.ops);
+}
+
+#[test]
+fn rtl8852b_gain_offset_skips_what_the_efuse_does_not_carry() {
+    // Neither valid: no gain offset write at all.
+    let invalid = RxGain {
+        valid: false,
+        offset: [[0; 13]; 2],
+    };
+    let gain = GainOffset8852b {
+        rx_gain: &invalid,
+        gain_comp: None,
+        bases: [0, 0],
+    };
+    let mut m = RegisterModel::new();
+    set_gain_offset_8852b(&mut m, &gain).unwrap();
+    assert!(m.trace.is_empty());
+    // Large offsets are cut: OFDM -8 on path A gives 16 * 8 + 127 > 127,
+    // and the CCK offset is cut to 63.
+    let mut big = rx_gain();
+    big.offset[0][0] = -8;
+    big.offset[0][1] = -8;
+    let gain = GainOffset8852b {
+        rx_gain: &big,
+        gain_comp: None,
+        bases: [127, -128],
+    };
+    let mut m = RegisterModel::new();
+    set_gain_offset_8852b(&mut m, &gain).unwrap();
+    assert_eq!(m.get32(0x149B0), 0x7F);
+    assert_eq!(m.get32(0x14A00), 0x00);
+    assert_eq!(m.get32(0x123AC), 0x3F);
+}
+
+#[test]
+fn rtl8852b_dig_pauses_in_its_own_register() {
+    use crate::wifi::realtek::ax::tests::model::{Op, RegisterModel};
+    use crate::wifi::realtek::ax::variant::Variant;
+    let mut io = RegisterModel::new();
+    io.set32(0x14860, 0xFFFF_FFFF);
+    let mut dig = Dig::default();
+    dig.suspend_variant(&mut io, Variant::Rtl8852B).unwrap();
+    assert!(dig.paused());
+    // Already paused: nothing.
+    dig.suspend_variant(&mut io, Variant::Rtl8852B).unwrap();
+    dig.resume_variant(&mut io, true, Variant::Rtl8852B)
+        .unwrap();
+    assert!(!dig.paused());
+    dig.resume_variant(&mut io, true, Variant::Rtl8852B)
+        .unwrap();
+    // R_SEG0R_PD_V1: the lower bound [10:6], then spatial reuse b30.
+    assert_eq!(
+        io.trace,
+        [
+            Op::R32(0x14860),
+            Op::W32(0x14860, 0xFFFF_F83F),
+            Op::R32(0x14860),
+            Op::W32(0x14860, 0xBFFF_F83F),
+            Op::R32(0x14860),
+            Op::W32(0x14860, 0xBFFF_F83F),
+            Op::R32(0x14860),
+            Op::W32(0x14860, 0xFFFF_F83F),
+        ]
+    );
+}
+
+#[test]
+fn rtl8852c_dig_is_unchanged_through_the_variant() {
+    use crate::wifi::realtek::ax::tests::model::RegisterModel;
+    use crate::wifi::realtek::ax::variant::Variant;
+    let mut traces = alloc::vec::Vec::new();
+    for through in [false, true] {
+        let mut io = RegisterModel::new();
+        io.set32(0x1481C, 0xFFFF_FFFF);
+        let mut dig = Dig::default();
+        for linked in [false, true] {
+            if through {
+                dig.suspend_variant(&mut io, Variant::Rtl8852C).unwrap();
+                dig.suspend_variant(&mut io, Variant::Rtl8852C).unwrap();
+                dig.resume_variant(&mut io, linked, Variant::Rtl8852C)
+                    .unwrap();
+            } else {
+                dig.suspend(&mut io).unwrap();
+                dig.suspend(&mut io).unwrap();
+                dig.resume(&mut io, linked).unwrap();
+            }
+        }
+        traces.push((io.trace.clone(), dig));
+    }
+    assert_eq!(traces[0], traces[1]);
+}

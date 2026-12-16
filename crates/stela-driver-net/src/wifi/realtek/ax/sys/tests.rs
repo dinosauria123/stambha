@@ -168,3 +168,77 @@ fn new_errors_display() {
         "firmware refused H2C class 1 func 0x10 seq 7 (raw return 0x03)"
     );
 }
+
+/// Every XTAL SI command completes at once, and a read returns 0xFF.
+fn xtal_ready() -> RegisterModel {
+    let mut m = RegisterModel::new();
+    m.on_read(
+        0x0270,
+        Box::new(|m: &mut RegisterModel| (m.get32(0x0270) & 0x7FFF_00FF) | 0xFF << 8),
+    );
+    m
+}
+
+#[test]
+fn rtl8852b_enable_bb_rf_matches_linux_sequence() {
+    let mut m = xtal_ready();
+    enable_bb_rf_variant(&mut m, Variant::Rtl8852B).unwrap();
+    let xtal =
+        |offset: u32, value: u32| Op::W32(0x0270, 1 << 31 | 0xFF << 16 | value << 8 | offset);
+    assert_eq!(
+        m.writes(),
+        [
+            // rtw8852b_common.c:2004-2009.
+            Op::W8(0x0002, 0x03),
+            Op::W32(0x0200, 0x0002_0000),
+            Op::W32(0x02F0, 1 << 17),
+            Op::W32(0x02F0, 0),
+            Op::W32(0x02F0, 1 << 17),
+            // 2018-2026: WL_RFC_S0 and S1 = 0xC7; no RTL8852C XTAL0/3 or
+            // ANAPAR words and no LDO voltage select.
+            xtal(0x80, 0xC7),
+            xtal(0x81, 0xC7),
+            // 2028: PHYREG_SET = XYN_CYCLE.
+            Op::W8(0x8040, 0x0E),
+        ]
+    );
+}
+
+#[test]
+fn rtl8852b_disable_bb_rf_turns_both_front_ends_off() {
+    let mut m = xtal_ready();
+    disable_bb_rf_variant(&mut m, Variant::Rtl8852B).unwrap();
+    let writes = m.writes();
+    // 2039-2041 as the RTL8852C's, then each RFC read (mode 1) and written
+    // back without RF00S_EN/RF10S_EN: 0xFF & !0x07 = 0xF8.
+    assert_eq!(writes[..2], [Op::W32(0x02F0, 0), Op::W8(0x0002, 0)]);
+    assert_eq!(
+        writes[2..],
+        [
+            Op::W32(0x0270, 0x8100_0080),
+            Op::W32(0x0270, 1 << 31 | 0xFF << 16 | 0xF8 << 8 | 0x80),
+            Op::W32(0x0270, 0x8100_0081),
+            Op::W32(0x0270, 1 << 31 | 0xFF << 16 | 0xF8 << 8 | 0x81),
+        ]
+    );
+}
+
+#[test]
+fn rtl8852b_sys_init_drops_axi_dma_and_sets_ocp_l1() {
+    let mut m = RegisterModel::new();
+    sys_init_variant(&mut m, Variant::Rtl8852B).unwrap();
+    let writes = m.writes();
+    assert_eq!(writes[0], Op::W32(0x8400, 0xFB7D_0000));
+    assert_eq!(writes.last(), Some(&Op::W32(0x0200, 0xE000)));
+    // The switch gives the RTL8852CE its own sequence.
+    let mut a = RegisterModel::new();
+    let mut b = RegisterModel::new();
+    sys_init(&mut a).unwrap();
+    sys_init_variant(&mut b, Variant::Rtl8852C).unwrap();
+    assert_eq!(a.trace, b.trace);
+    let mut a = xtal_ready();
+    let mut b = xtal_ready();
+    reset_bb_rf(&mut a).unwrap();
+    reset_bb_rf_variant(&mut b, Variant::Rtl8852C).unwrap();
+    assert_eq!(a.trace, b.trace);
+}

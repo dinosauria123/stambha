@@ -13,7 +13,8 @@
 //! no calibration; the bring-up runs its enable and system init after the
 //! efuse step, and the reset after OFLD_CFG (`phy::init_radio`).
 use super::io::{AxError, AxIo, clear8, clear32, field32, set8, set32};
-use super::power::xtal_si_write;
+use super::power::{xtal_si_read, xtal_si_write};
+use super::variant::Variant;
 
 // reg.h (pinned rtw89).
 const R_AX_SYS_FUNC_EN: u32 = 0x0002;
@@ -132,6 +133,71 @@ pub fn sys_init<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
     io.write32(R_AX_DMAC_CLK_EN, DMAC_CLK_EN_8852C)?;
     set32(io, R_AX_CK_EN, CMAC_CK_EN)?;
     set32(io, R_AX_CMAC_FUNC_EN, CMAC_FUNC_EN)
+}
+
+// The RTL8852BE's (`rtw8852b_common.c:1998-2058`, `mac.c:1661-1699`,
+// `reg.h:255-256`, `:521-523`).
+const R_AX_SPS_DIG_ON_CTRL0: u32 = 0x0200;
+const B_AX_REG_ZCDC_H_MASK: u32 = 0x0006_0000; // GENMASK(18, 17)
+const B_AX_OCP_L1_MASK: u32 = 0x0000_E000; // GENMASK(15, 13)
+const R_AX_PHYREG_SET: u32 = 0x8040;
+const PHYREG_SET_XYN_CYCLE: u8 = 0xE;
+/// `XTAL_SI_RF00S_EN` and `XTAL_SI_RF10S_EN`: GENMASK(2, 0).
+const XTAL_SI_RFS_EN: u8 = 0x07;
+/// `dmac_func_en_ax`'s word for every chip but the RTL8852C: no
+/// `B_AX_H_AXIDMA_EN`.
+const DMAC_FUNC_EN_8852B: u32 = DMAC_FUNC_EN_8852C & !bit(14);
+
+/// [`enable_bb_rf`] for `variant`: the RTL8852BE's is
+/// `__rtw8852bx_mac_enable_bb_rf` (`rtw8852b_common.c:1998-2031`).
+pub fn enable_bb_rf_variant<I: AxIo + ?Sized>(io: &mut I, variant: Variant) -> Result<(), AxError> {
+    if variant == Variant::Rtl8852C {
+        return enable_bb_rf(io);
+    }
+    set8(io, R_AX_SYS_FUNC_EN, B_AX_FEN_BBRSTB | B_AX_FEN_BB_GLB_RSTN)?;
+    field32(io, R_AX_SPS_DIG_ON_CTRL0, B_AX_REG_ZCDC_H_MASK, 0x1)?;
+    set32(io, R_AX_WLRF_CTRL, B_AX_AFC_AFEDIG)?;
+    clear32(io, R_AX_WLRF_CTRL, B_AX_AFC_AFEDIG)?;
+    set32(io, R_AX_WLRF_CTRL, B_AX_AFC_AFEDIG)?;
+    xtal_si_write(io, XTAL_SI_WL_RFC_S0, 0xC7, FULL_BIT_MASK)?;
+    xtal_si_write(io, XTAL_SI_WL_RFC_S1, 0xC7, FULL_BIT_MASK)?;
+    io.write8(R_AX_PHYREG_SET, PHYREG_SET_XYN_CYCLE)
+}
+
+/// [`disable_bb_rf`] for `variant`: the RTL8852BE also turns both RF
+/// front ends off through XTAL SI (`rtw8852b_common.c:2033-2058`).
+pub fn disable_bb_rf_variant<I: AxIo + ?Sized>(
+    io: &mut I,
+    variant: Variant,
+) -> Result<(), AxError> {
+    disable_bb_rf(io)?;
+    if variant == Variant::Rtl8852C {
+        return Ok(());
+    }
+    for offset in [XTAL_SI_WL_RFC_S0, XTAL_SI_WL_RFC_S1] {
+        let value = xtal_si_read(io, offset)? & !XTAL_SI_RFS_EN;
+        xtal_si_write(io, offset, value, FULL_BIT_MASK)?;
+    }
+    Ok(())
+}
+
+/// [`reset_bb_rf`] for `variant`.
+pub fn reset_bb_rf_variant<I: AxIo + ?Sized>(io: &mut I, variant: Variant) -> Result<(), AxError> {
+    disable_bb_rf_variant(io, variant)?;
+    enable_bb_rf_variant(io, variant)
+}
+
+/// [`sys_init`] for `variant`: the RTL8852BE's DMAC word has no AXI DMA,
+/// and `chip_func_en_ax` sets `OCP_L1` for it (`mac.c:1689-1699`).
+pub fn sys_init_variant<I: AxIo + ?Sized>(io: &mut I, variant: Variant) -> Result<(), AxError> {
+    if variant == Variant::Rtl8852C {
+        return sys_init(io);
+    }
+    io.write32(R_AX_DMAC_FUNC_EN, DMAC_FUNC_EN_8852B)?;
+    io.write32(R_AX_DMAC_CLK_EN, DMAC_CLK_EN_8852C)?;
+    set32(io, R_AX_CK_EN, CMAC_CK_EN)?;
+    set32(io, R_AX_CMAC_FUNC_EN, CMAC_FUNC_EN)?;
+    set32(io, R_AX_SPS_DIG_ON_CTRL0, B_AX_OCP_L1_MASK)
 }
 
 #[cfg(test)]

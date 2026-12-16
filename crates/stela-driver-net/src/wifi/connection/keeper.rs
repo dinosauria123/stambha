@@ -71,6 +71,8 @@ pub enum Event {
     SaeEnded(String),
     /// An operation the radio declines, which the link reports once.
     Unsupported(&'static str),
+    /// A line the link reports once, as the radio's notice.
+    Notice(String),
     /// The AP or the firmware ended the association.
     ConnectionLost,
     /// The firmware went with all it held, and the radio may be booting it
@@ -326,6 +328,9 @@ const PMKSA_ENTRIES: usize = 32;
 /// loses the radio through `Stage::Lost`. Boot-time attach keeps its own
 /// longer waits.
 pub const RUNTIME_COMMAND_TIMEOUT_US: u64 = 200_000;
+/// How many times a scan's chosen BSS, known by its probe response alone, is
+/// listened for on its channel before the join goes ahead without its beacon.
+const BEACON_LISTENS: u8 = 4;
 /// wpa_supplicant's default `scan_interval` after a scan finds nothing.
 const SCAN_INTERVAL_US: u64 = 5_000_000;
 /// The delay before reconnecting once the AP drops the association.
@@ -353,7 +358,7 @@ const IDLE_SCAN_US: u64 = 30_000_000;
 
 /// wpa_supplicant's `wpas_auth_failed` delay after `failures` consecutive
 /// failed connections.
-fn failure_delay_us(failures: u32) -> u64 {
+pub(crate) fn failure_delay_us(failures: u32) -> u64 {
     let seconds = match failures {
         51.. => 300,
         11.. => 120,
@@ -665,6 +670,8 @@ pub struct Keeper<R: Radio> {
     first_cause: Option<String>,
     /// When the next recovery attempt may start.
     recover_at: u64,
+    /// The handshake's frames, for the notice of one that times out.
+    eapol_seen: EapolSeen,
     /// wpa_supplicant's `last_michael_mic_error`.
     michael_failed: Option<u64>,
     /// The last scan missed the network, so the next asks for it by name.
@@ -693,9 +700,22 @@ pub struct Keeper<R: Radio> {
     /// A network a guest asked to join ([`Link::join_network`]) until its
     /// first outcome: one that fails gives the preferred place back.
     trial: Option<Trial>,
-    /// The running scan listens for the chosen BSS's beacon
+    /// How many listens for the chosen BSS's beacon followed the last scan
     /// ([`Keeper::choose`]).
-    confirming: bool,
+    listens: u8,
+    /// Nothing is joined for now ([`Link::hold_joins`]).
+    held: bool,
+}
+
+/// A handshake's EAPOL frames, which tell a silent AP or a deaf radio from a
+/// wrong password.
+#[derive(Default)]
+struct EapolSeen {
+    /// Frames that came before the association was configured.
+    early: u32,
+    heard: u32,
+    answered: u32,
+    refused: Option<supplicant::Error>,
 }
 
 /// A network the keeper may join and its PMK.
@@ -793,6 +813,7 @@ impl<R: Radio> Keeper<R> {
             recovery_failures: 0,
             first_cause: None,
             recover_at: 0,
+            eapol_seen: EapolSeen::default(),
             michael_failed: None,
             directed: false,
             slowest: None,
@@ -804,7 +825,8 @@ impl<R: Radio> Keeper<R> {
             hold_until: None,
             chosen: None,
             trial: None,
-            confirming: false,
+            listens: 0,
+            held: false,
         }
     }
 
@@ -913,8 +935,10 @@ impl<R: Radio> Keeper<R> {
             alternates: Vec::new(),
         };
         self.candidates.insert(0, (network, pmk));
-        // The outcome is given even when it repeats the last one.
+        // The outcome is given even when it repeats the last one, and so are
+        // the notices: a refused join says why each time.
         self.joined = None;
+        self.noticed.clear();
         if same_key {
             self.note_join(crate::Join::Joined {
                 ssid: ssid.to_vec(),
@@ -942,6 +966,27 @@ impl<R: Radio> Keeper<R> {
             }
         }
         true
+    }
+
+    /// Join nothing while `hold` ([`Link::hold_joins`]); once let go, the
+    /// next scan, at once, joins again.
+    pub fn hold_joins(&mut self, hold: bool) {
+        if core::mem::replace(&mut self.held, hold) == hold {
+            return;
+        }
+        let now = self.clock.now_us();
+        match self.state {
+            State::Scanning(_) => {}
+            State::Waiting { .. } => self.state = State::Waiting { at: now },
+            State::Leaving { .. } => {}
+            _ if hold => {
+                if self.link.stage() != Stage::Idle {
+                    let _ = self.link.deauthenticate(LEAVING);
+                }
+                self.state = State::Leaving { at: now };
+            }
+            _ => {}
+        }
     }
 
     /// A scan for a guest ([`Link::request_scan`]): one running, or a wait
@@ -1264,6 +1309,7 @@ impl<R: Radio> Keeper<R> {
                 Event::Unsupported(operation) => {
                     self.fail(format!("{} unsupported: {operation}", R::NAME));
                 }
+                Event::Notice(line) => self.fail(line),
                 Event::ConnectionLost => {
                     self.fail(format!("{}: the AP ended the association", R::NAME));
                     self.state = State::Leaving {
@@ -1353,7 +1399,16 @@ impl<R: Radio> Keeper<R> {
                 self.note_join(crate::Join::WrongPassword {
                     ssid: self.network.ssid.clone(),
                 });
-                self.failed(now, format!("{}: {message}", R::NAME));
+                let seen = core::mem::take(&mut self.eapol_seen);
+                let message = format!(
+                    "{}: {message} (EAPOL heard={} answered={} early={} refused={:?})",
+                    R::NAME,
+                    seen.heard,
+                    seen.answered,
+                    seen.early,
+                    seen.refused,
+                );
+                self.failed(now, message);
             }
             State::Leaving { at } => match stage {
                 Stage::NeedsDrain => {
@@ -1397,7 +1452,7 @@ impl<R: Radio> Keeper<R> {
     /// network once the last one missed it, so that a visible network's name
     /// stays off the air.
     fn scan(&mut self, now: u64) {
-        self.confirming = false;
+        self.listens = 0;
         let mut ssids = vec![Vec::new()];
         if self.directed {
             // The wildcard and as many saved names as a scan carries,
@@ -1422,6 +1477,14 @@ impl<R: Radio> Keeper<R> {
             .filter(|(channels, _)| !channels.is_empty())
             .map(|(channels, ssids)| scan::Request::new(channels, ssids, Vec::new()))
             .collect::<Result<Vec<_>, _>>();
+        // With no channel on any band the scan ends before the radio hears
+        // anything: say so, where each such scan was silent "not found".
+        if parts.as_ref().is_ok_and(Vec::is_empty) {
+            self.fail(format!(
+                "{}: no channel to scan (2.4, 5 and 6 GHz all empty)",
+                R::NAME
+            ));
+        }
         match parts {
             Ok(parts) => self.next_scan(now, parts),
             Err(error) => {
@@ -1489,7 +1552,9 @@ impl<R: Radio> Keeper<R> {
     ///
     /// The association takes its BSS's beacon (`AssociationContext`), which
     /// an active scan's 10 to 30 ms on a channel seldom hears: a BSS known by
-    /// its probe response alone is listened for on its channel first.
+    /// its probe response alone is listened for on its channel first, up to
+    /// [`BEACON_LISTENS`] times: a listen can miss the beacon, and the BSS
+    /// that ranks first after it can be another one.
     fn choose(&mut self, now: u64) {
         self.snapshot();
         // A guest's scan that cut a failure's wait short joins nothing.
@@ -1499,7 +1564,7 @@ impl<R: Radio> Keeper<R> {
             self.state = State::Waiting { at };
             return;
         }
-        if self.candidates.is_empty() {
+        if self.candidates.is_empty() || self.held {
             self.state = State::Waiting {
                 at: now + IDLE_SCAN_US,
             };
@@ -1594,10 +1659,10 @@ impl<R: Radio> Keeper<R> {
         if let Some((_, _, bss, _)) = &best
             && bss.kind == scan::result::Kind::ProbeResponse
             && bss.channel.band != Band::Ghz6
-            && !self.confirming
+            && self.listens < BEACON_LISTENS
             && let Ok(listen) = scan::Request::new(vec![bss.channel], Vec::new(), Vec::new())
         {
-            self.confirming = true;
+            self.listens += 1;
             return self.next_scan(now, vec![listen]);
         }
         let Some((index, handle, bss, security)) = best else {
@@ -2189,6 +2254,10 @@ impl<R: Radio> Keeper<R> {
             None => Ok(supplicant),
         }) {
             Ok(supplicant) => {
+                self.eapol_seen = EapolSeen {
+                    early: self.eapol_seen.early,
+                    ..EapolSeen::default()
+                };
                 self.state = State::Handshake {
                     supplicant: Box::new(supplicant),
                     bssid: candidate.bssid,
@@ -2224,12 +2293,17 @@ impl<R: Radio> Keeper<R> {
                 ptk,
                 ..
             } => (supplicant, *bssid, Some(*ptk)),
-            _ => return,
+            _ => {
+                self.eapol_seen.early = self.eapol_seen.early.saturating_add(1);
+                return;
+            }
         };
+        self.eapol_seen.heard = self.eapol_seen.heard.saturating_add(1);
         let step = match supplicant.receive(&ethernet[14..], &mut || nonce) {
             Ok(step) => step,
             // wpa_supplicant drops a frame that does not verify.
             Err(error) => {
+                self.eapol_seen.refused = Some(error);
                 if let (crate::wifi::supplicant::Error::Mic, State::Handshake { mic_failed, .. }) =
                     (error, &mut self.state)
                 {
@@ -2238,6 +2312,8 @@ impl<R: Radio> Keeper<R> {
                 return;
             }
         };
+        let answers = u32::from(step.reply.is_some());
+        self.eapol_seen.answered = self.eapol_seen.answered.saturating_add(answers);
         if let Err(message) = self.apply(step, bssid, ptk) {
             self.failed(now, message);
         }
@@ -2558,6 +2634,9 @@ impl<R: Radio> Link for Keeper<R> {
     }
     fn request_scan(&mut self) -> bool {
         Keeper::request_scan(self)
+    }
+    fn hold_joins(&mut self, hold: bool) {
+        Keeper::hold_joins(self, hold);
     }
     fn join_network(&mut self, ssid: &[u8], secret: Secret) -> bool {
         Keeper::join_network(self, ssid, secret)

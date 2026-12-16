@@ -93,6 +93,7 @@ use super::h2c::{H2C_FUNC_ADD_SCANOFLD_CH, H2C_FUNC_SCANOFLD, SCAN_LIST_LIMIT, S
 use super::io::{AxError, AxIo, clear32, set32};
 use super::live::Live;
 use super::receive::{Event, Mode, Received};
+use super::variant::Variant;
 use super::vif::{MAC_ID, PORT};
 use crate::Mac;
 use crate::wifi::frame::Mpdu;
@@ -216,6 +217,21 @@ pub(super) fn check_list(list: &[ScanChannel]) -> Result<(), AxError> {
         ));
     }
     Ok(())
+}
+
+/// [`check_firmware`] for `variant`'s chip: the RTL8852BE's SCAN_OFFLOAD
+/// comes with 0.29.29.0 (`fw.c:874`).
+pub(super) fn check_firmware_variant(
+    firmware: (u8, u8, u8, u8),
+    variant: Variant,
+) -> Result<(), AxError> {
+    match variant {
+        Variant::Rtl8852C => check_firmware(firmware),
+        Variant::Rtl8852B if firmware < SCAN_OFFLOAD_MIN_8852B => {
+            Err(AxError::Scan("firmware predates SCAN_OFFLOAD (0.29.29.0)"))
+        }
+        Variant::Rtl8852B => Ok(()),
+    }
 }
 
 /// The SCAN_OFFLOAD firmware gate of `rtw89_ops_hw_scan`
@@ -418,6 +434,14 @@ impl fmt::Display for Listed<'_> {
 /// `RTW89_FW_VER_CODE(0, 27, 36, 0)`: 8852C's first firmware with
 /// `SCAN_OFFLOAD` (`fw.c:898`).
 const SCAN_OFFLOAD_MIN: (u8, u8, u8, u8) = (0, 27, 36, 0);
+/// `RTW89_FW_VER_CODE(0, 29, 29, 0)`: 8852B's (`fw.c:874`).
+const SCAN_OFFLOAD_MIN_8852B: (u8, u8, u8, u8) = (0, 29, 29, 0);
+/// 8852BE's `mit_addr`, `R_AX_INT_MIT_RX` (rtw8852be.c:41, `pci.h:903`).
+const R_AX_INT_MIT_RX: u32 = 0x10D4;
+/// 8852B's `edcca_regs` `edcca_level` and `ppdu_level`,
+/// `R_SEG0R_EDCCA_LVL_V1` (rtw8852b.c:241-246, `reg.h:9690`), with the
+/// RTL8852C's masks.
+const R_SEG0R_EDCCA_LVL_V1: u32 = 0x4884;
 /// `R_AX_PORT_CFG_P0` and `B_AX_TSF_UDT_EN` (`reg.h:2381`, `:2398`).
 const R_AX_PORT_CFG_P0: u32 = 0xC400;
 const B_AX_TSF_UDT_EN: u32 = 1 << 3;
@@ -684,24 +708,47 @@ pub(super) struct EdccaBak {
 
 /// `rtw89_phy_config_edcca(scan = true)` on PHY 0: the three levels read
 /// into their `u8` backups, then each set to `EDCCA_MAX`.
-fn config_edcca<I: AxIo + ?Sized>(io: &mut I) -> Result<EdccaBak, AxError> {
+fn config_edcca<I: AxIo + ?Sized>(io: &mut I, variant: Variant) -> Result<EdccaBak, AxError> {
+    let level = edcca_level(variant);
     let bak = EdccaBak {
-        a: bb::read32_mask(io, R_SEG0R_EDCCA_LVL, B_EDCCA_LVL_MSK0)? as u8,
-        p: bb::read32_mask(io, R_SEG0R_EDCCA_LVL, B_EDCCA_LVL_MSK1)? as u8,
-        ppdu: bb::read32_mask(io, R_SEG0R_EDCCA_LVL, B_EDCCA_LVL_MSK3)? as u8,
+        a: bb::read32_mask(io, level, B_EDCCA_LVL_MSK0)? as u8,
+        p: bb::read32_mask(io, level, B_EDCCA_LVL_MSK1)? as u8,
+        ppdu: bb::read32_mask(io, level, B_EDCCA_LVL_MSK3)? as u8,
     };
     for mask in [B_EDCCA_LVL_MSK0, B_EDCCA_LVL_MSK1, B_EDCCA_LVL_MSK3] {
-        bb::field32(io, R_SEG0R_EDCCA_LVL, mask, EDCCA_MAX)?;
+        bb::field32(io, level, mask, EDCCA_MAX)?;
     }
     Ok(bak)
 }
 
 /// `rtw89_phy_config_edcca(scan = false)` on PHY 0: each level back from
 /// its backup.
-fn restore_edcca<I: AxIo + ?Sized>(io: &mut I, bak: &EdccaBak) -> Result<(), AxError> {
-    bb::field32(io, R_SEG0R_EDCCA_LVL, B_EDCCA_LVL_MSK0, u32::from(bak.a))?;
-    bb::field32(io, R_SEG0R_EDCCA_LVL, B_EDCCA_LVL_MSK1, u32::from(bak.p))?;
-    bb::field32(io, R_SEG0R_EDCCA_LVL, B_EDCCA_LVL_MSK3, u32::from(bak.ppdu))
+fn restore_edcca<I: AxIo + ?Sized>(
+    io: &mut I,
+    bak: &EdccaBak,
+    variant: Variant,
+) -> Result<(), AxError> {
+    let level = edcca_level(variant);
+    bb::field32(io, level, B_EDCCA_LVL_MSK0, u32::from(bak.a))?;
+    bb::field32(io, level, B_EDCCA_LVL_MSK1, u32::from(bak.p))?;
+    bb::field32(io, level, B_EDCCA_LVL_MSK3, u32::from(bak.ppdu))
+}
+
+/// The chip's `edcca_regs` level register (both its `edcca_level` and
+/// `ppdu_level`).
+const fn edcca_level(variant: Variant) -> u32 {
+    match variant {
+        Variant::Rtl8852C => R_SEG0R_EDCCA_LVL,
+        Variant::Rtl8852B => R_SEG0R_EDCCA_LVL_V1,
+    }
+}
+
+/// The chip's `mit_addr`, RX interrupt mitigation.
+const fn mit_addr(variant: Variant) -> u32 {
+    match variant {
+        Variant::Rtl8852C => R_AX_INT_MIT_RX_V1,
+        Variant::Rtl8852B => R_AX_INT_MIT_RX,
+    }
 }
 
 /// `rtw89_mac_set_rx_fltr(0, rx_fltr)`: the MPDU length field kept, every
@@ -737,6 +784,12 @@ pub(super) fn ended(status: u8) -> ScanEnd {
 /// scan's RX filter; and the DIG suspend, which `dig` skips when a join left
 /// DIG suspended. The first failure is returned and nothing after it runs.
 ///
+/// On the session's RTL8852BE the same steps take its own registers: its
+/// `mit_addr` `R_AX_INT_MIT_RX`, its EDCCA level `R_SEG0R_EDCCA_LVL_V1` and
+/// its DIG registers ([`Dig::suspend_variant`]). Its `rfk_scan`
+/// (`rtw8852b_tssi_default_txagc`) is the live chip's
+/// ([`super::rfk_8852b::scan_notify`], [`super::live::Live::begin_scan`]).
+///
 /// # Safety
 /// As [`passive`].
 pub(super) unsafe fn hw_scan_start<I: AxIo + ?Sized>(
@@ -746,14 +799,15 @@ pub(super) unsafe fn hw_scan_start<I: AxIo + ?Sized>(
     dig: &mut Dig,
     sink: &mut dyn FnMut(Event<'_>),
 ) -> Result<EdccaBak, AxError> {
+    let variant = session.rings().variant();
     clear32(io, R_AX_PORT_CFG_P0, B_AX_TSF_UDT_EN)?;
-    io.write32(R_AX_INT_MIT_RX_V1, 0)?;
-    let edcca = config_edcca(io)?;
+    io.write32(mit_addr(variant), 0)?;
+    let edcca = config_edcca(io, variant)?;
     let packet = session.h2c.addr_cam_unassociated(mac, MAC_ID, PORT);
     // SAFETY: the caller's contract is `send`'s, word for word.
     unsafe { session.send(io, packet, sink) }?;
     set_rx_fltr(io, SCAN_RX_FLTR)?;
-    dig.suspend(io)?;
+    dig.suspend_variant(io, variant)?;
     Ok(edcca)
 }
 
@@ -866,6 +920,7 @@ pub(super) unsafe fn hw_scan_complete<I: AxIo + ?Sized>(
     dig: &mut Dig,
     sink: &mut dyn FnMut(Event<'_>),
 ) -> Result<(), AxError> {
+    let variant = session.rings().variant();
     set_rx_fltr(io, DEFAULT_AX_RX_FLTR)?;
     session.rx.set_mode(Mode::Station);
     // `rtw89_core_scan_complete`: the address CAM with the vif's own
@@ -873,9 +928,9 @@ pub(super) unsafe fn hw_scan_complete<I: AxIo + ?Sized>(
     let packet = session.h2c.addr_cam_unassociated(mac, MAC_ID, PORT);
     // SAFETY: the caller's contract is `send`'s, word for word.
     unsafe { session.send(io, packet, sink) }?;
-    restore_edcca(io, edcca)?;
+    restore_edcca(io, edcca, variant)?;
     set32(io, R_AX_PORT_CFG_P0, B_AX_TSF_UDT_EN)?;
-    dig.resume(io, false)
+    dig.resume_variant(io, false, variant)
 }
 
 /// Step `"scan start"`: the gate, spec S8, `Scanner::begin`, then
@@ -890,7 +945,7 @@ unsafe fn start<I: AxIo + ?Sized>(
     inputs: &ScanInputs,
     dig: &mut Dig,
 ) -> Result<Scan, AxError> {
-    check_firmware(inputs.firmware)?;
+    check_firmware_variant(inputs.firmware, session.rings().variant())?;
     let mut scanner = Scanner::new(Mac(inputs.mac)).map_err(refusal)?;
     let drop = &mut |_: Event<'_>| {};
     // SAFETY: the caller's contract is `hw_scan_start`'s, word for word.

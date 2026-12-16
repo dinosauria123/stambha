@@ -81,7 +81,9 @@ impl core::error::Error for Error {}
 /// The [`Identity`] of the function `pci` names, as `mt7925_pci_probe` reads
 /// it: the firmware, then the driver, owns the function, then its identity
 /// registers are read through the remap window its PCI IDs select. `aspm`
-/// is whether its link enables ASPM.
+/// is whether its link enables ASPM. The second value is what the chip read
+/// when it gave ownership only after a WLAN subsystem reset
+/// ([`Control::driver_own_or_reset`]).
 ///
 /// # Safety
 /// As for [`Controller::new`], before its firmware epoch: the mapping is
@@ -93,7 +95,7 @@ pub async unsafe fn identify(
     owner: Arc<dyn core::any::Any>,
     clock: Clock,
     aspm: bool,
-) -> Result<Identity, Error> {
+) -> Result<(Identity, Option<control::OwnRefusal>), Error> {
     let chip = pci
         .chip()
         .ok_or(Error::Identity(IdentityError::UnsupportedPci(pci)))?;
@@ -106,10 +108,16 @@ pub async unsafe fn identify(
     // calibrated on this CPU and these are the exclusive requester's registers.
     let mut control = unsafe { Control::new(registers, clock) }.map_err(Error::Control)?;
     control.firmware_own().await.map_err(Error::Control)?;
-    control.driver_own(aspm).await.map_err(Error::Control)?;
+    // SAFETY: this control is new and publishes no ring; `identify`'s
+    // contract leaves no user of the firmware before this epoch.
+    let (_, refusal) = unsafe { control.driver_own_or_reset(aspm) }
+        .await
+        .map_err(Error::Control)?;
     let (raw_chip, raw_revision, raw_bound) =
         control.identity_registers().map_err(Error::Control)?;
-    Identity::observed(pci, raw_chip, raw_revision, raw_bound).map_err(Error::Identity)
+    Identity::observed(pci, raw_chip, raw_revision, raw_bound)
+        .map(|identity| (identity, refusal))
+        .map_err(Error::Identity)
 }
 
 pub(in crate::wifi::mediatek) struct NativeWindow {

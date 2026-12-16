@@ -209,3 +209,20 @@ fn https_and_syntax_hardening_keep_raw_valid_configuration_values() {
         Err(Error::Url(stela_runtime::net::http::UrlError::Credentials))
     );
 }
+
+#[test]
+fn this_release_never_acts_on_an_undo_journal() {
+    // A hand-added `--undo-journal` is read and ignored: no journal is
+    // settled or written, and the rest of the line still applies.
+    let system = System::parse(
+        "--system --bundle \\EFI\\stela\\bundle --undo-journal \
+         01234567-89ab-cdef-0123-456789abcdef",
+    )
+    .unwrap();
+    assert_eq!(system.undo_journal, None);
+    assert!(system.bundle);
+    assert!(matches!(
+        System::parse("--system --undo-journal"),
+        Err(Error::MissingInstallSource)
+    ));
+}

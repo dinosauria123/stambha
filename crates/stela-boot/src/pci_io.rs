@@ -788,6 +788,37 @@ pub(crate) fn amd_graphics_version(
     address: Address,
     registers: u8,
 ) -> Result<(u8, u8, u8), alloc::string::String> {
+    amd_registers(address, registers, graphics_version)
+}
+
+/// The MiB of memory the AMD GPU at `address` reports as its own in
+/// `RCC_CONFIG_MEMSIZE`, read from its register BAR `registers` as
+/// [`amd_graphics_version`] reads it: an integrated GPU's carve-out, which
+/// amdgpu takes as its VRAM. An error where the register reads all ones.
+pub(crate) fn amd_vram_mib(address: Address, registers: u8) -> Result<u32, alloc::string::String> {
+    use stela_boot_core::amd_discovery::RCC_CONFIG_MEMSIZE;
+    amd_registers(address, registers, |bar, at| {
+        match bar.read(RCC_CONFIG_MEMSIZE) {
+            u32::MAX => Err(alloc::format!(
+                "{} reads all ones at {RCC_CONFIG_MEMSIZE:#x}",
+                at()
+            )),
+            mib => Ok(mib),
+        }
+    })
+}
+
+/// `read` of the register BAR `registers` of the AMD GPU at `address`, the
+/// BAR found and its memory decoding turned on as [`amd_graphics_version`]
+/// says; `read` takes the BAR and a name of it for an error.
+fn amd_registers<T>(
+    address: Address,
+    registers: u8,
+    read: impl Fn(
+        &mut dyn RegisterWindow,
+        &dyn Fn() -> alloc::string::String,
+    ) -> Result<T, alloc::string::String>,
+) -> Result<T, alloc::string::String> {
     use alloc::{format, string::String};
     let handles = boot::find_handles::<PciIo>().map_err(|error| format!("{error:?}"))?;
     let mut found = None;
@@ -828,11 +859,11 @@ pub(crate) fn amd_graphics_version(
                 registers,
                 refused: None,
             };
-            graphics_version(&mut bar, || format!("its BAR {registers} at {start:#x}"))
+            read(&mut bar, &|| format!("its BAR {registers} at {start:#x}"))
         }
         Err(undescribed) => by_address(&handles, address, &header, registers)
             .and_then(|(start, mut bar)| {
-                let result = graphics_version(&mut bar, || {
+                let result = read(&mut bar, &|| {
                     format!("its BAR {registers} read by address at {start:#x}")
                 });
                 bar.restore();
@@ -1155,8 +1186,8 @@ fn by_address(
 /// through its indirect window, whose index is put back after; `at` names
 /// the BAR for an error.
 fn graphics_version(
-    bar: &mut impl RegisterWindow,
-    at: impl Fn() -> alloc::string::String,
+    bar: &mut dyn RegisterWindow,
+    at: &dyn Fn() -> alloc::string::String,
 ) -> Result<(u8, u8, u8), alloc::string::String> {
     use alloc::{format, string::String};
     use stela_boot_core::amd_discovery::{

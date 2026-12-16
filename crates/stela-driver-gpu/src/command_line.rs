@@ -73,6 +73,14 @@ pub fn front_buffer_shown(driver: &str) -> [String; 3] {
     ]
 }
 
+/// Linux's force-probe word that keeps Intel `driver` off `device`: its
+/// probe refuses a device its `force_probe` list names with a `!`
+/// (`i915_pci_probe`, `xe_pci_probe`), so the other driver binds it
+/// (`--intel-gpu-driver`).
+pub fn kept_off(driver: &str, device: u16) -> String {
+    format!("{driver}.force_probe=!{device:04x}")
+}
+
 /// An empty path for the GSC image of Intel `driver`, which turns its
 /// security controller off.
 pub fn without_gsc(driver: &str) -> String {
@@ -155,6 +163,7 @@ mod tests {
                 words.extend(front_buffer_shown(driver));
                 if driver == "i915" {
                     words.push(without_guc(driver));
+                    words.push(kept_off(driver, 0x7d55));
                 }
             }
         }

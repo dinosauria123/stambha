@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garvit Surana <251430630+garvitsurana271@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 16:16:24 +0000
+Subject: [PATCH] drm/amdgpu, drm/xe: a kernel built with CONFIG_STELA leaves
+ imported dma-bufs out of the system memory manager's limit, where guest
+ memory the GPU only reads filled it
+
+amdgpu's GTT manager and xe's system manager bound every buffer placed in
+system memory by the RAM Linux reports, imported dma-bufs among them. Under
+Stambha that RAM is the integrated GPU's share, and the dma-bufs are macOS's
+own pages, which take none of it: TTM allocates no page for them and leaves
+them out of its page limit. Enough of them would fail a buffer's placement,
+and with it the submission, with the share's pages free. The page catalog's
+limit still bounds the pages of every other buffer.
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_gtt_mgr.c | 41 ++++++++++++++++++++-
+ drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.h     |  4 ++
+ drivers/gpu/drm/xe/xe_device_types.h        |  4 ++
+ drivers/gpu/drm/xe/xe_ttm_sys_mgr.c         | 40 +++++++++++++++++++-
+ 4 files changed, 87 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gtt_mgr.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_gtt_mgr.c
+index 0ea32561c4bcaaa84bd3a83ac94e7b55469d2308..12679f640b8a05c90c79c7073b7ad792fcdca5c6 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gtt_mgr.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gtt_mgr.c
+@@ -102,6 +102,28 @@ bool amdgpu_gtt_mgr_has_gart_addr(struct ttm_resource *res)
+ 	return drm_mm_node_allocated(&node->mm_nodes[0]);
+ }
+ 
++#if IS_ENABLED(CONFIG_STELA)
++/* An imported dma-buf's pages are its exporter's, the guest's own RAM: they
++ * take none of the memory the GTT's size bounds. */
++static bool amdgpu_gtt_mgr_imported(const struct ttm_buffer_object *tbo)
++{
++	return tbo->type == ttm_bo_type_sg;
++}
++#endif
++
++static bool amdgpu_gtt_mgr_full(struct amdgpu_gtt_mgr *mgr,
++				const struct ttm_buffer_object *tbo)
++{
++	s64 used = ttm_resource_manager_usage(&mgr->manager);
++
++#if IS_ENABLED(CONFIG_STELA)
++	if (amdgpu_gtt_mgr_imported(tbo))
++		return false;
++	used -= atomic64_read(&mgr->imported);
++#endif
++	return used > (s64)mgr->manager.size;
++}
++
+ /**
+  * amdgpu_gtt_mgr_new - allocate a new node
+  *
+@@ -126,9 +148,14 @@ static int amdgpu_gtt_mgr_new(struct ttm_resource_manager *man,
+ 	if (!node)
+ 		return -ENOMEM;
+ 
++#if IS_ENABLED(CONFIG_STELA)
++	/* Before the use counts it, so that no one sees it as the GPU's own. */
++	if (amdgpu_gtt_mgr_imported(tbo))
++		atomic64_add(tbo->base.size, &mgr->imported);
++#endif
+ 	ttm_resource_init(tbo, place, &node->base);
+ 	if (!(place->flags & TTM_PL_FLAG_TEMPORARY) &&
+-	    ttm_resource_manager_usage(man) > man->size) {
++	    amdgpu_gtt_mgr_full(mgr, tbo)) {
+ 		r = -ENOSPC;
+ 		goto err_free;
+ 	}
+@@ -155,6 +182,10 @@ static int amdgpu_gtt_mgr_new(struct ttm_resource_manager *man,
+ 
+ err_free:
+ 	ttm_resource_fini(man, &node->base);
++#if IS_ENABLED(CONFIG_STELA)
++	if (amdgpu_gtt_mgr_imported(tbo))
++		atomic64_sub(tbo->base.size, &mgr->imported);
++#endif
+ 	kfree(node);
+ 	return r;
+ }
+@@ -178,6 +209,14 @@ static void amdgpu_gtt_mgr_del(struct ttm_resource_manager *man,
+ 		drm_mm_remove_node(&node->mm_nodes[0]);
+ 	spin_unlock(&mgr->lock);
+ 
++#if IS_ENABLED(CONFIG_STELA)
++	if (amdgpu_gtt_mgr_imported(res->bo)) {
++		const size_t bytes = res->size;
++
++		ttm_resource_fini(man, res);
++		atomic64_sub(bytes, &mgr->imported);
++	} else
++#endif
+ 	ttm_resource_fini(man, res);
+ 	kfree(node);
+ }
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.h
+index b5d938b3138389bcb45c5f5b8ab9f7d028a37eb0..5e8849805a754aa92b192e52c3b7ef63eadfe72b 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.h
+@@ -50,6 +50,10 @@ struct amdgpu_gtt_mgr {
+ 	struct ttm_resource_manager manager;
+ 	struct drm_mm mm;
+ 	spinlock_t lock;
++#if IS_ENABLED(CONFIG_STELA)
++	/* Bytes of imported dma-bufs among the manager's use. */
++	atomic64_t imported;
++#endif
+ };
+ 
+ struct amdgpu_ttm_buffer_entity {
+diff --git a/drivers/gpu/drm/xe/xe_device_types.h b/drivers/gpu/drm/xe/xe_device_types.h
+index aad10899d9ace1be81b84be4c4545945bb6b0916..41462cd36cf0d9fb4f9a69273a3e7e691df3bdb3 100644
+--- a/drivers/gpu/drm/xe/xe_device_types.h
++++ b/drivers/gpu/drm/xe/xe_device_types.h
+@@ -275,6 +275,10 @@ struct xe_device {
+ 		struct xe_vram_region *vram;
+ 		/** @mem.sys_mgr: system TTM manager */
+ 		struct ttm_resource_manager sys_mgr;
++#if IS_ENABLED(CONFIG_STELA)
++		/** @mem.sys_imported: bytes of imported dma-bufs in its use */
++		atomic64_t sys_imported;
++#endif
+ 		/** @mem.shrinker: system memory shrinker. */
+ 		struct xe_shrinker *shrinker;
+ 		/** @mem.stolen_mgr: stolen memory manager. */
+diff --git a/drivers/gpu/drm/xe/xe_ttm_sys_mgr.c b/drivers/gpu/drm/xe/xe_ttm_sys_mgr.c
+index 9d77ba605aecf20dd8c8fb88b649e1afdc733eae..6869eecd4292c2c3763a5d8a244e63ceaff1d2a2 100644
+--- a/drivers/gpu/drm/xe/xe_ttm_sys_mgr.c
++++ b/drivers/gpu/drm/xe/xe_ttm_sys_mgr.c
+@@ -25,6 +25,35 @@ to_xe_ttm_sys_node(struct ttm_resource *res)
+ 	return container_of(res, struct xe_ttm_sys_node, base.base);
+ }
+ 
++/* An imported dma-buf's pages are its exporter's, on Stambha the guest's own
++ * RAM: they take none of the memory this manager's size bounds. */
++static bool xe_ttm_sys_imported(const struct ttm_buffer_object *tbo)
++{
++	return IS_ENABLED(CONFIG_STELA) && tbo->type == ttm_bo_type_sg;
++}
++
++static void xe_ttm_sys_import(struct ttm_resource_manager *man, s64 bytes)
++{
++#if IS_ENABLED(CONFIG_STELA)
++	atomic64_add(bytes,
++		     &container_of(man, struct xe_device, mem.sys_mgr)->mem.sys_imported);
++#endif
++}
++
++static bool xe_ttm_sys_full(struct ttm_resource_manager *man,
++			    const struct ttm_buffer_object *tbo)
++{
++	s64 used = ttm_resource_manager_usage(man);
++
++	if (xe_ttm_sys_imported(tbo))
++		return false;
++#if IS_ENABLED(CONFIG_STELA)
++	used -= atomic64_read(&container_of(man, struct xe_device,
++					    mem.sys_mgr)->mem.sys_imported);
++#endif
++	return used > (s64)(man->size << PAGE_SHIFT);
++}
++
+ static int xe_ttm_sys_mgr_new(struct ttm_resource_manager *man,
+ 			      struct ttm_buffer_object *tbo,
+ 			      const struct ttm_place *place,
+@@ -38,10 +67,13 @@ static int xe_ttm_sys_mgr_new(struct ttm_resource_manager *man,
+ 		return -ENOMEM;
+ 
+ 	node->tbo = tbo;
++	/* Before the use counts it, so that no one sees it as the GPU's own. */
++	if (xe_ttm_sys_imported(tbo))
++		xe_ttm_sys_import(man, tbo->base.size);
+ 	ttm_resource_init(tbo, place, &node->base.base);
+ 
+ 	if (!(place->flags & TTM_PL_FLAG_TEMPORARY) &&
+-	    ttm_resource_manager_usage(man) > (man->size << PAGE_SHIFT)) {
++	    xe_ttm_sys_full(man, tbo)) {
+ 		r = -ENOSPC;
+ 		goto err_fini;
+ 	}
+@@ -56,6 +88,8 @@ static int xe_ttm_sys_mgr_new(struct ttm_resource_manager *man,
+ 
+ err_fini:
+ 	ttm_resource_fini(man, &node->base.base);
++	if (xe_ttm_sys_imported(tbo))
++		xe_ttm_sys_import(man, -(s64)tbo->base.size);
+ 	kfree(node);
+ 	return r;
+ }
+@@ -64,8 +98,12 @@ static void xe_ttm_sys_mgr_del(struct ttm_resource_manager *man,
+ 			       struct ttm_resource *res)
+ {
+ 	struct xe_ttm_sys_node *node = to_xe_ttm_sys_node(res);
++	const bool imported = xe_ttm_sys_imported(res->bo);
++	const size_t bytes = res->size;
+ 
+ 	ttm_resource_fini(man, res);
++	if (imported)
++		xe_ttm_sys_import(man, -(s64)bytes);
+ 	kfree(node);
+ }
+ 
+-- 
+2.43.0
+

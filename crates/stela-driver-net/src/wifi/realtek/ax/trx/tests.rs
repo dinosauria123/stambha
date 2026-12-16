@@ -207,3 +207,48 @@ fn trx_init_runs_dmac_cmac_then_imr() {
     let rpr = pos(|op| matches!(op, Op::W32(0x9408, _)));
     assert!(dle < cmac && cmac < wdrls && wdrls < err && err < rpr);
 }
+
+#[test]
+fn rtl8852b_trx_init_uses_its_imr_table_and_no_8852c_tail() {
+    let mut m = RegisterModel::new();
+    m.on_read(0x8D00, Box::new(|_: &mut RegisterModel| 3));
+    m.on_read(0x9100, Box::new(|_: &mut RegisterModel| 3));
+    m.set32(0x8400, 0x6000_0000);
+    m.set32(0xC000, 0x4000_0000);
+    m.set32(0x8A9C, 446);
+    m.on_read(
+        0x9E10,
+        Box::new(|m: &mut RegisterModel| m.get32(0x9E10) | 0x8000_0000),
+    );
+    m.on_read(
+        0xCE34,
+        Box::new(|m: &mut RegisterModel| m.get32(0xCE34) & !0x100),
+    );
+    m.on_read(
+        0xCE3C,
+        Box::new(|m: &mut RegisterModel| m.get32(0xCE3C) & !0x3),
+    );
+    init_variant(&mut m, Variant::Rtl8852B).unwrap();
+    let writes = m.writes();
+    // rtw8852b_imr_info: WDRLS set 0x3327, SEC_DEBUG bit 3, TXPKTCTL at
+    // 0x9F1C/0x9F2C, CDMA through R_AX_DLE_CTRL, RMAC at 0xCEF4.
+    assert!(writes.contains(&Op::W32(0x9430, 0x3327)));
+    assert!(writes.contains(&Op::W32(0x9D1C, 0x8)));
+    assert!(writes.contains(&Op::W32(0x9F1C, 0x0101)));
+    assert!(writes.contains(&Op::W32(0x9F2C, 0x0303)));
+    assert!(writes.contains(&Op::W32(0xC800, 0x0000_C000)));
+    assert!(writes.contains(&Op::W32(0xCEF4, 0x000E_4000)));
+    // None of the RTL8852C's registers: its TXPKTCTL, second CDMA, V1 PHY
+    // info, RX error IMR, and the RTS static check clear.
+    for reg in [0x9F78, 0x9FB8, 0xC870, 0xCCF8, 0xCEF8] {
+        assert!(
+            !writes
+                .iter()
+                .any(|op| matches!(op, Op::W32(r, _) if *r == reg)),
+            "{reg:#x}"
+        );
+    }
+    // err_imr_ctrl and set_host_rpr close it, as for the RTL8852C but its
+    // tail.
+    assert_eq!(writes.last(), Some(&Op::W32(0x9414, 0x00FF_001E)));
+}

@@ -229,6 +229,7 @@ pub(super) unsafe fn with_legacy_policy<T, Q: BootIo, B: BiosIo, O: CountryIo + 
             board: parts.board,
             selection: parts.selection,
             channels: parts.channels,
+            world: parts.world,
             native: power.phy.scan.native,
         },
         channel,

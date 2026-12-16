@@ -451,5 +451,107 @@ pub fn set_txpwr<I: AxIo + ?Sized>(
     set_txpwr_sar_diff(io)
 }
 
+/// `rtw8852bx_bb_set_tx_shape_dfir`'s parameters (rtw8852b_common.c:
+/// 1283-1291), each written whole (`__DFIR_CFG_MASK` 0xFFFFFFFF) to
+/// `R_TXFIR0 + 4 * i` (0x2300..0x231C).
+const DFIR_FLAT_8852B: [u32; 8] = [
+    0x023D_23FF,
+    0x0029_B354,
+    0x000F_C1C8,
+    0x00FD_B053,
+    0x00F8_6F9A,
+    0x06FA_EF92,
+    0x00FE_5FCC,
+    0x00FF_DFF5,
+];
+const DFIR_SHARP_8852B: [u32; 8] = [
+    0x023D_83FF,
+    0x002C_636A,
+    0x0013_F204,
+    0x0000_8090,
+    0x00F8_7FB0,
+    0x06F9_9F83,
+    0x00FD_BFBA,
+    0x0000_3FF5,
+];
+const DFIR_SHARP_14_8852B: [u32; 8] = [
+    0x023B_13FF,
+    0x001C_42DE,
+    0x00FD_B0AD,
+    0x00F6_0F6E,
+    0x00FD_8F92,
+    0x0602_D011,
+    0x0001_C02C,
+    0x00FF_F00A,
+];
+const R_TXFIR0: u32 = 0x2300;
+/// `R_DCFO_OPT` / `B_TXSHAPE_TRIANGULAR_CFG` [25:24] (reg.h:9513-9515).
+const R_DCFO_OPT: u32 = 0x4494;
+const B_TXSHAPE_TRIANGULAR_CFG: u32 = 0x0300_0000;
+
+/// `rtw8852bx_set_tx_shape` (rtw8852b_common.c:1320-1333): on 2.4 GHz the
+/// CCK filter of `rtw8852bx_bb_set_tx_shape_dfir` (:1269-1318) for the CCK
+/// index (sharp_14 on channel 14, else flat for index 0 and sharp for any
+/// other), eight whole-word read-modify-writes; then the OFDM index into the
+/// triangular TX shape field. The RTL8852B has no TSSI bandedge table and
+/// no post-DPD DAC compensation write.
+fn set_tx_shape_8852b<I: AxIo + ?Sized>(
+    io: &mut I,
+    t: &TxPowerTables,
+    regds: Regds,
+    chan: &Chan,
+) -> Result<(), AxError> {
+    let regd = regds.txpwr(chan.band) as u8;
+    let tx_shape_cck = t.tx_shape(chan.band, RS_CCK, regd);
+    let tx_shape_ofdm = t.tx_shape(chan.band, RS_OFDM, regd);
+    if chan.band == HwBand::G2 && chan.channel <= 14 {
+        let param = match chan.channel {
+            14 => &DFIR_SHARP_14_8852B,
+            _ if tx_shape_cck == 0 => &DFIR_FLAT_8852B,
+            _ => &DFIR_SHARP_8852B,
+        };
+        for (i, &v) in param.iter().enumerate() {
+            bb::field32(io, R_TXFIR0 + 4 * i as u32, u32::MAX, v)?;
+        }
+    }
+    bb::field32(
+        io,
+        R_DCFO_OPT,
+        B_TXSHAPE_TRIANGULAR_CFG,
+        u32::from(tx_shape_ofdm),
+    )
+}
+
+/// `rtw8852bx_set_txpwr` (`__rtw8852bx_set_txpwr`, rtw8852b_common.c:
+/// 1367-1377) on PHY 0 for `chan`, from `t` at the regulatory indices
+/// `regds`: by rate, offsets, TX shape ([`set_tx_shape_8852b`]), limit and
+/// RU limit (the generic AX writes the RTL8852C's [`set_txpwr`] runs, with
+/// the same `txpwr_factor_rf` 2 and `_mac` 1, rtw8852b.c:983-985), then
+/// `rtw8852bx_set_txpwr_diff` (:1356-1365). That is
+/// `rtw8852bx_set_txpwr_ref(pwr_ofst)` with `pwr_ofst` the antenna gain
+/// offset (0 without ACPI) plus `rtw8852bx_get_txpwr_sar_diff` (:1335-1354),
+/// path A's SAR ceiling minus path B's in BB units, 0 as both are
+/// `RTW89_SAR_TXPWR_MAC_MAX` without a SAR source; so it is the zero
+/// reference [`dm::set_txpwr_ctrl`] writes. Unlike the RTL8852C, no SAR
+/// ceiling is written.
+///
+/// A channel [`Chan::new20`] would not build is refused before any I/O.
+pub fn set_txpwr_8852b<I: AxIo + ?Sized>(
+    io: &mut I,
+    t: &TxPowerTables,
+    regds: Regds,
+    chan: &Chan,
+) -> Result<(), AxError> {
+    if Chan::new20(chan.band, chan.channel).ok() != Some(*chan) {
+        return Err(AxError::Phy("not a 20 MHz 2.4 or 5 GHz channel"));
+    }
+    set_txpwr_byrate(io, t, chan)?;
+    set_txpwr_offset(io, t, chan)?;
+    set_tx_shape_8852b(io, t, regds, chan)?;
+    set_txpwr_limit(io, t, regds, chan)?;
+    set_txpwr_limit_ru(io, t, regds, chan)?;
+    dm::set_txpwr_ctrl(io)
+}
+
 #[cfg(test)]
 mod tests;

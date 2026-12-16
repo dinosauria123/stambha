@@ -48,10 +48,18 @@ struct task_struct;
 /* Nor does a thread keep user registers. */
 struct pt_regs *task_pt_regs(struct task_struct *task);
 
+/* Every so often a relax brings jiffies up to the clock (kernel/linux.c). */
+void stela_linux_relax_tick(void);
+
 /* Busy-wait loops relax with x86's PAUSE, which is also a compiler barrier
- * as Linux's is. */
+ * as Linux's is. Linux's tick moves jiffies while such a loop spins; Stambha
+ * has none, so the relax itself keeps them moving, or a loop that waits on a
+ * jiffies bound and reads neither the clock nor a delay, as i2c-algo-bit's
+ * sclhi() does, never ends. Only Linux code under an entry relaxes here:
+ * stela_linux_enter() waits with its own PAUSE. */
 static __always_inline void cpu_relax(void)
 {
 	asm volatile("pause" ::: "memory");
+	stela_linux_relax_tick();
 }
 #endif

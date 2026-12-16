@@ -90,7 +90,9 @@ pub struct Management<'a> {
 }
 
 /// A data frame to send: `bytes` from its MAC header on, without FCS and
-/// without its security header, which the hardware inserts. `tid` picks its
+/// without its security header, which the hardware inserts, unless
+/// [`Chip::inserts_security_header`] says it does not, when the frame keeps
+/// it. `tid` picks its
 /// queue; `eapol` marks an EAPOL frame. `supported_rates` is the peer's, in
 /// [`Management::basic_rates`]' order: the lowest is the retry floor. `key`
 /// is the security CAM entry, key ID and packet number the frame is
@@ -132,6 +134,13 @@ pub struct HardwareKey<'a> {
 pub trait Chip {
     /// The chip's own address.
     fn mac(&self) -> Mac;
+    /// Whether the hardware inserts a Protected data frame's CCMP header
+    /// (rtw89's `hw_sec_hdr`), so [`Data::bytes`] goes without it; when not,
+    /// the frame keeps the header the host reserved
+    /// (`IEEE80211_KEY_FLAG_GENERATE_IV`, `cam.c:523-524`).
+    fn inserts_security_header(&self) -> bool {
+        true
+    }
     /// What arrived since the last poll, in Linux's NAPI order: RPQ's
     /// release reports first, then RXQ's frames and reports. An error is
     /// not fatal: every step of the poll ran, every event before the

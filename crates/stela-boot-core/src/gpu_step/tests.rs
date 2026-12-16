@@ -143,10 +143,12 @@ impl Gpu {
             (_, Vendor::Nvidia) => Ok(Driven {
                 draws: true,
                 integrated: Some(false),
+                keeps_picture: false,
             }),
             (Build::Full, Vendor::Amd | Vendor::Intel) => self.table.map(|integrated| Driven {
                 draws: true,
                 integrated,
+                keeps_picture: self.vendor == AMD && self.device == 0x15d8,
             }),
             _ => Err(adapter.unavailable_reason()),
         };

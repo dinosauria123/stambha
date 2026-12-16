@@ -54,10 +54,21 @@ impl Device {
             None => self.ids(),
         }
     }
+    /// The maker and product strings for a log line naming a phone, as
+    /// "Samsung SM-G991B"; the product alone when the maker is missing or
+    /// already begins it, and the IDs when there is no product string.
+    pub fn maker_and_name(&self) -> String {
+        let name = self.name();
+        match self.manufacturer.as_deref().map(str::trim) {
+            Some(maker) if !maker.is_empty() && !name.starts_with(maker) => {
+                format!("{maker} {name}")
+            }
+            _ => name,
+        }
+    }
     /// Whether any configuration offers the phone tethering interface
     /// Linux `ipheth` drives: Apple's vendor ID with the vendor-specific
-    /// class ff, subclass fd, protocol 1. No driver here takes it
-    /// ([`super::bind::TETHERING`]).
+    /// class ff, subclass fd, protocol 1. The driver is [`super::iphone`].
     pub fn offers_tethering(&self) -> bool {
         const APPLE: u16 = 0x05ac;
         u16::from_le_bytes([self.descriptor[8], self.descriptor[9]]) == APPLE

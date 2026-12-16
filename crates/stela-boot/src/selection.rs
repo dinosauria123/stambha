@@ -784,10 +784,17 @@ fn route_checked(
             };
             // An internal SSD without its iBootSystemContainer boots nothing,
             // recoveryOS included: it waits for the restore that creates it.
-            if retargeted.is_none() && blank(&disk, part, pending).map_err(refuse)? {
+            // An unfinished update's journal hides the Mac's containers from
+            // everything but the engine, which settles it before it reads the
+            // disk: neither a blank disk nor a missing system is concluded.
+            let journal = text
+                .split_ascii_whitespace()
+                .any(|word| word == stela_loader::mount_interface::UNDO_JOURNAL_OPTION);
+            if retargeted.is_none() && !journal && blank(&disk, part, pending).map_err(refuse)? {
                 return Err(Refusal::BlankDisk);
             }
             if matches!(selection.target, boot_selection::Target::MacOs { .. })
+                && !journal
                 && !installed(&disk, part, selection.volume.as_ref(), pending).map_err(refuse)?
             {
                 selection.missing_boot_media();

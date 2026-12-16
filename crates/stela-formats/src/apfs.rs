@@ -21,7 +21,9 @@ use stela_contracts::bytes::{get_array, get_le16, get_le32, get_le64};
 pub mod btree;
 pub mod container;
 pub mod decmpfs;
+pub mod kept;
 pub mod object;
+pub mod space;
 pub mod volume;
 
 pub use container::Container;
@@ -32,6 +34,8 @@ pub const PARTITION_TYPE: &str = "7C3457EF-0000-11AA-AA11-00306543ECAC";
 /// The iBootSystemContainer (`Apple_APFS_ISC`) partition type: iSCPreboot,
 /// xART and Hardware.
 pub const ISC_PARTITION_TYPE: &str = "69646961-6700-11AA-AA11-00306543ECAC";
+/// The GPT type of the recoveryOS container (`Apple_APFS_Recovery`).
+pub const RECOVERY_PARTITION_TYPE: &str = "52637672-7900-11AA-AA11-00306543ECAC";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApfsError {
@@ -147,6 +151,18 @@ pub fn typed_partitions<R: ReadAt>(
     source: &mut R,
     type_guid: gpt::Guid,
 ) -> Result<Option<Vec<(u64, gpt::Guid)>>> {
+    Ok(partition_table(source)?.map(|(sector, table)| {
+        table
+            .partitions
+            .iter()
+            .filter(|partition| partition.type_guid == type_guid)
+            .map(|partition| (partition.first_lba * sector, partition.unique_guid))
+            .collect()
+    }))
+}
+
+/// `source`'s GUID partition table and the block size it was found at.
+fn partition_table<R: ReadAt>(source: &mut R) -> Result<Option<(u64, gpt::Table)>> {
     let io = |error: R::Error| ApfsError::Io(format!("{error:?}"));
     for sector in SECTOR_SIZES {
         let disk = gpt::Disk {
@@ -167,14 +183,7 @@ pub fn typed_partitions<R: ReadAt>(
             .map_err(io)?;
         let table = gpt::parse_entries(&info, &entries)
             .map_err(|_| ApfsError::Malformed("GUID partition table entries"))?;
-        return Ok(Some(
-            table
-                .partitions
-                .iter()
-                .filter(|partition| partition.type_guid == type_guid)
-                .map(|partition| (partition.first_lba * sector, partition.unique_guid))
-                .collect(),
-        ));
+        return Ok(Some((sector, table)));
     }
     Ok(None)
 }
@@ -338,7 +347,7 @@ pub(crate) mod tests {
     }
 
     /// [`on_gpt`] with the partition type `type_guid`.
-    fn on_typed_gpt(container: &[u8], unique: gpt::Guid, type_guid: &str) -> Memory {
+    pub(crate) fn on_typed_gpt(container: &[u8], unique: gpt::Guid, type_guid: &str) -> Memory {
         const BLOCK: u64 = 512;
         const FIRST: u64 = 2048;
         let blocks = FIRST + (container.len() as u64).div_ceil(BLOCK) + FIRST;

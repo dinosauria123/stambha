@@ -124,6 +124,34 @@ pub fn integrated(adapter: &Adapter) -> bool {
     entry(adapter.device).is_some_and(|(_, apu)| apu)
 }
 
+/// PCI device ID of Picasso's graphics, which Dali's (Raven 2) share.
+const PICASSO: u16 = 0x15d8;
+
+/// Who takes the adapter from the firmware: amdgpu at its probe where the
+/// GPU has no function-local reset. Picasso's offers a Function Level Reset,
+/// which Linux does not give it before amdgpu binds it: after one of the
+/// claim's, amdgpu found the GPU not posted, ran its video BIOS's init, and
+/// its PSP never answered the first firmware load (SDMA0), on a Ryzen 5
+/// 3400G and a Ryzen 7 3750H. So amdgpu takes it as firmware left it, as it
+/// takes the APUs that offer no such reset.
+pub fn takeover(adapter: &Adapter) -> crate::cold::Takeover {
+    if adapter.device == PICASSO {
+        crate::cold::Takeover::Driver
+    } else {
+        crate::cold::Takeover::DriverWithoutFunctionReset
+    }
+}
+
+/// Whether the firmware's picture on the adapter shows a discrete GPU's
+/// frames better than amdgpu does: Picasso's, which amdgpu started on no
+/// boot so far, so a laptop's panel wired to it went dark (Ryzen 7 3750H
+/// beside a GTX 1650), where the picture showed them by copy as long as the
+/// image held no amdgpu. To go once a boot without the claim's reset
+/// ([`takeover`]) starts it.
+pub fn keeps_picture(adapter: &Adapter) -> bool {
+    adapter.device == PICASSO
+}
+
 /// The name amdgpu's interface gives the family `family`
 /// (`AMDGPU_FAMILY_*` without its prefix), which its device query answers.
 pub fn family_name(family: u32) -> Option<&'static str> {

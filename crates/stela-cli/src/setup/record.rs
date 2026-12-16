@@ -1,7 +1,8 @@
 //! The setup record, `EFI/stela/setup.json`: what setup wrote, read by every
 //! later command and written before each change.
 use super::{
-    CHOICES_PATH, CHOOSER_SECONDS, Environment, InstallImage, LOADER_PATH, RECORD, addresses,
+    CHOICES_PATH, CHOOSER_SECONDS, Environment, InstallImage, LOADER_PATH, RECORD, added,
+    addresses,
     bundle::{self, Kind},
     ecid::Ecid,
     host::Host,
@@ -40,7 +41,8 @@ pub(super) struct Record {
     pub(super) bundle_directory: PathBuf,
     /// Directories setup created on the payload volume, deepest first.
     pub(super) created_directories: Vec<PathBuf>,
-    /// `stela.cfg`.
+    /// `stela.cfg` as setup wrote it, without what the user added to the
+    /// file ([`super::added`]).
     pub(super) options: String,
     pub(super) complete: bool,
     /// Schema 3: the PC's own disk; read into `installs`.
@@ -248,7 +250,27 @@ impl Record {
 
     /// The option line that boots `install`.
     pub(super) fn boot_line(&self, install: &machines::Install) -> Result<String> {
-        Ok(self.line(install.disk.options(install.ecid)?))
+        let mut system = install.disk.options(install.ecid)?;
+        system.undo_journal = self.journal_partition()?;
+        Ok(self.line(system))
+    }
+
+    /// The data partition that holds the undo journal's files, when there
+    /// are any (`setup::journal`): every boot settles the journal first.
+    pub(super) fn journal_partition(&self) -> Result<Option<stela_runtime::pc::gpt::Guid>> {
+        if !super::journal::present(&self.volume) {
+            return Ok(None);
+        }
+        let Some(medium) = self.active_medium() else {
+            return Ok(None);
+        };
+        Ok(Some(
+            medium
+                .partition_guid
+                .parse()
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("data partition {}", medium.partition_guid))?,
+        ))
     }
 
     /// `stela.cfg`: the default install. Every setup this `stela` reads
@@ -319,6 +341,11 @@ impl Record {
         if self.restore_bundle(kind, install.ecid).is_none() {
             return Ok(None);
         }
+        // An update restore runs only under an undo journal.
+        let journal = self.journal_partition()?;
+        if kind == Kind::Update && journal.is_none() {
+            return Ok(None);
+        }
         let restore = bundle::firmware_path_of(bundle::Identity {
             kind,
             build: &self.build,
@@ -329,7 +356,11 @@ impl Record {
         medium.restore_from(&mut system)?;
         system.update_restore = kind == Kind::Update;
         system.verify_on_read = self.verify_on_read;
-        system.development_restore = kind == Kind::Restore;
+        // Setup installs as a development board, and an update keeps it.
+        system.development_restore = true;
+        if kind == Kind::Update {
+            system.undo_journal = journal;
+        }
         Ok(Some(self.line(system)))
     }
 
@@ -411,6 +442,7 @@ impl Record {
         }))
     }
 
+    /// Setup's own startup choices, without what the user added.
     pub(super) fn choices_text(&self) -> Result<Option<String>> {
         self.choices()?
             .map(|choices| choices.encode().map_err(anyhow::Error::msg))
@@ -466,7 +498,19 @@ pub(super) fn remove_bundles(record: &Record, stale: &[bundle::Bundle]) -> Resul
     Ok(())
 }
 
-/// Write `stela.cfg`, the startup choices and the entry for the record.
+/// `stela.cfg` and the startup choices for the record, with the options
+/// the user added to the files on the stick.
+pub(super) fn settings(record: &Record) -> Result<added::Settings> {
+    let read = |path: &str| fs::read_to_string(record.esp.join(path)).ok();
+    added::settings(
+        record,
+        read(efi::OPTIONS).as_deref(),
+        read(CHOICES_PATH).as_deref(),
+    )
+}
+
+/// Write `stela.cfg`, the startup choices and the entry for the record;
+/// the options the user added to them stay.
 pub(super) fn publish(record: &mut Record) -> Result<()> {
     if record.bundles.iter().all(|bundle| bundle.processors == 0) {
         let generation = record.generation();
@@ -483,12 +527,19 @@ pub(super) fn publish(record: &mut Record) -> Result<()> {
             }
         }
     }
+    // Before the record takes setup's new line: the old one tells what the
+    // user added from what setup wrote.
+    let settings = settings(record)?;
     record.options = record.options_text()?;
-    let choices = record.choices_text()?;
     let tool = record.esp.join(LOADER_PATH);
-    efi::add_mount(&record.esp, &fs::read(&tool)?, None, Some(&record.options))?;
+    efi::add_mount(
+        &record.esp,
+        &fs::read(&tool)?,
+        None,
+        Some(&settings.options),
+    )?;
     let path = record.esp.join(CHOICES_PATH);
-    match choices {
+    match settings.choices {
         Some(text) => efi::write_atomic(&path, text.as_bytes(), false)?,
         None if path.exists() => fs::remove_file(&path)?,
         None => {}

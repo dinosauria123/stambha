@@ -22,15 +22,8 @@ impl Descriptor {
         {
             return Err(BlockError::Unsupported("invalid SuperSpeed hub descriptor"));
         }
-        let characteristics = u16::from_le_bytes([bytes[3], bytes[4]]);
-        if characteristics & !0x1f != 0
-            || characteristics & 3 == 3
-            || characteristics & 0x18 == 0x18
-        {
-            return Err(BlockError::Unsupported(
-                "reserved SuperSpeed hub characteristics",
-            ));
-        }
+        // wHubCharacteristics is not checked, as in `hub_configure`: every
+        // port's power is switched on whatever it says.
         let notification = usize::from(bytes[2] + 1).div_ceil(8);
         if usize::from(endpoint.max_packet & 0x7ff) < notification
             || endpoint
@@ -51,7 +44,8 @@ impl Descriptor {
 }
 
 /// `get_hub_descriptor` for USB2: the reply needs only DeviceRemovable,
-/// whose bit zero is the hub's. PortPwrCtrlMask and bLength are not checked.
+/// whose bit zero is the hub's. PortPwrCtrlMask, bLength and the reserved
+/// values of wHubCharacteristics are not checked.
 pub(in crate::usb::xhci) struct Usb2Descriptor {
     pub ports: u8,
     pub power_good_us: u64,
@@ -75,13 +69,11 @@ impl Usb2Descriptor {
                 "USB2 hub descriptor lacks DeviceRemovable",
             ));
         }
+        // `hub_configure` refuses no value: both power switching bits set is
+        // a hub with no power switching (USB 1.0), both over-current bits
+        // set one with no over-current protection, and the high byte is
+        // ignored. A Logitech G15 keyboard's own hub has such a value.
         let characteristics = u16::from_le_bytes([bytes[3], bytes[4]]);
-        if characteristics & !0xff != 0
-            || characteristics & 3 == 3
-            || characteristics & 0x18 == 0x18
-        {
-            return Err(BlockError::Unsupported("reserved USB2 hub characteristics"));
-        }
         if usize::from(endpoint.max_packet & 0x7ff) < usize::from(bytes[2] + 1).div_ceil(8) {
             return Err(BlockError::Unsupported(
                 "USB2 hub status bitmap exceeds endpoint",

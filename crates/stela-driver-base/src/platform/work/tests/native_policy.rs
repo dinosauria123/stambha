@@ -716,6 +716,56 @@ fn minimum_sixteen_slot_queue_reserves_foreground_after_general_saturation() {
     assert_eq!(cpu.flags(), 0x202);
 }
 
+/// An ACPI call's dispatcher has not entered the scope Linux tasks need:
+/// a ready task, a due service and queued firmware work all wait for the
+/// next ordinary step, wherever the round robin stands.
+#[test]
+fn a_foreground_call_alone_runs_no_other_ready_task() {
+    for alone in [false, true] {
+        let (executor, f, cpu, dropped) = setup();
+        let r = executor.runtime();
+        let count = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let peers = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let (own, peer) = (
+            Arc::as_ptr(&count) as *mut c_void,
+            Arc::as_ptr(&peers) as *mut c_void,
+        );
+        // The round robin's cursor leaves the foreground task behind.
+        // SAFETY: this test keeps both counters until every callback returned.
+        unsafe { r.queue.execute(Kind::General, count_queued, peer) }.unwrap();
+        assert_eq!(r.step(), Ok(true));
+        assert_eq!(peers.load(Ordering::Relaxed), 1);
+        // SAFETY: as above.
+        unsafe {
+            r.start_service(count_queued, peer).unwrap();
+            r.queue.execute(Kind::General, count_queued, peer).unwrap();
+            r.queue.execute_gpe(count_queued, peer).unwrap();
+        }
+        let deadline = cpu.ticks() + 1_000_000_000;
+        // SAFETY: as above.
+        unsafe {
+            if alone {
+                r.call_foreground_alone(count_queued, own, deadline)
+            } else {
+                r.call_foreground(count_queued, own, deadline)
+            }
+        }
+        .unwrap();
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        if alone {
+            assert_eq!(peers.load(Ordering::Relaxed), 1);
+        } else {
+            assert!(peers.load(Ordering::Relaxed) > 1);
+        }
+        // Nothing that waited is lost.
+        f.finish();
+        assert_eq!(peers.load(Ordering::Relaxed), 4);
+        drop(executor);
+        assert_eq!(dropped.load(Ordering::Relaxed), 16);
+        assert_eq!(cpu.flags(), 0x202);
+    }
+}
+
 mod protected_gpe;
 
 mod stack_profile;

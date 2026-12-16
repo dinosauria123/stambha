@@ -371,6 +371,10 @@ pub mod window {
         /// plugin, one of the `BUNDLE_` answers, before it publishes the
         /// accelerator.
         BUNDLE = 0x68;
+        /// Control: a store gives macOS's pointer settings, when they
+        /// change: the trackpad's tracking speed in bits 0 to 23, and the
+        /// fields at the `POINTER_` shifts.
+        POINTER = 0x70;
 
         /// Gate: a store names a call record.
         CALL = 0x00;
@@ -383,6 +387,17 @@ pub mod window {
         FAULT_NOT_RAM = 2;
         /// `FAULT`: the caller's translation is one the model lacks.
         FAULT_UNSUPPORTED = 3;
+
+        /// `POINTER`: a tracking speed (16.16 fixed point, 24 bits) macOS
+        /// states none of, or a negative one.
+        POINTER_SPEED_NONE = 0xff_ffff;
+        /// `POINTER`: where the mouse's tracking speed is.
+        POINTER_MOUSE_SHIFT = 24;
+        /// `POINTER`: where the corner of a secondary click is, 2 bits: 0
+        /// none, 1 bottom left, 2 bottom right.
+        POINTER_CORNER_SHIFT = 48;
+        /// `POINTER`: where Tap to click is, 2 bits: 0 unknown, 1 off, 2 on.
+        POINTER_CLICKING_SHIFT = 50;
 
         /// `BUNDLE`: every file of the plugin was the kext's.
         BUNDLE_CURRENT = 1;

@@ -36,12 +36,15 @@
 use super::command::Session;
 use super::io::{AxError, AxIo};
 use super::receive::{Event, Received};
+use super::variant::Variant;
 use super::vif::MAC_ID;
 use crate::wifi::frame::header_len;
 use alloc::vec::Vec;
 
 /// 8852C's `bacam_num` (`rtw8852c.c:3221`): the static BA CAM's entries.
 pub const BA_CAM_ENTRIES: usize = 8;
+/// 8852B's `bacam_num` (rtw8852b.c:1017).
+pub const BA_CAM_ENTRIES_8852B: usize = 2;
 /// `IEEE80211_NUM_TIDS`, the TIDs a station's statistics keep.
 pub const TIDS: usize = 16;
 /// `RTW89_SEC_KEY_TYPE_CCMP128` to `_GCMP256` (`core.h:321-324`): the
@@ -78,13 +81,17 @@ impl BaCam {
     /// any other TID gets `None` (`-ENOSPC`), as does 0 or 5 when every
     /// entry holds 0 or 5.
     pub fn acquire(&mut self, tid: u8) -> Option<u8> {
-        let entry = match self.tids.iter().position(Option::is_none) {
+        self.acquire_within(tid, BA_CAM_ENTRIES)
+    }
+
+    /// [`BaCam::acquire`] over the first `entries` entries, the chip's
+    /// `bacam_num`.
+    fn acquire_within(&mut self, tid: u8, entries: usize) -> Option<u8> {
+        let tids = &self.tids[..entries.min(BA_CAM_ENTRIES)];
+        let entry = match tids.iter().position(Option::is_none) {
             Some(free) => free,
             None if tid == 0 || tid == 5 => {
-                let taken = self
-                    .tids
-                    .iter()
-                    .position(|held| !matches!(held, Some(0 | 5)))?;
+                let taken = tids.iter().position(|held| !matches!(held, Some(0 | 5)))?;
                 self.unlist(taken as u8);
                 taken
             }
@@ -260,7 +267,11 @@ impl RxStats {
 /// RX_START's BA CAM for `tid` from `ssn` with a window of `window`:
 /// [`BaCam::acquire`], then its H2C through `session` without a wait;
 /// frames drained meanwhile go to `sink`. Without a free entry nothing is
-/// sent. A failed send is returned with the entry still taken.
+/// sent. A failed send is returned with the entry still taken. On the
+/// session's RTL8852BE only its two entries are taken, and its H2C is its
+/// `RTW89_BACAM_V0` form ([`super::h2c::H2c::ba_cam`]); its core start set
+/// up no dynamic BA CAM, which `rtw89_fw_h2c_ba_cam`'s "hardware can create
+/// dynamic BA CAM automatically" still covers past them.
 ///
 /// # Safety
 /// The contract of `Ch12::submit` and `Rxq::poll` for `io` and `session`'s
@@ -274,7 +285,11 @@ pub unsafe fn start<I: AxIo + ?Sized>(
     window: u16,
     sink: &mut dyn FnMut(Event<'_>),
 ) -> Result<(), AxError> {
-    let Some(entry) = cam.acquire(tid) else {
+    let entries = match session.rings().variant() {
+        Variant::Rtl8852C => BA_CAM_ENTRIES,
+        Variant::Rtl8852B => BA_CAM_ENTRIES_8852B,
+    };
+    let Some(entry) = cam.acquire_within(tid, entries) else {
         return Ok(());
     };
     let packet = session.h2c.ba_cam(MAC_ID, tid, ssn, window, entry, true);

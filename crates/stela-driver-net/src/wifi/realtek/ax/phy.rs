@@ -21,6 +21,8 @@
 //! `rtw8852c_rfk_init` (rtw8852c.c:1985-1997: [`rfk::rck`], [`rfk::dack`],
 //! [`rfk::rx_dck`]), then the [`dm`] tail; it returns what they read back
 //! and which polls timed out ([`RfkReport`], spec S16).
+//! [`calibrate_variant`] runs the RTL8852BE's own `rtw89_phy_dm_init`
+//! (its chip ops and `rtw8852b_rfk_init`, [`rfk_8852b`]) in the same steps.
 //!
 //! Where Linux carries on with a half-configured radio (an RFE type no
 //! radio branch takes, an RF write SWSI dropped, an XTAL SI command that
@@ -32,14 +34,16 @@
 use super::bb::{self, BbGain};
 use super::coex;
 use super::command;
-use super::efuse::PhyEfuse;
+use super::efuse::{PhyEfuse, RxGain};
 use super::elements::{PhyTables, Radio, Reg2, RfPath};
 use super::h2c::H2c;
+use super::h2creg::H2cReg;
 use super::io::{AxError, AxIo};
 use super::pci::Rings;
 use super::radio::{self, RfAt};
 use super::rf::{self, RFREG_MASK};
-use super::{dm, rfk, sys};
+use super::variant::Variant;
+use super::{dm, rfk, rfk_8852b, sys};
 use core::fmt;
 
 /// `RR_CFGCH` (reg.h:8581), the RF register the radio tables write last on
@@ -60,15 +64,18 @@ pub struct PhyReport {
     pub bb: u16,
     /// BB gain table entries decoded.
     pub bb_gain: u16,
-    /// Radio table entries applied, by slot: path B, then path A.
+    /// Radio table entries applied, path B then path A (the RTL8852C's slot
+    /// order; the RTL8852B's slots are swapped into it).
     pub rf: [u16; 2],
     /// RF register words stored and sent in RF_REG pages, by slot.
     pub rf_words: [u16; 2],
     /// RF 0x18 read back, path A then path B.
     pub rf18: [u32; 2],
-    /// `R_AX_GNT_VAL_V1` (0xDA4C) after the coex init.
+    /// `R_AX_GNT_VAL_V1` (0xDA4C) after the coex init; on the RTL8852B,
+    /// `R_AX_GNT_VAL` read through the LTE window (RFC bits b2-b5).
     pub gnt: u32,
-    /// `R_AX_GNT_SW_CTRL` (0xDA48) read back after the coex init.
+    /// `R_AX_GNT_SW_CTRL` (0xDA48) read back after the coex init; on the
+    /// RTL8852B, LTE `R_AX_LTE_SW_CFG_1`.
     pub gnt_sw: u32,
     /// `R_AX_GNT_VAL_V1` sampled before the coex init.
     pub gnt_before: u32,
@@ -214,6 +221,17 @@ struct Required<'a> {
 }
 
 fn required<'a>(t: &PhyTables<'a>) -> Result<Required<'a>, AxError> {
+    required_variant(t, Variant::Rtl8852C)
+}
+
+/// [`required`] for `variant`: the pinned RTL8852B file carries RADIO_A in
+/// slot 0 and RADIO_B in slot 1 (the RTL8852C's has them the other way
+/// round), and Linux configures slot 0 first either way (phy.c:2020-2023).
+fn required_variant<'a>(t: &PhyTables<'a>, variant: Variant) -> Result<Required<'a>, AxError> {
+    let (first, second) = match variant {
+        Variant::Rtl8852C => (RfPath::B, RfPath::A),
+        Variant::Rtl8852B => (RfPath::A, RfPath::B),
+    };
     let bb = t.bb.ok_or(AxError::Phy("firmware carries no BB table"))?;
     let bb_gain = t
         .bb_gain
@@ -221,10 +239,13 @@ fn required<'a>(t: &PhyTables<'a>) -> Result<Required<'a>, AxError> {
     let nctl = t
         .nctl
         .ok_or(AxError::Phy("firmware carries no NCTL table"))?;
-    let b = t.radio[0].ok_or(AxError::Phy("firmware carries no radio table for slot 0"))?;
-    let a = t.radio[1].ok_or(AxError::Phy("firmware carries no radio table for slot 1"))?;
-    if b.path != RfPath::B || a.path != RfPath::A {
-        return Err(AxError::Phy("firmware radio slots are not B then A"));
+    let slot0 = t.radio[0].ok_or(AxError::Phy("firmware carries no radio table for slot 0"))?;
+    let slot1 = t.radio[1].ok_or(AxError::Phy("firmware carries no radio table for slot 1"))?;
+    if slot0.path != first || slot1.path != second {
+        return Err(AxError::Phy(match variant {
+            Variant::Rtl8852C => "firmware radio slots are not B then A",
+            Variant::Rtl8852B => "firmware radio slots are not A then B",
+        }));
     }
     if t.radio[2..].iter().any(Option::is_some) {
         return Err(AxError::Phy(
@@ -235,8 +256,14 @@ fn required<'a>(t: &PhyTables<'a>) -> Result<Required<'a>, AxError> {
         bb,
         bb_gain,
         nctl,
-        radio: [b, a],
+        radio: [slot0, slot1],
     })
+}
+
+/// [`check_tables`] for `variant`: the RTL8852BE's file has radio A in slot
+/// 0 and B in slot 1 ([`required_variant`]).
+pub fn check_tables_variant(t: &PhyTables<'_>, variant: Variant) -> Result<(), AxError> {
+    required_variant(t, variant).map(|_| ())
 }
 
 /// Spec S3: the file carries BB, BB gain, NCTL and two radio tables, slot 0
@@ -287,10 +314,14 @@ pub unsafe fn init_radio<I: AxIo + ?Sized>(
     efuse: &PhyEfuse,
     cv: u8,
 ) -> Result<(PhyReport, BbGain), PhyError> {
-    let t = required(tables).map_err(at("phy tables"))?;
+    // The rings carry the chip: an RTL8852BE's steps are its own chip ops,
+    // the RTL8852CE's run unchanged.
+    let variant = rings.variant();
+    let t = required_variant(tables, variant).map_err(at("phy tables"))?;
     let rfe = efuse.rfe_type;
-    sys::reset_bb_rf(io).map_err(at("bb rf reset"))?;
-    let bb = bb::init_bb_reg(io, &t.bb, &t.bb_gain, rfe, cv).map_err(at("bb init"))?;
+    sys::reset_bb_rf_variant(io, variant).map_err(at("bb rf reset"))?;
+    let bb =
+        bb::init_bb_reg_variant(io, variant, &t.bb, &t.bb_gain, rfe, cv).map_err(at("bb init"))?;
     // SAFETY: the caller's contract is `init_rf_reg`'s (`Ch12::submit`'s),
     // word for word.
     let rf =
@@ -302,26 +333,32 @@ pub unsafe fn init_radio<I: AxIo + ?Sized>(
         })?;
     // Stela's own sample of the grant before the coex init sets it; it is
     // part of that step.
-    let gnt_before = coex::gnt(io).map_err(at("coex init"))?;
-    coex::init(io, rfe).map_err(at("coex init"))?;
+    let gnt_before = coex::gnt_variant(io, variant).map_err(at("coex init"))?;
+    coex::init_variant(io, variant, rfe).map_err(at("coex init"))?;
     let report = |io: &mut I, rings: &mut Rings| -> Result<PhyReport, AxError> {
         let rf18 = [
             rf::read_rf(io, RfPath::A, RR_CFGCH, RFREG_MASK)?,
             rf::read_rf(io, RfPath::B, RR_CFGCH, RFREG_MASK)?,
         ];
-        let gnt = coex::gnt(io)?;
-        let gnt_sw = coex::gnt_sw(io)?;
+        let gnt = coex::gnt_variant(io, variant)?;
+        let gnt_sw = coex::gnt_sw_variant(io, variant)?;
         // SAFETY: the caller's contract is `count_c2h`'s (`Rxq::poll`'s),
         // and the OFLD_CFG wait before this polled the same RXQ, which a
         // successful `pre_init` of these rings allowed.
         let c2h_after = unsafe { command::count_c2h(io, rings) }?;
+        // The report keeps path B first, as the RTL8852C's slots are; the
+        // RTL8852B's slot 0 is path A.
+        let (applied, words) = match variant {
+            Variant::Rtl8852C => (rf.applied, rf.words),
+            Variant::Rtl8852B => ([rf.applied[1], rf.applied[0]], [rf.words[1], rf.words[0]]),
+        };
         Ok(PhyReport {
             rfe,
             xtal: efuse.xtal_cap,
             bb: bb.bb,
             bb_gain: bb.bb_gain,
-            rf: rf.applied,
-            rf_words: rf.words,
+            rf: applied,
+            rf_words: words,
             rf18,
             gnt,
             gnt_sw,
@@ -435,6 +472,119 @@ fn dm_tail<I: AxIo + ?Sized>(io: &mut I, efuse: &PhyEfuse) -> Result<(), AxError
     dm::set_txpwr_ctrl(io)?;
     dm::power_trim(io, efuse)?;
     dm::cfg_txrx_path(io)
+}
+
+/// What the RTL8852BE's `rtw89_phy_dm_init` reads beyond [`calibrate`]'s
+/// inputs: its `set_gain_offset` (in `cfg_txrx_path`) takes the efuse RX
+/// gain offsets and the phycap gain compensation, and its RX DCK pauses
+/// the TX scheduler through the firmware's register mailbox.
+pub struct Calibrate8852b<'a> {
+    /// `efuse_gain.offset` and `offset_valid` ([`super::efuse::rx_gain_8852b`]).
+    pub rx_gain: &'a RxGain,
+    /// `efuse_gain.comp` when `comp_valid`
+    /// (`super::efuse::PhyEfuse8852b::gain_comp`).
+    pub gain_comp: Option<[[i8; 5]; 2]>,
+    /// The mailbox counters, as the download left them or a later message.
+    pub h2creg: &'a mut H2cReg,
+    /// Set to [`rfk_8852b::dpk_init`]'s answer (the DPD backoff moved to
+    /// the BB), which the per-channel DPK's `dpk_gs` follows.
+    pub dpk_backoff_moved: &'a mut bool,
+}
+
+/// The chip [`calibrate_variant`] runs for, with the RTL8852BE's own inputs.
+pub enum CalibrateChip<'a> {
+    Rtl8852C,
+    Rtl8852B(Calibrate8852b<'a>),
+}
+
+/// [`calibrate`] for the chip `chip` names: the RTL8852CE's runs unchanged;
+/// the RTL8852BE's `rtw89_phy_dm_init` runs its own chip ops in the same
+/// four steps, with the same failure rules (every failure has
+/// [`PhyError::coex_up`] set):
+///
+/// 1. `"dm init"`: [`dm::stat_init_8852b`], [`dm::bb_sethw_8852b`],
+///    [`dm::env_monitor_init`], [`dm::physts_parsing_init`],
+///    [`dm::dig_init_8852b`] at cut `cv`, [`dm::cfo_init_8852b`],
+///    [`dm::edcca_init`];
+/// 2. `"nctl init"`: [`bb::init_rf_nctl_variant`];
+/// 3. `"rfk init"`: `rtw8852b_rfk_init` (rtw8852b.c:697-709):
+///    [`rfk_8852b::dpk_init`], [`rfk_8852b::rck`], [`rfk_8852b::dack`],
+///    [`rfk_8852b::rx_dck`] (a failed TX scheduler pause fails it);
+/// 4. `"dm tail"`: [`dm::set_txpwr_ctrl`], [`dm::power_trim_8852b`],
+///    [`dm::cfg_txrx_path_8852b`].
+///
+/// On the RTL8852BE the [`RfkReport`] holds: the thermals without trim,
+/// the crystal cap, the RCK codes, the DRCK code (`R_DRCK_RS` [19:15]),
+/// the ADDCK results, `rx_dck_rewrites` always 0 (its RX DCK has no
+/// recovery), `dack_timed_out[s]` set when either of side `s`'s MSBK and
+/// DADCK polls timed out, and `rx_dck_timed_out[p]` set when path `p`'s
+/// wait to leave TX mode timed out (its only RX DCK poll). The returned
+/// pair is `efuse_gain.offset_base[PHY0]` and `rssi_base[PHY0]`, as
+/// [`dm::bb_sethw_8852b`] read them, PHY 0's RPL bias first as on the
+/// RTL8852C.
+pub fn calibrate_variant<I: AxIo + ?Sized>(
+    io: &mut I,
+    tables: &PhyTables<'_>,
+    efuse: &PhyEfuse,
+    cv: u8,
+    chip: CalibrateChip<'_>,
+) -> Result<(RfkReport, [i8; 2]), PhyError> {
+    let b = match chip {
+        CalibrateChip::Rtl8852C => return calibrate(io, tables, efuse, cv),
+        CalibrateChip::Rtl8852B(b) => b,
+    };
+    let t = required_variant(tables, Variant::Rtl8852B).map_err(after_coex("phy tables"))?;
+    let dm_init = |io: &mut I| -> Result<DmInit, AxError> {
+        let thermal = dm::stat_init_8852b(io)?;
+        let bases = dm::bb_sethw_8852b(io)?;
+        dm::env_monitor_init(io)?;
+        dm::physts_parsing_init(io)?;
+        dm::dig_init_8852b(io, cv)?;
+        let xtal = dm::cfo_init_8852b(io, efuse.xtal_cap)?;
+        dm::edcca_init(io)?;
+        Ok((thermal, xtal, bases))
+    };
+    let (thermal, xtal, bases) = dm_init(io).map_err(after_coex("dm init"))?;
+    let nctl_timed_out =
+        bb::init_rf_nctl_variant(io, Variant::Rtl8852B, &t.nctl, efuse.rfe_type, cv)
+            .map_err(after_coex("nctl init"))?;
+    let h2creg = b.h2creg;
+    let backoff_moved = b.dpk_backoff_moved;
+    let mut rfk_init = || -> Result<_, AxError> {
+        *backoff_moved = rfk_8852b::dpk_init(io)?;
+        let rck = rfk_8852b::rck(io)?;
+        let dack = rfk_8852b::dack(io)?;
+        let rx_mode_timed_out = rfk_8852b::rx_dck(io, h2creg)?;
+        Ok((rck, dack, rx_mode_timed_out))
+    };
+    let ((rck, rck_timed_out), dack, rx_dck_timed_out) =
+        rfk_init().map_err(after_coex("rfk init"))?;
+    let gain = dm::GainOffset8852b {
+        rx_gain: b.rx_gain,
+        gain_comp: b.gain_comp,
+        bases,
+    };
+    let dm_tail = |io: &mut I| -> Result<(), AxError> {
+        dm::set_txpwr_ctrl(io)?;
+        dm::power_trim_8852b(io, efuse)?;
+        dm::cfg_txrx_path_8852b(io, &gain)
+    };
+    dm_tail(io).map_err(after_coex("dm tail"))?;
+    let report = RfkReport {
+        thermal,
+        xtal,
+        rck,
+        drck: dack.drck,
+        addck: dack.addck,
+        rx_dck_rewrites: [0; 2],
+        nctl_timed_out,
+        rck_timed_out,
+        drck_timed_out: dack.drck_timed_out,
+        addck_timed_out: dack.addck_timed_out,
+        dack_timed_out: dack.dack_timed_out,
+        rx_dck_timed_out,
+    };
+    Ok((report, bases))
 }
 
 #[cfg(test)]

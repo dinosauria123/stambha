@@ -457,7 +457,7 @@ mod tests {
         for chip in [Chip::Mt7921, Chip::Mt7922, Chip::Mt7925] {
             let name = match chip {
                 Chip::Mt7902 => "7902",
-                Chip::Mt7921 => "7921",
+                Chip::Mt7920 | Chip::Mt7921 => "7921",
                 Chip::Mt7922 => "7922",
                 Chip::Mt7925 => "7925",
             };

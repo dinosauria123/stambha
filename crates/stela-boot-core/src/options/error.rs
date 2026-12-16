@@ -106,6 +106,8 @@ pub enum Error {
     DuplicateHostCursor,
     I915Guc,
     DuplicateI915Guc,
+    IntelGpuDriver,
+    DuplicateIntelGpuDriver,
     DuplicateAudioHpet,
     DuplicateNativePciIoapic,
     MissingAudioMode,
@@ -283,6 +285,8 @@ impl Error {
             Self::DuplicateHostCursor => "duplicate --host-cursor",
             Self::I915Guc => "--i915-guc takes auto, off or on",
             Self::DuplicateI915Guc => "duplicate --i915-guc",
+            Self::IntelGpuDriver => "--intel-gpu-driver takes auto, i915 or xe",
+            Self::DuplicateIntelGpuDriver => "duplicate --intel-gpu-driver",
             Self::DuplicateAudioHpet => "duplicate audio HPET handoff",
             Self::DuplicateNativePciIoapic => "duplicate native PCI IOAPIC handoff",
             Self::MissingAudioMode => "missing audio check mode",
@@ -355,9 +359,7 @@ impl Constraint {
                 "--install requires --bundle, --storage and --nor; refuses --restore-study, --preboot and --survey"
             }
             Self::UpdateDependency => "--update-restore applies to --install",
-            Self::DevelopmentRestore => {
-                "--development-restore requires an erase --install and refuses --update-restore"
-            }
+            Self::DevelopmentRestore => "--development-restore requires --install",
             Self::VerifyDependency => "--verify-on-read applies to --install and --restore-study",
             Self::PrebootSelection => {
                 "--boot-volume, --boot-command, --safe-boot, --maintenance-write, --upgrade, --paired-recovery and --system-recovery \

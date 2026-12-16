@@ -1326,12 +1326,8 @@ impl Platform for Host {
         }
     }
 
-    fn map_pages(&self, physical: &[u64], write_combining: bool) -> Option<*mut c_void> {
-        let cache = if write_combining {
-            Cache::WriteCombining
-        } else {
-            Cache::WriteBack
-        };
+    fn map_pages(&self, physical: &[u64], protection: u64) -> Option<*mut c_void> {
+        let cache = page_window::cache_of(protection);
         self.map(physical.len(), |page| physical[page as usize], cache)
     }
 
@@ -2036,8 +2032,9 @@ fn claim(
     if reset {
         // It ended the firmware's picture too, also on a GPU whose driver
         // would have reset it at its probe: a function-local reset comes
-        // first wherever the GPU has one, but on Intel's integrated GPU,
-        // which its driver takes as firmware left it (`Takeover::Driver`).
+        // first wherever the GPU has one, but on Intel's integrated GPU and
+        // AMD's Picasso, which their drivers take as firmware left them
+        // (`Takeover::Driver`).
         screen.end(None);
     }
     match ready.reset() {
@@ -2047,9 +2044,7 @@ fn claim(
         Some(gpu::cold::Reset::Driver) if takeover == gpu::cold::Takeover::Driver => {
             output::arguments(format_args!(
                 "GPU {address}: not reset by the claim{}, left in D0 as the firmware left it: \
-                 {} takes Intel's integrated GPU from the firmware at its probe and resets its \
-                 engines itself, as on Linux, where a reset of the claim's leaves its registers \
-                 reading 0xFFFFFFFF; bus mastering stays off until then; kept {sizes}\n",
+                 {} takes {}; bus mastering stays off until then; kept {sizes}\n",
                 match offers {
                     Some(stela_drivers::bus::pci::ResetMethod::FunctionLevel) => {
                         " though it offers a Function Level Reset"
@@ -2060,6 +2055,14 @@ fn claim(
                     None => "",
                 },
                 offered(stack, adapter).join(" or "),
+                if stack.vendor == gpu::Vendor::Amd {
+                    "Picasso's GPU from the firmware at its probe, as on Linux, where after a \
+                     reset of the claim's its security processor (PSP) loads no firmware"
+                } else {
+                    "Intel's integrated GPU from the firmware at its probe and resets its \
+                     engines itself, as on Linux, where a reset of the claim's leaves its \
+                     registers reading 0xFFFFFFFF"
+                },
             ))
         }
         Some(gpu::cold::Reset::Driver) => output::arguments(format_args!(
@@ -2439,6 +2442,27 @@ fn cold_refusal(
 /// boot screen and the log.
 pub(super) use stela_boot_core::gpu_step::Refused;
 
+/// Whether the GPU chosen to draw is an integrated one i915 drives, whose
+/// power the cores share (`stela_boot_core::cpu_balance`).
+pub(super) static INTEGRATED_I915_DRAWS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Keep [`INTEGRATED_I915_DRAWS`] for `drawing`, the census index of the GPU
+/// chosen to draw.
+fn note_drawing(
+    adapters: &[gpu::Adapter],
+    found: &[stela_drivers::gpu::selection::Found],
+    drawing: Option<usize>,
+) {
+    let shares = drawing.is_some_and(|index| {
+        found[index]
+            .stack
+            .is_ok_and(|driven| driven.integrated == Some(true))
+            && GpuStack::select(&adapters[index]).is_ok_and(|stack| stack.kernel.driver == "i915")
+    });
+    INTEGRATED_I915_DRAWS.store(shares, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// What [`claim_all`] chose from, kept for a fallback ([`claim_fallback`]):
 /// the census, each adapter's kind, the selection as it stands, and the GPUs
 /// that could not draw.
@@ -2461,7 +2485,10 @@ impl Census {
         use stela_drivers::gpu::selection::Choice;
         let mut words = Vec::new();
         for (index, adapter) in self.adapters.iter().enumerate() {
-            if !matches!(self.chosen.choices[index], Choice::Left { .. }) {
+            if !matches!(
+                self.chosen.choices[index],
+                Choice::Left { .. } | Choice::Picture { .. }
+            ) {
                 continue;
             }
             let Some(before) = GpuStack::select(adapter).ok().and_then(before::of) else {
@@ -2637,6 +2664,12 @@ pub(super) fn claim_all(
             None => false,
         }
     });
+    // Discrete GPUs are claimed first, so the first that draws is the one.
+    let drawing = chosen.claimed.iter().copied().find(|&index| {
+        chosen.choices[index] == Choice::First
+            && found[index].stack.is_ok_and(|driven| driven.draws)
+    });
+    note_drawing(adapters, &found, drawing);
     for line in stela_boot_core::gpu_step::selection_lines(adapters, &found, &chosen, &refused) {
         output::arguments(format_args!("GPU SELECT {line}\n"));
     }
@@ -2730,6 +2763,7 @@ fn fall_back_census(
     let drawing = after.claimed.iter().copied().find(|&index| {
         after.choices[index] == Choice::First && draws(index) && !census.has_failed(index)
     });
+    note_drawing(&census.adapters, &census.found, drawing);
     let next = Next::of(&before, &after, drawing);
     for (index, stage) in failed {
         output::arguments(format_args!(

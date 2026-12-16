@@ -379,6 +379,9 @@ fn plan_gpu_memory(functions: &[crate::pci_io::FunctionObservation]) {
     // The BAR each GPU's driver maps whole, where it does, and its kernel.
     let mut apertures = Vec::new();
     let mut kernels = Vec::new();
+    // Each AMD integrated GPU's register BAR, where its carve-out is read
+    // (`GpuPlan::carve_out`).
+    let mut carve_outs = Vec::new();
     let mut addresses = Vec::new();
     for identity in functions
         .iter()
@@ -408,6 +411,7 @@ fn plan_gpu_memory(functions: &[crate::pci_io::FunctionObservation]) {
                 });
                 apertures.push(None);
                 kernels.push(None);
+                carve_outs.push(None);
                 continue;
             }
         };
@@ -429,6 +433,7 @@ fn plan_gpu_memory(functions: &[crate::pci_io::FunctionObservation]) {
             });
             apertures.push(None);
             kernels.push(None);
+            carve_outs.push(None);
             continue;
         }
         let (integrated, how) = gpu_kind(stack, &adapter, &bridges);
@@ -453,6 +458,10 @@ fn plan_gpu_memory(functions: &[crate::pci_io::FunctionObservation]) {
         });
         apertures.push(stack.kernel.aperture.map(|bar| (adapter.address, bar)));
         kernels.push(Some(&stack.kernel));
+        carve_outs.push(
+            (integrated && stack.kernel.discovered_integrated.is_some())
+                .then(|| (adapter.address, (stack.kernel.registers)(&adapter) as u8)),
+        );
     }
     let started = stela_drivers::gpu::selection::started(&found);
     let aperture: u64 = started
@@ -485,6 +494,18 @@ fn plan_gpu_memory(functions: &[crate::pci_io::FunctionObservation]) {
         Memory::Shared => GpuMemory::Shared,
         Memory::Display => GpuMemory::Display,
     };
+    // Only an integrated GPU that draws has its carve-out read: the plan
+    // counts it nowhere else.
+    if memory == GpuMemory::Shared {
+        GPU_CARVE_OUT.store(
+            started
+                .iter()
+                .filter_map(|&index| carve_outs[index])
+                .map(|(address, registers)| carve_out(address, registers))
+                .sum(),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    }
     if screen.is_err() && memory == GpuMemory::Display {
         output::arguments(format_args!(
             "HOST GPU the firmware's screen is on no function found, so an integrated GPU that \
@@ -520,6 +541,27 @@ fn aperture_tables(address: stela_drivers::bus::pci::Address, bar: u8) -> u64 {
         tables >> 20
     ));
     tables
+}
+
+/// The carve-out of the AMD integrated GPU at `address`, whose register
+/// BAR is `registers` (`GpuPlan::carve_out`): the MiB its
+/// `RCC_CONFIG_MEMSIZE` reports, said in a line; zero where it is not read.
+fn carve_out(address: stela_drivers::bus::pci::Address, registers: u8) -> u64 {
+    match crate::pci_io::amd_vram_mib(address, registers) {
+        Ok(mib) => {
+            output::arguments(format_args!(
+                "HOST GPU {address} has a VRAM carve-out of {mib}M (RCC_CONFIG_MEMSIZE), its \
+                 own memory beside the share\n"
+            ));
+            u64::from(mib) << 20
+        }
+        Err(why) => {
+            output::arguments(format_args!(
+                "HOST GPU {address} carve-out not read, so the share counts none: {why}\n"
+            ));
+            0
+        }
+    }
 }
 
 /// Whether the GPU at `adapter` is integrated, by `stack`'s table or its IP
@@ -587,6 +629,9 @@ static GPU_MEMORY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::
 /// The page tables of the apertures the started GPUs' drivers map whole.
 static GPU_APERTURE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// The carve-outs of the AMD integrated GPUs that start (`GpuPlan::carve_out`).
+static GPU_CARVE_OUT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Whether every GPU that starts has a driver whose heap need was measured
 /// (`GpuPlan::bounded`).
 static GPU_BOUNDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -614,6 +659,7 @@ pub fn gpu_plan() -> stela_boot_core::host_memory::GpuPlan {
         aperture: GPU_APERTURE.load(core::sync::atomic::Ordering::Relaxed),
         bounded: GPU_BOUNDED.load(core::sync::atomic::Ordering::Relaxed),
         fallback: GPU_FALLBACK.load(core::sync::atomic::Ordering::Relaxed),
+        carve_out: GPU_CARVE_OUT.load(core::sync::atomic::Ordering::Relaxed),
     }
 }
 

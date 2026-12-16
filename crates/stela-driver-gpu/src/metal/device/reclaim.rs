@@ -196,7 +196,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // One observation for both the admission flag and the refusal
         // detail: the share is probed again only for later decisions, so
         // the final line cannot pair this flag with newer numbers.
-        let (share, share_at_admission) = self.share_admission(bytes);
+        let share = self.share_refuses(bytes);
         let first = if over || share {
             Err(Error::OutOfMemory)
         } else {
@@ -238,10 +238,6 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 "{what}: asked={bytes} bytes ({}M), over_cap={over}, share_refuses={share}",
                 bytes >> 20
             );
-            if let Some((state, base, guest)) = share_at_admission {
-                detail.push_str("; share ");
-                detail.push_str(&super::share::refusal(state, base, guest, bytes));
-            }
             detail.push_str(&format!("; {}", self.driver_heaps()));
             self.shortage.refused_allocation = Some(detail);
         } else {
@@ -249,7 +245,15 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         match saved {
             true => self.note_saved(&what, reclaimed),
-            false => self.note_shortage(&what, reclaimed, made.is_ok()),
+            false => {
+                let outcome = match &made {
+                    Ok(_) => "succeeded",
+                    Err(Error::OutOfMemory) => "failed",
+                    // Left to a job outside the turn: the call runs again.
+                    Err(_) => "was left to the call's next run",
+                };
+                self.note_shortage(&what, reclaimed, outcome);
+            }
         }
         made
     }
@@ -361,44 +365,56 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.allocated + self.recycled().bytes + self.upload_chunks().bytes
     }
 
+    /// [`Self::guest_bytes`] without the guest RAM the device imported,
+    /// whose pages are the guest's and not the driver's.
+    fn own_bytes(&self) -> u64 {
+        self.guest_bytes().saturating_sub(self.imported.bytes())
+    }
+
     /// Whether an integrated GPU's share of RAM would not hold an
-    /// allocation of `bytes` ([`super::share::refuses`]). The first asks
-    /// the share's state is the base the device's growth starts from.
+    /// allocation of `bytes` ([`super::share::refuses`]).
     fn share_refuses(&mut self, bytes: u64) -> bool {
-        self.share_admission(bytes).0
+        let own = self.own_bytes();
+        self.share
+            .as_mut()
+            .is_some_and(|budget| budget.refuses(own, bytes))
     }
 
-    /// Whether the share refuses `bytes` now, with the state, base and
-    /// guest bytes the decision read, for one coherent refusal line.
-    fn share_admission(
-        &mut self,
-        bytes: u64,
-    ) -> (bool, Option<(super::share::ShareState, super::share::Base, u64)>) {
-        let guest = self.guest_bytes();
-        let Some(budget) = &mut self.share else {
-            return (false, None);
-        };
-        let Some(state) = (budget.probe)() else {
-            return (false, None);
-        };
-        let base = *budget.base.get_or_insert(super::share::Base {
-            held: state.held,
-            guest,
-        });
-        (
-            super::share::refuses(state, base, guest, bytes),
-            Some((state, base, guest)),
-        )
+    /// Tells the share that submission `serial` went to the GPU.
+    pub(super) fn share_submitted(&mut self, serial: u64) {
+        let own = self.own_bytes();
+        if let Some(budget) = &mut self.share {
+            budget.submitted(serial, own);
+        }
     }
 
-    /// The share's state for a note: Linux's pages of it and its size.
+    /// Tells the share what the GPU completed.
+    pub(super) fn share_completed(&mut self) {
+        let (own, completed) = (self.own_bytes(), self.completed);
+        if let Some(budget) = &mut self.share {
+            budget.completed(completed, own);
+        }
+    }
+
+    /// The share's state for a note: Linux's pages of it and its size, and
+    /// the guest RAM the device imported, which takes none of it.
     fn share_note(&self) -> String {
         match self.share.and_then(|budget| (budget.probe)()) {
-            Some(state) => format!(
-                "; the GPU's share of RAM: Linux holds {}M of {}M",
-                state.held >> 20,
-                state.limit >> 20
-            ),
+            Some(state) => {
+                let mut text = format!(
+                    "; the GPU's share of RAM: Linux holds {}M of {}M",
+                    state.held >> 20,
+                    state.limit >> 20
+                );
+                // Of the device's holdings, what the share does not back.
+                if self.imported.bytes() != 0 {
+                    text.push_str(&format!(
+                        " beside {}M of macOS's own memory imported",
+                        self.imported.bytes() >> 20
+                    ));
+                }
+                text
+            }
             None => String::new(),
         }
     }
@@ -406,7 +422,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// Ties the device to a share with `probe`, as the platform's does.
     #[cfg(test)]
     pub(crate) fn share_memory(&mut self, probe: super::share::Probe) {
-        self.share = Some(super::share::Budget { probe, base: None });
+        self.share = Some(super::share::Budget::new(probe));
     }
 
     /// Holds the device to `bytes`, as a test build's cap does.
@@ -475,7 +491,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         bytes
     }
 
-    fn note_shortage(&mut self, what: &str, reclaimed: Reclaimed, made: bool) {
+    fn note_shortage(&mut self, what: &str, reclaimed: Reclaimed, made: &str) {
         self.shortage.count += 1;
         let count = self.shortage.count;
         if !count.is_power_of_two() || self.shortage.notes.len() >= NOTES {
@@ -489,14 +505,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 mib(reclaimed.retired_bytes)
             ),
         };
-        let outcome = match (reclaimed.any(), made) {
-            (false, _) => format!("it kept nothing to free{}", waited.trim_end_matches(',')),
-            (true, made) => format!(
-                "it freed recycled={}M chunks={}M released={}M{waited} and tried again, which {}",
+        let outcome = match reclaimed.any() {
+            false => format!("it kept nothing to free{}", waited.trim_end_matches(',')),
+            true => format!(
+                "it freed recycled={}M chunks={}M released={}M{waited} and tried again, which {made}",
                 mib(reclaimed.recycled),
                 mib(reclaimed.chunks),
                 mib(reclaimed.released),
-                if made { "succeeded" } else { "failed" }
             ),
         };
         let held = self.memory();

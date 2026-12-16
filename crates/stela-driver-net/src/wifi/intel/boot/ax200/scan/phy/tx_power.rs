@@ -324,6 +324,7 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200TransmitPower<'a, Q
             board: parts.board,
             selection: parts.selection,
             channels: parts.channels,
+            world: parts.world,
             native: self.phy.scan.native,
         };
         let os = policy::Os {

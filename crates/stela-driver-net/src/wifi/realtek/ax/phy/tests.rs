@@ -246,3 +246,269 @@ fn calibrate_returns_the_rpl_bias_bb_sethw_read() {
     assert_eq!(offset_base, [-16, 5]);
     assert!(report.rck_timed_out[0]);
 }
+
+#[test]
+fn rtl8852b_check_tables_wants_radio_a_then_b() {
+    let ab = [
+        (ID_BB_REG, 0),
+        (ID_BB_GAIN, 0),
+        (ID_RADIO_A, 0),
+        (ID_RADIO_B, 1),
+        (ID_RF_NCTL, 0),
+    ];
+    let b = file(&ab);
+    let t = phy_tables(&b, 0).unwrap();
+    assert_eq!(check_tables_variant(&t, Variant::Rtl8852B), Ok(()));
+    assert_eq!(
+        check_tables_variant(&t, Variant::Rtl8852C),
+        Err(AxError::Phy("firmware radio slots are not B then A"))
+    );
+    let b = file(&ALL);
+    let t = phy_tables(&b, 0).unwrap();
+    assert_eq!(
+        check_tables_variant(&t, Variant::Rtl8852B),
+        Err(AxError::Phy("firmware radio slots are not A then B"))
+    );
+    // The RTL8852C's check is unchanged through the switch.
+    assert_eq!(check_tables_variant(&t, Variant::Rtl8852C), Ok(()));
+    assert_eq!(check_tables(&t), Ok(()));
+}
+
+#[test]
+#[ignore = "oracle: STELA_REALTEK_WIFI_IMAGES"]
+fn real_8852b_fw_2_carries_every_phy_table_a_then_b() {
+    let root = std::path::PathBuf::from(std::env::var("STELA_REALTEK_WIFI_IMAGES").unwrap());
+    let b = std::fs::read(root.join("rtw89/rtw8852b_fw-2.bin")).unwrap();
+    assert_eq!(b.len(), 1_554_594);
+    let t = phy_tables(&b, 0).unwrap();
+    assert_eq!(t.stopped, None);
+    assert_eq!(check_tables_variant(&t, Variant::Rtl8852B), Ok(()));
+    let lens = (
+        t.bb.unwrap().len(),
+        t.bb_gain.unwrap().len(),
+        t.radio[0].unwrap().table.len(),
+        t.radio[1].unwrap().table.len(),
+        t.nctl.unwrap().len(),
+    );
+    assert_eq!(lens, (1013, 66, 8295, 8392, 1320));
+}
+
+/// The calibration model of `calibrate_returns_the_rpl_bias_bb_sethw_read`,
+/// with an LTE window that is always ready and a firmware that answers
+/// every H2C register message with `reply`, for the RTL8852B.
+fn calibration_model(reply: u32) -> crate::wifi::realtek::ax::tests::model::RegisterModel {
+    use crate::wifi::realtek::ax::tests::model::RegisterModel;
+    use alloc::boxed::Box;
+    let mut m = RegisterModel::new();
+    m.emulate_rf();
+    m.set32(0xC000, 0x4000_0000);
+    m.on_read(
+        0x0270,
+        Box::new(|m: &mut RegisterModel| m.get32(0x0270) & 0x7FFF_FFFF),
+    );
+    m.on_read(0xDAF3, Box::new(|_| 0x20));
+    m.on_read(
+        0x8164,
+        Box::new(move |m: &mut RegisterModel| {
+            if m.get32(0x8160) & 0xFF != 0 {
+                m.set32(0x8160, 0);
+                m.set32(0x8150, reply);
+                1
+            } else {
+                m.get32(0x8164)
+            }
+        }),
+    );
+    m
+}
+
+#[test]
+fn rtl8852c_calibration_is_unchanged_through_the_switch() {
+    let b = file(&ALL);
+    let t = phy_tables(&b, 0).unwrap();
+    let efuse = PhyEfuse {
+        rfe_type: 1,
+        xtal_cap: 0x2F,
+        thermal_trim: Some([0x11, 0xFF]),
+        pa_bias_trim: Some([0x5A, 0x0F]),
+    };
+    let (mut a, mut c) = (calibration_model(0x0104), calibration_model(0x0104));
+    for m in [&mut a, &mut c] {
+        m.set32(0x14DF0, 0x0808_06F0);
+        m.set32(0x16DF0, 0xFFFF_FF05);
+        m.set_rf(0, 0x1C, 0x8);
+    }
+    let ra = calibrate(&mut a, &t, &efuse, 1);
+    let rc = calibrate_variant(&mut c, &t, &efuse, 1, CalibrateChip::Rtl8852C);
+    assert_eq!(ra, rc);
+    assert!(ra.is_ok());
+    assert_eq!(a.trace, c.trace);
+    // The RTL8852C never touches the register mailbox.
+    assert!(
+        !c.trace
+            .contains(&crate::wifi::realtek::ax::tests::model::Op::W8(0x8160, 1))
+    );
+}
+
+/// The RTL8852B's tables, radio A in slot 0.
+const AB: [(u32, u8); 5] = [
+    (ID_BB_REG, 0),
+    (ID_BB_GAIN, 0),
+    (ID_RADIO_A, 0),
+    (ID_RADIO_B, 1),
+    (ID_RF_NCTL, 0),
+];
+
+#[test]
+fn rtl8852b_calibration_runs_its_own_steps_and_reports() {
+    use crate::wifi::realtek::ax::efuse::RxGain;
+    use crate::wifi::realtek::ax::tests::model::Op;
+    let b = file(&AB);
+    let t = phy_tables(&b, 0).unwrap();
+    let efuse = PhyEfuse {
+        rfe_type: 1,
+        xtal_cap: 0x2F,
+        thermal_trim: None,
+        pa_bias_trim: None,
+    };
+    let rx_gain = RxGain {
+        valid: false,
+        offset: [[0; 13]; 2],
+    };
+    let mut m = calibration_model(0x0104);
+    // R_P0_RPL1 and R_P1_RPL1 [7:0]: offset_base -16, rssi_base 5.
+    m.set32(0x149B0, 0x0808_06F0);
+    m.set32(0x14A00, 0xFFFF_FF05);
+    // RF 0x42 [6:1] = 0x1E on path A, 0x20 on path B.
+    m.set_rf(0, 0x42, 0x3C);
+    m.set_rf(1, 0x42, 0x40);
+    let mut h2creg = H2cReg::after_download();
+    let mut backoff = false;
+    let chip = CalibrateChip::Rtl8852B(Calibrate8852b {
+        rx_gain: &rx_gain,
+        gain_comp: None,
+        h2creg: &mut h2creg,
+        dpk_backoff_moved: &mut backoff,
+    });
+    let (report, bases) = calibrate_variant(&mut m, &t, &efuse, 1, chip).unwrap();
+    assert_eq!(bases, [-16, 5]);
+    assert_eq!(report.thermal, [0x1E, 0x20]);
+    assert_eq!(report.xtal, (0, 0));
+    assert_eq!(report.rx_dck_rewrites, [0, 0]);
+    // Nothing answers RCK, DRCK, ADDCK or DACK here; RF 0x00 is not in TX
+    // mode, so the RX-mode waits end at once.
+    assert_eq!(report.rck_timed_out, [true, true]);
+    assert!(report.drck_timed_out);
+    assert_eq!(report.addck_timed_out, [true, true]);
+    assert_eq!(report.dack_timed_out, [true, true]);
+    assert_eq!(report.rx_dck_timed_out, [false, false]);
+    assert!(!report.nctl_timed_out);
+    // The scheduler stop and resume each took one message and one reply.
+    assert_eq!(h2creg.counters(), (2, 2));
+    // Its own steps: the PD lower bound in R_SEG0R_PD_V1, the hardware CFO
+    // compensation, IQK/DPK b1, the DPD backoff read, the AFE init, the
+    // path-B-only TX power reset and R_MAC_SEL; none of the RTL8852C's
+    // GPIO set-up.
+    for op in [
+        Op::R32(0x14860),
+        Op::W32(0x10C60, 3),
+        Op::R32(0x144A0),
+        Op::W32(0x8040, 0xF),
+        Op::R32(0x109A4),
+    ] {
+        assert!(m.trace.contains(&op), "{op:?}");
+    }
+    assert!(m.trace.contains(&Op::W32(0xD248, 6)));
+    assert!(
+        !m.trace
+            .iter()
+            .any(|op| matches!(op, Op::R32(0x15868 | 0x1481C)))
+    );
+    assert!(!m.trace.iter().any(|op| matches!(op, Op::W32(0x158DC, _))));
+    assert!(m.trace.iter().any(|op| matches!(op, Op::W32(0x178DC, _))));
+}
+
+#[test]
+fn rtl8852b_calibration_failures_name_their_step_with_coex_up() {
+    use crate::wifi::realtek::ax::efuse::RxGain;
+    let b = file(&AB);
+    let t = phy_tables(&b, 0).unwrap();
+    let efuse = PhyEfuse {
+        rfe_type: 1,
+        xtal_cap: 0x2F,
+        thermal_trim: None,
+        pa_bias_trim: None,
+    };
+    let rx_gain = RxGain {
+        valid: false,
+        offset: [[0; 13]; 2],
+    };
+    // A firmware that answers SCH_TX_EN with a PHY_CAP reply.
+    let mut m = calibration_model(0x0103);
+    let mut h2creg = H2cReg::after_download();
+    let mut backoff = false;
+    let chip = CalibrateChip::Rtl8852B(Calibrate8852b {
+        rx_gain: &rx_gain,
+        gain_comp: None,
+        h2creg: &mut h2creg,
+        dpk_backoff_moved: &mut backoff,
+    });
+    assert_eq!(
+        calibrate_variant(&mut m, &t, &efuse, 1, chip),
+        Err(PhyError {
+            step: "rfk init",
+            error: AxError::Mac(
+                "the firmware answered SCH_TX_EN with another C2H register message"
+            ),
+            rf: None,
+            coex_up: true,
+        })
+    );
+    // The RTL8852C's slot order is refused before any I/O.
+    let b = file(&ALL);
+    let t = phy_tables(&b, 0).unwrap();
+    let mut m = calibration_model(0x0104);
+    let mut h2creg = H2cReg::after_download();
+    let mut backoff = false;
+    let chip = CalibrateChip::Rtl8852B(Calibrate8852b {
+        rx_gain: &rx_gain,
+        gain_comp: None,
+        h2creg: &mut h2creg,
+        dpk_backoff_moved: &mut backoff,
+    });
+    let err = calibrate_variant(&mut m, &t, &efuse, 1, chip).unwrap_err();
+    assert_eq!(err.step, "phy tables");
+    assert!(err.coex_up);
+    assert!(m.trace.is_empty());
+}
+
+#[test]
+#[ignore = "oracle: STELA_REALTEK_WIFI_IMAGES"]
+fn real_8852b_fw_2_calibrates_with_its_own_nctl_table() {
+    use crate::wifi::realtek::ax::efuse::RxGain;
+    let root = std::path::PathBuf::from(std::env::var("STELA_REALTEK_WIFI_IMAGES").unwrap());
+    let b = std::fs::read(root.join("rtw89/rtw8852b_fw-2.bin")).unwrap();
+    let t = phy_tables(&b, 0).unwrap();
+    let efuse = PhyEfuse {
+        rfe_type: 1,
+        xtal_cap: 0x2F,
+        thermal_trim: None,
+        pa_bias_trim: None,
+    };
+    let rx_gain = RxGain {
+        valid: false,
+        offset: [[0; 13]; 2],
+    };
+    let mut m = calibration_model(0x0104);
+    let mut h2creg = H2cReg::after_download();
+    let mut backoff = false;
+    let chip = CalibrateChip::Rtl8852B(Calibrate8852b {
+        rx_gain: &rx_gain,
+        gain_comp: None,
+        h2creg: &mut h2creg,
+        dpk_backoff_moved: &mut backoff,
+    });
+    let (report, _) = calibrate_variant(&mut m, &t, &efuse, 1, chip).unwrap();
+    assert!(!report.nctl_timed_out);
+    assert_eq!(h2creg.counters(), (2, 2));
+}

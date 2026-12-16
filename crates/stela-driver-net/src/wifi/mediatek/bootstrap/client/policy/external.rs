@@ -59,6 +59,13 @@ impl<I: BarIo, Q: QueueIo, C: 'static> ManagedClient<I, Q, C> {
     ) -> Result<Arc<Session>, PolicyError> {
         self.live()?;
         let observed = self.authentication_bss(handle, &profile, now)?;
+        // The association after the exchange takes the BSS's beacon, as
+        // join_modern's does: refuse before the exchange, not after it.
+        if observed.bss.kind != scan::result::Kind::Beacon {
+            return Err(PolicyError::Client(Error::Station(
+                station::Error::Unsupported("no beacon heard yet, only a probe response"),
+            )));
+        }
         let ssid = observed.bss.ssid.as_ref().ok_or(PolicyError::Bss)?.clone();
         let mut check = Check {
             snapshot: &self.snapshot,

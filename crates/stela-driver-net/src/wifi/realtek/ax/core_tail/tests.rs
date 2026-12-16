@@ -165,3 +165,55 @@ fn core_tail_fails_when_ch12_never_reclaims() {
         1
     );
 }
+
+#[test]
+fn rtl8852c_core_tail_is_unchanged_through_the_variant() {
+    let mut traces = Vec::new();
+    for variant in [
+        None,
+        Some(crate::wifi::realtek::ax::variant::Variant::Rtl8852C),
+    ] {
+        let (m, mut rings, mut io) = running();
+        io.set32(0xC000, 1 << 30);
+        Firmware::new(&m).install(&mut io);
+        let mut h2c = H2c::at(3);
+        let mut session = Session::new(&mut rings, &mut h2c, G2_1);
+        // SAFETY: as in `core_tail_runs_ppdu_rts_then_nine_h2cs`.
+        let got = unsafe {
+            match variant {
+                None => run(&mut io, &mut session),
+                Some(v) => run_variant(&mut io, &mut session, v),
+            }
+        };
+        assert_eq!(got, Ok(()));
+        traces.push((io.trace.clone(), session.ledger.done_acks));
+    }
+    assert_eq!(traces[0], traces[1]);
+}
+
+#[test]
+fn rtl8852b_core_tail_sends_the_firmware_log_alone() {
+    use crate::wifi::realtek::ax::variant::Variant;
+    let (m, mut rings, mut io) = running();
+    io.set32(0xC000, 1 << 30);
+    Firmware::new(&m).install(&mut io);
+    let mut h2c = H2c::at(3);
+    let (got, ledger) = {
+        let mut session = Session::new(&mut rings, &mut h2c, G2_1);
+        // SAFETY: as in `core_tail_runs_ppdu_rts_then_nine_h2cs`.
+        let got = unsafe { run_variant(&mut io, &mut session, Variant::Rtl8852B) };
+        (got, session.ledger)
+    };
+    assert_eq!(got, Ok(()));
+    let t = &io.trace;
+    let ppdu = first(t, |o| *o == Op::W32(0xCE40, 0x2B));
+    let rts = first(t, |o| matches!(o, Op::W16(0xC614, _)));
+    let kicks = t.iter().filter(|o| matches!(o, Op::W16(0x1080, _))).count();
+    assert!(ppdu < rts);
+    // One H2C, the firmware log, and no BA CAM (RTW89_BACAM_V0).
+    assert_eq!(kicks, 1);
+    let state = m.lock().unwrap();
+    assert_eq!(device_read(&state, u64::from(FWCMD) + 16, 20), FW_LOG_SEQ3);
+    assert_eq!(ledger.done_acks, 0);
+    assert_eq!(h2c, H2c::at(4));
+}

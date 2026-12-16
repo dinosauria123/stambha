@@ -381,9 +381,29 @@ pub struct Guest {
     join: Option<PendingJoin>,
     /// Since when the station has been off the network the guest joined.
     lost_ms: Option<u64>,
+    /// Whether the last scan answered listed a network, for the log.
+    listed: Option<bool>,
 }
 
 impl Guest {
+    /// [`answer_scan`], a change between some networks and none logged.
+    fn answer(&mut self, chip: &mut Bcm4387, sync_id: u16, view: &HostView<'_>) {
+        let count = answer_scan(chip, sync_id, view);
+        if self.listed.replace(count != 0) != Some(count != 0) {
+            chip.note(format!(
+                "WLAN scan answered with {count} networks: the host station's list has {} after \
+                 {} scans, {}\n",
+                view.scan.len(),
+                view.scan_generation,
+                match (chip.failed.is_some(), view.association.is_some()) {
+                    (true, _) => "the chip fell back",
+                    (false, true) => "the station is joined",
+                    (false, false) => "the station is not joined",
+                }
+            ));
+        }
+    }
+
     /// Whether the station runs a join for the guest.
     pub(super) fn joining(&self) -> bool {
         self.join.is_some()
@@ -403,7 +423,7 @@ impl Guest {
                             generation: view.scan_generation,
                         });
                     } else {
-                        answer_scan(chip, sync_id, view);
+                        self.answer(chip, sync_id, view);
                     }
                     if self
                         .host_scan_ms
@@ -469,7 +489,7 @@ impl Guest {
             });
         self.scans = waiting;
         for scan in ready {
-            answer_scan(chip, scan.sync_id, view);
+            self.answer(chip, scan.sync_id, view);
         }
         self.follow_join(chip, view);
         if self.join.is_none() {
@@ -624,12 +644,13 @@ fn rsn_offer(rsn: &[u8]) -> Option<String> {
 }
 
 /// Answer scan `sync_id` with the station's list, the BSS it is joined to
-/// among them; with no network after the fallback.
-fn answer_scan(chip: &mut Bcm4387, sync_id: u16, view: &HostView<'_>) {
+/// among them; with no network after the fallback. How many it listed.
+fn answer_scan(chip: &mut Bcm4387, sync_id: u16, view: &HostView<'_>) -> usize {
     if chip.failed.is_some() {
         chip.scan_done(sync_id);
-        return;
+        return 0;
     }
+    let mut count = view.scan.len();
     for heard in view.scan {
         chip.scan_result(sync_id, &Bss::from(heard));
     }
@@ -637,6 +658,8 @@ fn answer_scan(chip: &mut Bcm4387, sync_id: u16, view: &HostView<'_>) {
         && !view.scan.iter().any(|heard| heard.bssid == joined.bssid)
     {
         chip.scan_result(sync_id, &Bss::from(joined));
+        count += 1;
     }
     chip.scan_done(sync_id);
+    count
 }

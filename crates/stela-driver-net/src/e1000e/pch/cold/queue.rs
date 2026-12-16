@@ -432,7 +432,10 @@ impl<R: Registers + nvm::Registers, D: Delay + Clone + 'static> Ethernet<R, D> {
         }
         Ok(())
     }
-    fn station_filters(&mut self) -> Result<(), Error> {
+    /// The controller's station address in receive address 0, as
+    /// `e1000_rar_set_pch2lan` and `e1000_rar_set_pch_lpt` write index 0,
+    /// which no firmware ownership covers.
+    fn write_station(&mut self) -> Result<(), Error> {
         let a = self.controller.station.0;
         let low = u32::from_le_bytes([a[0], a[1], a[2], a[3]]);
         let high = u32::from(u16::from_le_bytes([a[4], a[5]])) | VALID_ADDRESS;
@@ -440,6 +443,10 @@ impl<R: Registers + nvm::Registers, D: Delay + Clone + 'static> Ethernet<R, D> {
         self.controller.read(super::STATUS)?;
         self.controller.write(RAH, high)?;
         self.controller.read(super::STATUS)?;
+        Ok(())
+    }
+    fn station_filters(&mut self) -> Result<(), Error> {
+        self.write_station()?;
         // PCH2 preserves RAR1..6 and uses SHRA0..3 at5438. LPT's eleven SHRA
         // slots begin at5408 and have FWSM ownership limits instead.
         let is_lpt = self.controller.profile.is_lpt_or_newer();
@@ -926,6 +933,26 @@ impl<R: Registers + nvm::Registers, D: Delay + Clone + 'static> Drop for Etherne
 impl<R: Registers + nvm::Registers, D: Delay + Clone + 'static> Link for Ethernet<R, D> {
     fn mac(&self) -> Mac {
         self.station
+    }
+    fn adopts_station(&self) -> bool {
+        true
+    }
+    /// Receive address 0 rewritten ([`Self::write_station`]), as Linux's
+    /// `e1000_set_mac` does on a running adapter. The NVM keeps the
+    /// adapter's own address, which the next reset takes again.
+    fn adopt_station(&mut self, mac: Mac) -> bool {
+        if !mac.is_valid() || self.settle(SETTLE_STEPS).is_err() || self.check().is_err() {
+            return false;
+        }
+        let own = core::mem::replace(&mut self.controller.station, mac);
+        if let Err(error) = self.write_station() {
+            self.controller.station = own;
+            self.failure.get_or_insert(error);
+            self.poison();
+            return false;
+        }
+        self.station = mac;
+        true
     }
     /// The MAC's and PHY's state ([`Controller::state`]), the link status
     /// last seen, the failure that stopped the adapter, if any, and its

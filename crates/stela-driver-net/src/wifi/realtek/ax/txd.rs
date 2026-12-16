@@ -53,10 +53,16 @@
 //! robust management frame is sealed on the host and goes without a key, so
 //! `hw_mgmt_tx_encrypt`, `core.c:930-933`, never applies). Its only cipher
 //! is CCMP-128.
+//!
+//! The RTL8852BE's heads ([`management_variant`], [`data_variant`]) take
+//! the same `rtw89_tx_desc_info` through its own `rtw89_core_fill_txdesc`
+//! (rtw8852b.c:888): a 24-byte body and the info, 48 bytes, with no CCMP
+//! strip, as its `hw_sec_hdr` is false.
 use super::{
     chan::HwBand,
     io::AxError,
-    pci::{MAX_TX_FRAME, TxChannel, WD_HEAD_BYTES},
+    pci::{MAX_TX_FRAME, TxChannel, WD_HEAD_BYTES, WD_HEAD_BYTES_V0, WdHead},
+    variant::Variant,
 };
 use alloc::vec::Vec;
 
@@ -163,6 +169,15 @@ const INFO4_HW_RTS_EN: u32 = 1 << 31;
 const INFO4_RTS_EN: u32 = 1 << 27;
 const BODY_BYTES: usize = 32;
 const _: () = assert!(WD_HEAD_BYTES == BODY_BYTES + 24);
+// The RTL8852BE's `rtw89_core_fill_txdesc` fields that differ from v1's
+// (`txrx.h:68-151`): BODY0's eight-bit WP_OFFSET, INFO0's rate and INFO2's
+// key type and hardware encryption.
+const BODY0_WP_OFFSET: u32 = 0xFF << 24;
+const INFO0_USE_RATE: u32 = 1 << 30;
+const INFO0_DATA_RATE: u32 = 0x1FF << 16;
+const INFO2_SEC_TYPE: u32 = 0xF << 9;
+const INFO2_SEC_HW_ENC: u32 = 1 << 8;
+const _: () = assert!(WD_HEAD_BYTES_V0 == 24 + 24);
 
 /// `rtw89_core_get_qsel` (`txrx.h:833-852`): TIDs 0 and 3 are BE_0, 1 and
 /// 2 BK_0, 4 and 5 VI_0, 6 and 7 VO_0. Any other value is BE_0, where Linux
@@ -229,6 +244,34 @@ pub fn management(
     band: HwBand,
     basic: u16,
 ) -> Result<(TxChannel, [u8; WD_HEAD_BYTES]), AxError> {
+    let (ch, info) = management_info(bytes, band, basic)?;
+    Ok((ch, fill_txdesc_v1(&info)))
+}
+
+/// [`management`] for `variant`'s chip: the RTL8852CE's head unchanged
+/// ([`WdHead::V1`]); for the RTL8852BE the same `struct rtw89_tx_desc_info`
+/// laid out by its `rtw89_core_fill_txdesc` ([`WdHead::V0`], see
+/// [`data_variant`]), whose fixed rate goes in INFO0 with USE_RATE.
+pub fn management_variant(
+    bytes: &[u8],
+    band: HwBand,
+    basic: u16,
+    variant: Variant,
+) -> Result<(TxChannel, WdHead), AxError> {
+    if variant == Variant::Rtl8852C {
+        return management(bytes, band, basic).map(|(ch, head)| (ch, WdHead::V1(head)));
+    }
+    let (ch, info) = management_info(bytes, band, basic)?;
+    Ok((ch, WdHead::V0(fill_txdesc_v0(&info))))
+}
+
+/// `rtw89_core_tx_update_mgmt_info`'s descriptor info, as [`management`]
+/// describes it.
+fn management_info(
+    bytes: &[u8],
+    band: HwBand,
+    basic: u16,
+) -> Result<(TxChannel, DescInfo), AxError> {
     let fc = frame_control(bytes)?;
     if !(is_mgmt(fc) || is_any_nullfunc(fc)) {
         return Err(AxError::Tx("not a management or null data frame"));
@@ -251,7 +294,7 @@ pub fn management(
         data_rate: u16::from(management_rate(band, basic)),
         ..DescInfo::default()
     };
-    Ok((ch, fill_txdesc_v1(&info)))
+    Ok((ch, info))
 }
 
 /// The WD head of a data frame (`bytes`, its MAC header first, no FCS and,
@@ -287,12 +330,86 @@ pub fn data(
     caps: RateCaps,
     sec: Option<TxSec>,
 ) -> Result<(TxChannel, [u8; WD_HEAD_BYTES]), AxError> {
+    let (ch, mut info, _) = data_info(bytes, tid, eapol, band, supported, caps, sec.is_some())?;
+    if let Some(sec) = sec {
+        update_sec_key(&mut info, sec)?;
+    }
+    Ok((ch, fill_txdesc_v1(&info)))
+}
+
+/// [`data`] for `variant`'s chip: the RTL8852CE's head unchanged
+/// ([`WdHead::V1`]). The RTL8852BE (`hw_sec_hdr` false, rtw8852b.c:1004)
+/// has mac80211 generate the IV (`IEEE80211_KEY_FLAG_GENERATE_IV`,
+/// `cam.c:523-524`), so its Protected frame keeps its 8-byte CCMP header,
+/// which must be exactly the one `sec.pn` and `sec.keyid` give
+/// (`Tx("CCMP header does not match its reservation")` otherwise, as
+/// [`strip_ccmp`] checks it), and `rtw89_core_tx_update_sec_key` returns
+/// before the PN and `wp_offset` (`core.c:735-736`): the key goes as
+/// SEC_TYPE CCMP128, SEC_HW_ENC and SEC_CAM_IDX in INFO2. The descriptor is
+/// `rtw89_core_fill_txdesc` (`core.c:1637-1659`): BODY0 (`WP_OFFSET`
+/// `[31:24]`, 0), BODY2 and BODY3 as v1's, BODY1, 4 and 5 left 0; INFO0
+/// with USE_RATE b30 and DATA_RATE `[24:16]` beside STBC, LDPC and
+/// DISDATAFB, INFO1 and INFO4 as v1's, INFO2 with the key, INFO3 0
+/// (`core.c:1562-1635`, `txrx.h:68-151`). `TXPKT_SIZE` and the header
+/// length are the frame's own, IV included in the first and not in the
+/// second (`ieee80211_hdrlen`), as Linux's.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "data's inputs and the chip they are for."
+)]
+pub fn data_variant(
+    bytes: &[u8],
+    tid: u8,
+    eapol: bool,
+    band: HwBand,
+    supported: u16,
+    caps: RateCaps,
+    sec: Option<TxSec>,
+    variant: Variant,
+) -> Result<(TxChannel, WdHead), AxError> {
+    if variant == Variant::Rtl8852C {
+        return data(bytes, tid, eapol, band, supported, caps, sec)
+            .map(|(ch, head)| (ch, WdHead::V1(head)));
+    }
+    let (ch, mut info, header) =
+        data_info(bytes, tid, eapol, band, supported, caps, sec.is_some())?;
+    if let Some(sec) = sec {
+        check_ccmp(sec.keyid, sec.pn)?;
+        if sec.cam >= SCAM_NUM {
+            return Err(AxError::Tx("a security CAM index past 127"));
+        }
+        let Some(found) = bytes.get(header..header + CCMP_HDR_LEN) else {
+            return Err(AxError::Tx("frame shorter than its CCMP header"));
+        };
+        if found != ccmp_header(sec.pn, sec.keyid) {
+            return Err(AxError::Tx("CCMP header does not match its reservation"));
+        }
+        info.sec_en = true;
+        info.sec_keyid = sec.keyid;
+        info.sec_type = SEC_KEY_TYPE_CCMP128;
+        info.sec_cam_idx = sec.cam;
+    }
+    Ok((ch, WdHead::V0(fill_txdesc_v0(&info))))
+}
+
+/// `rtw89_core_tx_update_data_info` and the rest of
+/// `rtw89_core_tx_update_desc_info` but the key, as [`data`] describes them,
+/// `sec` saying whether a key comes; and the frame's 802.11 header length.
+fn data_info(
+    bytes: &[u8],
+    tid: u8,
+    eapol: bool,
+    band: HwBand,
+    supported: u16,
+    caps: RateCaps,
+    sec: bool,
+) -> Result<(TxChannel, DescInfo, usize), AxError> {
     let fc = frame_control(bytes)?;
     if !is_data(fc) || is_any_nullfunc(fc) {
         return Err(AxError::Tx("not a data frame with a body"));
     }
     let frame = Frame::read(bytes, fc)?;
-    match (fc & FCTL_PROTECTED != 0, sec.is_some()) {
+    match (fc & FCTL_PROTECTED != 0, sec) {
         (true, false) => return Err(AxError::Tx("a protected data frame without its key")),
         (false, true) => return Err(AxError::Tx("a key for an unprotected data frame")),
         _ => {}
@@ -318,15 +435,12 @@ pub fn data(
         en_wd_info: true,
         ..DescInfo::default()
     };
-    if let Some(sec) = sec {
-        update_sec_key(&mut info, sec)?;
-    }
     info.data_retry_lowest_rate = u16::from(lowest_data_rate(band, supported));
     // rtw89_core_tx_update_ampdu_info: an EAPOL frame goes with BK.
     info.bk = eapol;
     // rtw89_core_tx_update_llc_hdr: in units of 2 bytes.
     info.hdr_llc_len = (frame.header >> 1) as u8;
-    Ok((ch, fill_txdesc_v1(&info)))
+    Ok((ch, info, frame.header))
 }
 
 /// Remove the 8-byte CCMP header a station's `Protection::HostIv` frame
@@ -594,6 +708,44 @@ fn fill_txdesc_v1(d: &DescInfo) -> [u8; WD_HEAD_BYTES] {
         info[4] = prep(INFO4_RTS_EN, (!d.is_bmc).into()) | prep(INFO4_HW_RTS_EN, 1);
     }
     let mut head = [0u8; WD_HEAD_BYTES];
+    for (i, word) in body.iter().chain(&info).enumerate() {
+        head[4 * i..4 * i + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    head
+}
+
+/// `rtw89_core_fill_txdesc` (`core.c:1637-1659`), the RTL8852BE's, with
+/// `rtw89_build_txwd_body0`, `_body2`, `_body3` and `_info0` to `_info4`
+/// (`core.c:1480-1635`): 24 bytes of body (dwords 0, 2 and 3; 1, 4 and 5
+/// stay 0), then, with `en_wd_info`, 24 of info. `FW_DL`, `HW_SSN_SEL`,
+/// `HW_SSN_MODE`, `AGG_EN`, the data bandwidth and GI-LTF, the port, the
+/// A-MPDU fields and the TX report are 0 here, as the module doc says.
+fn fill_txdesc_v0(d: &DescInfo) -> [u8; WD_HEAD_BYTES_V0] {
+    let mut body = [0u32; 6];
+    body[0] = prep(BODY0_WP_OFFSET, d.wp_offset.into())
+        | prep(BODY0_WD_INFO_EN, d.en_wd_info.into())
+        | prep(BODY0_CHANNEL_DMA, d.ch_dma.into())
+        | prep(BODY0_HDR_LLC_LEN, d.hdr_llc_len.into())
+        | prep(BODY0_WD_PAGE, d.wd_page.into());
+    body[2] = prep(BODY2_TID_INDICATE, d.tid_indicate.into())
+        | prep(BODY2_QSEL, d.qsel.into())
+        | prep(BODY2_TXPKT_SIZE, d.pkt_size.into())
+        | prep(BODY2_MACID, d.mac_id.into());
+    body[3] = prep(BODY3_SW_SEQ, d.seq.into()) | prep(BODY3_BK, d.bk.into());
+    let mut info = [0u32; 6];
+    if d.en_wd_info {
+        info[0] = prep(INFO0_USE_RATE, d.use_rate.into())
+            | prep(INFO0_DATA_RATE, d.data_rate.into())
+            | prep(INFO0_DATA_STBC, d.stbc.into())
+            | prep(INFO0_DATA_LDPC, d.ldpc.into())
+            | prep(INFO0_DISDATAFB, d.dis_data_fb.into());
+        info[1] = prep(INFO1_DATA_RTY_LOWEST_RATE, d.data_retry_lowest_rate.into());
+        info[2] = prep(INFO2_SEC_TYPE, d.sec_type.into())
+            | prep(INFO2_SEC_HW_ENC, d.sec_en.into())
+            | prep(INFO2_SEC_CAM_IDX, d.sec_cam_idx.into());
+        info[4] = prep(INFO4_RTS_EN, (!d.is_bmc).into()) | prep(INFO4_HW_RTS_EN, 1);
+    }
+    let mut head = [0u8; WD_HEAD_BYTES_V0];
     for (i, word) in body.iter().chain(&info).enumerate() {
         head[4 * i..4 * i + 4].copy_from_slice(&word.to_le_bytes());
     }

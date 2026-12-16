@@ -579,3 +579,65 @@ fn fwdl_ready_polls_spend_the_linux_iteration_budget() {
     assert!(check_ready(&mut m).is_err());
     assert_eq!(ctrl_reads(&m), SAMPLES);
 }
+
+/// `rtw89_core_fill_txdesc` for an H2C on an RTL8852BE: a 24-byte TXWD body
+/// with channel 12 in dword0, `FW_DL` for download chunks, and the packet
+/// size in dword2.
+#[test]
+fn rtl8852b_fwcmd_descriptor_is_its_txwd_body() {
+    let h2c = descriptor_for(Variant::Rtl8852B, 72, RX_TYPE_H2C);
+    assert_eq!(h2c.len(), 24);
+    assert_eq!(h2c[..4], le32(12 << 16));
+    assert_eq!(h2c[8..12], le32(72));
+    assert!(h2c[4..8].iter().chain(&h2c[12..]).all(|&b| b == 0));
+    let fwdl = descriptor_for(Variant::Rtl8852B, 2020, RX_TYPE_FWDL);
+    assert_eq!(fwdl[..4], le32(12 << 16 | 1 << 20));
+    assert_eq!(fwdl[8..12], le32(2020));
+    // The RTL8852CE's is its 16-byte RX descriptor, unchanged.
+    assert_eq!(
+        descriptor_for(Variant::Rtl8852C, 72, RX_TYPE_H2C),
+        descriptor((8 + 64) | 13 << 24)
+    );
+    let raw = image_bytes();
+    let fw = Rtw89::parse(&raw, 2, Ce::Never).unwrap();
+    let image = &fw.image;
+    let header = header_packet_for(Variant::Rtl8852B, image, 0);
+    assert_eq!(
+        header[..24],
+        descriptor_for(Variant::Rtl8852B, 8 + 64, RX_TYPE_H2C)[..]
+    );
+    assert_eq!(
+        header[24..],
+        header_packet(image, 0)[16..],
+        "the FWCMD header and image header follow as for the RTL8852CE"
+    );
+    let sections = image.sections().unwrap();
+    for packet in chunk_packets_for(Variant::Rtl8852B, &sections[0]) {
+        let size = u32::from_le_bytes(packet[8..12].try_into().unwrap()) as usize;
+        assert_eq!(size, packet.len() - 24);
+        assert!(size <= CHUNK);
+    }
+}
+
+#[test]
+fn rtl8852b_cpu_restart_uses_the_apb_wrapper_and_sets_the_idmem_size() {
+    let mut m = RegisterModel::new();
+    m.set32(0x0088, 0x0000_0007);
+    disable_cpu(&mut m, Variant::Rtl8852B).unwrap();
+    // mac.c:4131-4135: APB_WRAP_EN (bit 2) cleared and set, no CPU-local
+    // watchdog writes through the indirect window.
+    let writes = m.writes();
+    assert!(writes.contains(&Op::W32(0x0088, 0x0000_0001)));
+    assert!(
+        !writes
+            .iter()
+            .any(|op| matches!(op, Op::W32(0x0C04, _) | Op::W32(0x40000, _)))
+    );
+    let mut e = RegisterModel::new();
+    enable_cpu(&mut e, Variant::Rtl8852B).unwrap();
+    // mac.c:4190-4192: R_AX_SEC_CTRL IDMEM size = 2.
+    assert!(e.writes().contains(&Op::W32(0x0C00, 0x0002_0000)));
+    let mut c = RegisterModel::new();
+    enable_cpu(&mut c, Variant::Rtl8852C).unwrap();
+    assert!(!c.writes().iter().any(|op| matches!(op, Op::W32(0x0C00, _))));
+}

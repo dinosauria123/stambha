@@ -420,3 +420,129 @@ fn rate_gi_and_bw_keys_follow_linux() {
     assert_eq!((GI_0_8, GI_1_6, GI_3_2, GI_NONE), (0, 1, 2, 0xFF));
     assert_eq!((BW_20, BW_40, BW_80, BW_160), (0, 3, 4, 5));
 }
+
+/// IE01 with `chan_idx` and `RSSI_AVG_FD` `fd` in w0 [15:8].
+fn ie01_fd(chan_idx: u8, fd: u8) -> Vec<u8> {
+    let mut b = vec![0u8; 32];
+    let w0 = u32::from(chan_idx) << 16 | u32::from(fd) << 8 | 1;
+    b[..4].copy_from_slice(&w0.to_le_bytes());
+    b
+}
+
+/// IE00 (16 bytes) with `RPL` `rpl` in w0 [15:7].
+fn ie00(rpl: u16) -> Vec<u8> {
+    let mut b = vec![0u8; 16];
+    b[..4].copy_from_slice(&(u32::from(rpl) << 7).to_le_bytes());
+    b
+}
+
+fn rated_ppdu(rate: u16, to_self: bool) -> RxDesc {
+    RxDesc {
+        data_rate: rate,
+        a1_match: to_self,
+        ..ppdu_desc()
+    }
+}
+
+#[test]
+fn rtl8852b_ofdm_rpl_moves_both_paths_rssi() {
+    // RSSI_AVG 0x80, paths 0x70 and 0x60; IE01's RSSI_AVG_FD 0x90: +0x10.
+    let b = phy_status(HDR_W0, HDR_W1, &ie01_fd(6, 0x90));
+    let got = parse_variant(&rated_ppdu(4, true), &b, Variant::Rtl8852B);
+    assert_eq!(
+        got,
+        PhyPpdu {
+            rssi: [0x80, 0x70],
+            rssi_avg: 0x90,
+            ..GOOD
+        }
+    );
+    // The RTL8852CE converts nothing.
+    assert_eq!(
+        parse_variant(&rated_ppdu(4, true), &b, Variant::Rtl8852C),
+        GOOD
+    );
+    // Below OFDM6 IE01 gives no RPL: rpl_avg stays 0, and the u8 delta
+    // 0 - 0x80 is added as Linux adds it.
+    let got = parse_variant(&rated_ppdu(3, true), &b, Variant::Rtl8852B);
+    assert_eq!(
+        got,
+        PhyPpdu {
+            rssi: [0xF0, 0xE0],
+            rssi_avg: 0,
+            ..GOOD
+        }
+    );
+    // Not A1-matched: IE01 still gives its channel, no RPL.
+    let got = parse_variant(&rated_ppdu(4, false), &b, Variant::Rtl8852B);
+    assert_eq!((got.rssi, got.rssi_avg, got.chan_idx), ([0xF0, 0xE0], 0, 6));
+}
+
+#[test]
+fn rtl8852b_cck_rpl_is_ie00_halved_and_needs_a1() {
+    // IE00 (16) then IE01 (32): LEN 7.
+    let mut ies = ie00(0x120);
+    ies.extend_from_slice(&ie01_fd(1, 0x55));
+    let b = phy_status(0x8000_078C, HDR_W1, &ies);
+    let got = parse_variant(&rated_ppdu(0, true), &b, Variant::Rtl8852B);
+    // RPL 0x120 >> 1 = 0x90; IE01 below OFDM6 does not replace it.
+    assert_eq!(
+        (got.valid, got.rssi, got.rssi_avg, got.chan_idx),
+        (true, [0x80, 0x70], 0x90, 1)
+    );
+    // IE00 of a status not A1-matched is not accepted.
+    let got = parse_variant(&rated_ppdu(0, false), &b, Variant::Rtl8852B);
+    assert_eq!((got.rssi, got.rssi_avg), ([0xF0, 0xE0], 0));
+    // A failed walk converts nothing.
+    let mut ies = ie00(0x120);
+    ies.extend_from_slice(&[11, 0, 0, 0, 0, 0, 0, 0]);
+    let b = phy_status(0x8000_048C, HDR_W1, &ies);
+    let got = parse_variant(&rated_ppdu(0, true), &b, Variant::Rtl8852B);
+    assert_eq!(
+        (got.header, got.valid, got.rssi, got.rssi_avg),
+        (true, false, [0x70, 0x60], 0x80)
+    );
+}
+
+#[test]
+fn rtl8852b_takes_at_most_4_users() {
+    let d = RxDesc {
+        mac_info_valid: true,
+        data_rate: 4,
+        a1_match: true,
+        ..ppdu_desc()
+    };
+    let status = phy_status(HDR_W0, HDR_W1, &ie01_fd(6, 0x80));
+    // usr_num 5 (20 bytes and 4 of alignment): refused by the RTL8852BE,
+    // read by the RTL8852CE.
+    let b = with_mac_info(5, 0, 24, &status);
+    assert_eq!(parse_variant(&d, &b, Variant::Rtl8852B), PhyPpdu::default());
+    assert!(parse_variant(&d, &b, Variant::Rtl8852C).valid);
+    let b = with_mac_info(4, 0, 16, &status);
+    assert_eq!(parse_variant(&d, &b, Variant::Rtl8852B), GOOD);
+}
+
+#[test]
+fn rtl8852c_parse_is_unchanged_through_the_variant() {
+    let mut cases = vec![
+        good_status(),
+        phy_status(0x8000_048C, HDR_W1, &ie01(6)),
+        phy_status(0x8000_058A, HDR_W1, &ie01(6)),
+        with_mac_info(1 | 1 << 29, 2 << 16, 120, &good_status()),
+        with_mac_info(9, 0, 40, &good_status()),
+    ];
+    let mut ies = ie00(0x120);
+    ies.extend_from_slice(&ie01_fd(1, 0x55));
+    cases.push(phy_status(0x8000_078C, HDR_W1, &ies));
+    for b in &cases {
+        for mac_info_valid in [false, true] {
+            for (rate, to_self) in [(0, false), (4, true), (0x80, true)] {
+                let d = RxDesc {
+                    mac_info_valid,
+                    ..rated_ppdu(rate, to_self)
+                };
+                assert_eq!(parse(&d, b), parse_variant(&d, b, Variant::Rtl8852C));
+            }
+        }
+    }
+}

@@ -1916,3 +1916,249 @@ fn pre_init_and_deinit_restart_rpq_at_entry_0() {
     assert_eq!(drain_rpq(&mut rings, &mut io, &mut seen), Ok(1));
     assert_eq!(io.writes(), [Op::W16(0x121C, 1)]);
 }
+
+/// An RTL8852BE's rings, with its PHY windows answering at once: MDIO and
+/// DBI flags clear, a Gen1 link with L1 off, the BD RAM reset self-clearing.
+fn rtl8852b_running() -> (Arc<Mutex<Model>>, Rings, RegisterModel) {
+    let m = Arc::new(Mutex::new(Model::default()));
+    // SAFETY: as `install`.
+    let rings =
+        unsafe { Rings::install_variant(&Source, Arc::new(Domain(m.clone())), Variant::Rtl8852B) }
+            .unwrap();
+    let mut io = settled();
+    io.on_read(
+        0x10A0,
+        Box::new(|m: &mut RegisterModel| m.get32(0x10A0) & !0x300),
+    );
+    io.on_read(0x1092, Box::new(|_: &mut RegisterModel| 0));
+    io.set32(0x1098, 0x0001_0000);
+    (m, rings, io)
+}
+
+#[test]
+fn rtl8852b_pre_init_programs_its_own_rings_and_registers() {
+    let (_m, rings, mut io) = rtl8852b_running();
+    start(&mut io, 1, &rings).unwrap();
+    let writes = io.writes();
+    let at = |want: Op| writes.iter().position(|op| *op == want).unwrap();
+    // The 885xB PHY steps come first; none of the RTL8852C's V1 PS_CTRL,
+    // BG_CLR or IO recovery registers is touched.
+    assert_eq!(writes[0], Op::W32(0x1008, 0));
+    for reg in [0x3008, 0x303C, 0x3100, 0x3104, 0x3124, 0x1334, 0x11C4] {
+        assert!(
+            !writes
+                .iter()
+                .any(|op| matches!(op, Op::W32(r, _) if *r == reg)),
+            "{reg:#x}"
+        );
+    }
+    // pci.c:3113: STOP_WPDMA in R_AX_PCIE_DMA_STOP1, then
+    // ctrl_dma_all(false): STOP_PCIEIO, then TXHCI_EN/RXHCI_EN cleared.
+    let wpdma = writes
+        .iter()
+        .position(|op| matches!(op, Op::W32(0x1010, v) if v & (1 << 19) != 0))
+        .unwrap();
+    assert!(matches!(writes[wpdma + 1], Op::W32(0x1010, v) if v & (1 << 20) != 0));
+    // clr_idx_all: ACH0-3, CH8, CH9, CH12 and the non-V1 RX clear.
+    let clr = at(Op::W32(0x1014, 0x070F));
+    assert!(writes[clr + 1] == Op::W32(0x1018, 0x3));
+    // The rings: only ACH0-3, CH8, CH9 and CH12, at their non-V1 registers,
+    // with rtw89_bd_ram_table_single.
+    let rings_at: Vec<u32> = writes
+        .iter()
+        .filter_map(|op| match *op {
+            Op::W16(r, 16) if (0x1024..=0x1038).contains(&r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rings_at,
+        [0x1024, 0x1026, 0x1028, 0x102A, 0x1034, 0x1036, 0x1038]
+    );
+    assert!(writes.contains(&Op::W32(0x1228, 28 | 4 << 8 | 1 << 16)));
+    assert!(writes.contains(&Op::W32(
+        0x1150,
+        TX_POOL + 8 * (TX_ENTRIES * BD_BYTES) as u32
+    )));
+    // RXQ and RPQ at 0x1020/0x1100 and 0x1022/0x1108.
+    assert!(writes.contains(&Op::W16(0x1020, RX_ENTRIES as u16)));
+    assert!(writes.contains(&Op::W32(0x1100, RX_POOL)));
+    assert!(writes.contains(&Op::W32(0x1108, RX_POOL + 0x1000)));
+    // TX DMA stopped but for CH12, then DMA started: STOP_PCIEIO cleared and
+    // the HCI enables set.
+    let last = writes.len();
+    assert!(
+        matches!(writes[last - 1], Op::W32(0x1000, v) if v & (1 << 13 | 1 << 11) == 1 << 13 | 1 << 11)
+    );
+    assert!(matches!(writes[last - 2], Op::W32(0x1010, v) if v & (1 << 20) == 0));
+    assert!(matches!(writes[last - 3], Op::W32(0x1010, v) if v & 0x0007_0F00 == 0x0003_0F00));
+}
+
+#[test]
+fn rtl8852b_post_init_and_deinit_use_its_registers() {
+    let mut io = RegisterModel::new();
+    io.set32(0x1010, 0x001F_0F00);
+    post_init_variant(&mut io, Variant::Rtl8852B, false).unwrap();
+    assert_eq!(
+        io.writes(),
+        [
+            // pci.c:3249-3253: address info 8-byte mode.
+            Op::W32(0x8810, 1),
+            Op::W32(0x9A00, 0),
+            // TX DMA of every channel, then PCI IO released.
+            Op::W32(0x1010, 0x0018_0000),
+            Op::W32(0x1010, 0),
+        ]
+    );
+    let (_m, rings, mut io) = rtl8852b_running();
+    start(&mut io, 1, &rings).unwrap();
+    io.trace.clear();
+    deinit(&mut io, &rings, true).unwrap();
+    // No LTR access: rtw89_pci_ltr_set(false) returns at once.
+    assert!(
+        !io.trace
+            .iter()
+            .any(|op| matches!(op, Op::R32(0x8410..=0x841C)))
+    );
+    assert!(io.writes().contains(&Op::W32(0x1018, 0x3)));
+}
+
+/// The RTL8852CE's rings are installed as before through the switch.
+#[test]
+fn the_variant_switch_installs_the_rtl8852c_rings_unchanged() {
+    let m = Arc::new(Mutex::new(Model::default()));
+    let a = install(&m);
+    let mut direct = settled();
+    start(&mut direct, 2, &a).unwrap();
+    let n = Arc::new(Mutex::new(Model::default()));
+    // SAFETY: as `install`.
+    let b =
+        unsafe { Rings::install_variant(&Source, Arc::new(Domain(n.clone())), Variant::Rtl8852C) }
+            .unwrap();
+    let mut switched = settled();
+    start(&mut switched, 2, &b).unwrap();
+    assert_eq!(direct.trace, switched.trace);
+}
+
+/// An RTL8852BE WD head of bytes counting up from `fill`, WD_INFO_EN set.
+fn head_v0(fill: u8) -> [u8; WD_HEAD_BYTES_V0] {
+    let mut head = core::array::from_fn(|i| fill.wrapping_add(i as u8));
+    head[2] |= 0x40;
+    head
+}
+
+#[test]
+fn rtl8852b_submit_writes_its_v0_wd_and_kicks() {
+    let (m, mut rings, mut io) = rtl8852b_running();
+    start(&mut io, 1, &rings).unwrap();
+    io.trace.clear();
+    let mut pools = pools(&m);
+    let payload: Vec<u8> = (0..30).map(|i| 0xA0 ^ i as u8).collect();
+    // SAFETY: as `transmit`.
+    let sent = unsafe {
+        rings.txq(&mut pools, TxChannel::Ach0).submit_head(
+            &mut io,
+            &WdHead::V0(head_v0(1)),
+            &payload,
+        )
+    };
+    assert_eq!(sent, Ok(Some(0)));
+    assert_eq!(io.trace, [Op::W16(0x1058, 1)]);
+    let (wd, bd, slot) = {
+        let state = m.lock().unwrap();
+        (
+            device_read(&state, wd_page(0, 0), 128),
+            device_read(&state, tx_bd(0, 0), 8),
+            device_read(&state, payload_slot(0, 0), 30),
+        )
+    };
+    // The 48-byte head, then wp_info at 48: seq0 = page 0 | VALID.
+    assert_eq!(wd[..48], head_v0(1));
+    assert_eq!(wd[48..56], [0x00, 0x80, 0, 0, 0, 0, 0, 0]);
+    // rtw89_pci_tx_addr_info_32: length 30, option MSDU_LS | NUM(1), dma.
+    let dma = payload_slot(0, 0) as u32;
+    let mut addr = Vec::new();
+    addr.extend(30u16.to_le_bytes());
+    addr.extend(0x8001u16.to_le_bytes());
+    addr.extend(dma.to_le_bytes());
+    assert_eq!(wd[56..64], addr[..]);
+    assert_eq!(wd[64..], [0; 64]);
+    assert_eq!(bd, encode_txbd(64, wd_page(0, 0)));
+    assert_eq!(slot, payload);
+}
+
+#[test]
+fn a_wd_head_of_the_other_chip_is_refused_untouched() {
+    let (m, mut rings, mut io) = rtl8852b_running();
+    start(&mut io, 1, &rings).unwrap();
+    io.trace.clear();
+    let mut pools = pools(&m);
+    // SAFETY: as `transmit`.
+    let got = unsafe {
+        rings.txq(&mut pools, TxChannel::Ach0).submit_head(
+            &mut io,
+            &WdHead::V1(head(1)),
+            &[0xB0; 24],
+        )
+    };
+    assert_eq!(got, Err(AxError::Tx("a WD head of another chip")));
+    assert!(io.trace.is_empty());
+    let (_m, mut rings, mut pools, mut io) = running_with_pools();
+    // SAFETY: as `transmit`.
+    let got = unsafe {
+        rings.txq(&mut pools, TxChannel::Ach0).submit_head(
+            &mut io,
+            &WdHead::V0(head_v0(1)),
+            &[0xB0; 24],
+        )
+    };
+    assert_eq!(got, Err(AxError::Tx("a WD head of another chip")));
+    assert!(io.trace.is_empty());
+    assert_eq!(WD_HEAD_BYTES_V0, 48);
+}
+
+/// The RTL8852CE's submit is `submit_head` with its v1 head: the same
+/// trace, WD page and TXBD.
+#[test]
+fn rtl8852c_submit_is_unchanged_through_the_head_switch() {
+    let mut seen = Vec::new();
+    for through in [false, true] {
+        let (m, mut rings, mut pools, mut io) = running_with_pools();
+        for (ch, fill) in [
+            (TxChannel::Ach0, 1),
+            (TxChannel::Ch8, 9),
+            (TxChannel::Ach3, 3),
+        ] {
+            // SAFETY: as `transmit`.
+            let sent = unsafe {
+                let mut q = rings.txq(&mut pools, ch);
+                if through {
+                    q.submit_head(&mut io, &WdHead::V1(head(fill)), &[fill; 40])
+                } else {
+                    q.submit(&mut io, &head(fill), &[fill; 40])
+                }
+            };
+            assert_eq!(sent, Ok(Some(0)));
+        }
+        let state = m.lock().unwrap();
+        let wds: Vec<Vec<u8>> = [(0, 0), (4, 0), (3, 0)]
+            .iter()
+            .map(|&(slot, page)| device_read(&state, wd_page(slot, page), 128))
+            .collect();
+        let bds: Vec<Vec<u8>> = [0, 8, 3]
+            .iter()
+            .map(|&ring| device_read(&state, tx_bd(ring, 0), 8))
+            .collect();
+        seen.push((io.trace.clone(), wds, bds));
+    }
+    assert_eq!(seen[0], seen[1]);
+}
+
+/// An RTL8852BE's rings after a `pre_init` that succeeded at cut 1, with
+/// an empty trace, on [`rtl8852b_running`]'s model.
+pub(crate) fn rtl8852b_rings() -> (Arc<Mutex<Model>>, Rings, RegisterModel) {
+    let (m, rings, mut io) = rtl8852b_running();
+    start(&mut io, 1, &rings).unwrap();
+    io.trace.clear();
+    (m, rings, io)
+}

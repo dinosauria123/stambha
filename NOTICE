@@ -443,6 +443,12 @@ crates/stela-driver-net/src/tg3/: Complete read-DMA mode initialization
 crates/stela-driver-net/src/tg3/: Native receive filtering and retained policy
     Linux a804c5742bff224d4cb4d25dd383554d598be32b; GPL-2.0-only
     lib/crc/crc32-main.c
+crates/stela-driver-net/src/wifi/broadcom/: Broadcom FullMAC PCIe (BCM4350)
+  bring-up, msgbuf rings, firmware interface, scan, join and events
+    Linux brcmfmac (the 0.6.6 Wi-Fi reference tree); ISC
+    drivers/net/wireless/broadcom/brcm80211/brcmfmac/ (chip.c, pcie.c,
+    msgbuf.c, commonring.c, fwil.c, fweh.c, cfg80211.c, common.c),
+    drivers/net/wireless/broadcom/brcm80211/brcmutil/d11.c
 crates/stela-driver-net/src/wifi/: Shared native Wi-Fi frame and replay
   boundary
     Linux a804c5742bff224d4cb4d25dd383554d598be32b; GPL-2.0 ; GPL-2.0-only
@@ -1159,6 +1165,10 @@ crates/stela-drivers/src/usb/ethernet/: CDC Ethernet transfer review
     GPL-2.0-or-later AND GPL-2.0-only
     drivers/net/usb/cdc_ether.c, drivers/net/usb/cdc_ncm.c,
     drivers/net/usb/usbnet.c, include/uapi/linux/usb/cdc.h
+crates/stela-drivers/src/usb/cdc/rndis.rs: RNDIS USB tethering host
+    Linux (torvalds/linux master, 2026-12); GPL-2.0-or-later ; GPL-2.0-only
+    drivers/net/usb/rndis_host.c, include/linux/usb/rndis_host.h,
+    include/linux/rndis.h
 crates/stela-drivers/src/usb/ethernet/: RTL8156A revision-specific startup
     Linux a804c5742bff224d4cb4d25dd383554d598be32b; GPL-2.0 WITH
     Linux-syscall-note

@@ -720,23 +720,26 @@ impl DeviceIo {
     }
 }
 pub(crate) fn identity(chip: Chip) -> Identity {
-    let id = match chip {
-        Chip::Mt7902 => 0x7902,
-        Chip::Mt7921 => 0x7961,
-        Chip::Mt7922 => 0x7922,
-        Chip::Mt7925 => 0x7925,
+    // (PCI device, MT_HW_CHIPID, MT_HW_BOUND): an MT7920 reads as an MT7961
+    // with the bound's BIT(7).
+    let (device, id, bound) = match chip {
+        Chip::Mt7902 => (0x7902, 0x7902u16, 0u32),
+        Chip::Mt7920 => (0x7920, 0x7961, 0x80),
+        Chip::Mt7921 => (0x7961, 0x7961, 0),
+        Chip::Mt7922 => (0x7922, 0x7922, 0),
+        Chip::Mt7925 => (0x7925, 0x7925, 0),
     };
     Identity::observed(
         PciIdentity {
             vendor: 0x14c3,
-            device: id,
+            device,
             subsystem_vendor: 0x1234,
             subsystem_device: 0xabcd,
             revision: 3,
         },
         u32::from(id),
         0x12340010,
-        Some(0),
+        Some(bound),
     )
     .unwrap()
 }

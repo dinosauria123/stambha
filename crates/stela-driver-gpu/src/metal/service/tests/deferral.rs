@@ -1101,15 +1101,15 @@ fn a_long_pipeline_job_is_set_aside_while_a_queued_one_runs() {
 #[test]
 fn an_air_compile_runs_beside_two_long_pipeline_jobs() {
     let mut service = service_on(MockBackend::new());
-    let clients = [(); 4].map(|()| connect(&mut service));
+    let clients = [(); 5].map(|()| connect(&mut service));
     let made = clients.map(|client| pipeline(&mut service, client));
     let shared = SharedService::new(service, host(|_| {}));
     shared.set_compile_stack(1);
     shared.set_job_slicer(threaded::start);
     shared.set_aside_stack(2, 1);
     shared.set_aside_stack(3, 1);
-    let mut memories = [(); 4].map(|()| Memory::default());
-    let mut commits = [0; 4];
+    let mut memories = [(); 5].map(|()| Memory::default());
+    let mut commits = [0; 5];
     let mut commit = |at: usize, air: bool| {
         {
             let mut turn = shared.try_turn().unwrap();
@@ -1118,7 +1118,7 @@ fn an_air_compile_runs_beside_two_long_pipeline_jobs() {
                 compiler.defer_next = true;
                 compiler.job_steps = Some((2, threaded::pause));
             } else {
-                turn.device().backend().pipeline_steps = Some((40 + at as u32, threaded::pause));
+                turn.device().backend().pipeline_steps = Some((41 + at as u32, threaded::pause));
             }
         }
         let (pipeline, buffer) = made[at];
@@ -1154,6 +1154,25 @@ fn an_air_compile_runs_beside_two_long_pipeline_jobs() {
         .serve(clients[3], commits[3], &mut memories[3])
         .unwrap();
     assert_eq!(status(&mut memories[3], commits[3]), Status::Ok);
+    // So does a job of the driver's its call cannot go on without, as an
+    // archive's lookup or a texture's memory: a Vivobook's WindowServer
+    // waited 34 s for one (0.6.5), and was ended.
+    let open = Arc::new(AtomicBool::new(true));
+    shared.try_turn().unwrap().device().backend().pipeline_gate = Some(open);
+    let (pipeline, buffer) = made[4];
+    commits[4] = dispatching(&mut memories[4], pipeline, buffer);
+    shared
+        .serve(clients[4], commits[4], &mut memories[4])
+        .unwrap();
+    assert_eq!(status(&mut memories[4], commits[4]), Status::Pending);
+    for _ in 0..4 {
+        shared.run_job(0, 0).expect("a slice");
+    }
+    assert_eq!(shared.take_job_report().ran, 1);
+    shared
+        .serve(clients[4], commits[4], &mut memories[4])
+        .unwrap();
+    assert_eq!(status(&mut memories[4], commits[4]), Status::Ok);
     // The third creation has not started, and every job still ends.
     assert!(shared.job_queued());
     assert!(!shared.queued_job_between_slices());
@@ -1166,6 +1185,38 @@ fn an_air_compile_runs_beside_two_long_pipeline_jobs() {
             .unwrap();
         assert_eq!(status(&mut memories[at], commits[at]), Status::Ok);
     }
+}
+
+/// The Vivobook's WindowServer, past its limit, ran calls that could not go
+/// on 2200 times in 10 s, each taking the service's turn: such a call runs
+/// again in the background now and then, and is answered `Pending` between.
+#[test]
+fn a_call_that_cannot_go_on_is_not_run_again_at_every_poll() {
+    let mut service = service_on(MockBackend::new());
+    let a = connect(&mut service);
+    let (pipeline, buffer) = pipeline(&mut service, a);
+    let shared = SharedService::new(service, host(|_| {}));
+    shared.set_compile_stack(1);
+    // 600 ms, so at most one run each 10 ms.
+    shared.set_background_after(600_000_000);
+    let shut = Arc::new(AtomicBool::new(false));
+    let gate = || {
+        shared.try_turn().unwrap().device().backend().pipeline_gate = Some(shut.clone());
+    };
+    gate();
+    let mut memory = Memory::default();
+    let commit = dispatching(&mut memory, pipeline, buffer);
+    let started = Instant::now();
+    let mut polls = 0;
+    while started.elapsed() < Duration::from_millis(900) {
+        gate();
+        shared.serve(a, commit, &mut memory).unwrap();
+        assert_eq!(status(&mut memory, commit), Status::Pending);
+        polls += 1;
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let ran = shared.take_job_report().backgrounded;
+    assert!((1..=31).contains(&ran), "{ran} of {polls}");
 }
 
 /// Calls of `job_waiting` the next test's host saw.

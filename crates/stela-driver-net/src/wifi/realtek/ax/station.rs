@@ -907,8 +907,10 @@ impl<C: Chip> Rtl8852c<C> {
                     .find(|held| held.slot.installed() == Some(key))
                     .map(|held| held.cam)
                     .ok_or(Error::Refused("a key the chip does not hold"))?;
-                txd::strip_ccmp(&mut mpdu, pn.value(), key.index())
-                    .map_err(|error| Error::Chip(format!("{error}")))?;
+                if self.chip.inserts_security_header() {
+                    txd::strip_ccmp(&mut mpdu, pn.value(), key.index())
+                        .map_err(|error| Error::Chip(format!("{error}")))?;
+                }
                 Some((cam, key.index(), pn.value()))
             }
             Protection::Firmware { .. } => return Err(Error::Refused("a firmware key")),

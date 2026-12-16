@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garvit Surana <251430630+garvitsurana271@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 17:12:20 +0000
+Subject: [PATCH] fix(i915): a kernel built with CONFIG_STELA gives Ice Lake's
+ render engine the 7.5 s preemption timeout Gen12's has and says when an
+ engine reset fails, where an i5-1035G1 held at 100 MHz by its 15 W package
+ limit was reset after 640 ms inside a desktop blur, the reset failed with
+ nothing saying so, and the GPU was wedged
+
+Android Artisan's Inspiron 5400 (8086:8a56): jobs of up to 1.16 s had
+completed at that clock before "rcs0 reset for preemption time out". The
+engine reset that followed and the twelve chip resets 11 s later did not
+complete. A hung engine is still reset by the heartbeat, as on Gen12.
+---
+ drivers/gpu/drm/i915/gt/intel_engine_cs.c | 9 +++++++++
+ drivers/gpu/drm/i915/gt/intel_reset.c     | 5 +++++
+ 2 files changed, 14 insertions(+)
+
+diff --git a/drivers/gpu/drm/i915/gt/intel_engine_cs.c b/drivers/gpu/drm/i915/gt/intel_engine_cs.c
+index c0fd349a4600c638306fec937ecc77538ed23245..8680601865bf4058a788c6d8e722b46a4d0d7e26 100644
+--- a/drivers/gpu/drm/i915/gt/intel_engine_cs.c
++++ b/drivers/gpu/drm/i915/gt/intel_engine_cs.c
+@@ -526,6 +526,15 @@ static int intel_engine_setup(struct intel_gt *gt, enum intel_engine_id id,
+ 	 */
+ 	if (GRAPHICS_VER(i915) == 12 && (engine->flags & I915_ENGINE_HAS_RCS_REG_STATE))
+ 		engine->props.preempt_timeout_ms = CONFIG_DRM_I915_PREEMPT_TIMEOUT_COMPUTE;
++#if IS_ENABLED(CONFIG_STELA)
++	/*
++	 * Ice Lake's render engine too: under a 15 W package limit the GPU is
++	 * held at 100 MHz, where a desktop blur runs past 640 ms without
++	 * yielding. The heartbeat still resets a hung engine.
++	 */
++	if (IS_ICELAKE(i915) && engine->class == RENDER_CLASS)
++		engine->props.preempt_timeout_ms = CONFIG_DRM_I915_PREEMPT_TIMEOUT_COMPUTE;
++#endif
+ 
+ 	/* Cap properties according to any system limits */
+ #define CLAMP_PROP(field) \
+diff --git a/drivers/gpu/drm/i915/gt/intel_reset.c b/drivers/gpu/drm/i915/gt/intel_reset.c
+index 29876bd5bae72e577df20011f25e62b4c6ebd11d..37cc41ef66f250a514b5bca23f482c757032f88d 100644
+--- a/drivers/gpu/drm/i915/gt/intel_reset.c
++++ b/drivers/gpu/drm/i915/gt/intel_reset.c
+@@ -1366,6 +1366,11 @@ int __intel_engine_reset_bh(struct intel_engine_cs *engine, const char *msg)
+ 	if (ret) {
+ 		/* If we fail here, we expect to fallback to a global reset */
+ 		ENGINE_TRACE(engine, "Failed to reset %s, err: %d\n", engine->name, ret);
++#if IS_ENABLED(CONFIG_STELA)
++		drm_notice(&engine->i915->drm,
++			   "%s reset failed: %d, GDRST %#x\n", engine->name, ret,
++			   intel_uncore_read_fw(engine->uncore, GEN6_GDRST));
++#endif
+ 		goto out;
+ 	}
+ 

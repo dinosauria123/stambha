@@ -99,7 +99,7 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 24] {
+fn forks() -> [Fork; 28] {
     [
         Fork {
             valid: &["--acpi-hardware"],
@@ -137,6 +137,12 @@ fn forks() -> [Fork; 24] {
         Fork {
             valid: &["--cpu-balanced"],
             set: |o, _| o.cpu_balanced = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
+            valid: &["--no-cpu-balanced"],
+            set: |o, _| o.no_cpu_balanced = true,
             bad: &[],
             duplicate: None,
         },
@@ -288,6 +294,23 @@ fn forks() -> [Fork; 24] {
             duplicate: Some(Error::DuplicateI915Guc),
         },
         Fork {
+            valid: &[
+                "--intel-gpu-driver auto",
+                "--intel-gpu-driver i915",
+                "--intel-gpu-driver xe",
+            ],
+            set: |o, t| {
+                o.intel_gpu_driver =
+                    crate::intel_driver::Choice::parse(&t["--intel-gpu-driver ".len()..])
+            },
+            bad: &[
+                ("--intel-gpu-driver", Error::IntelGpuDriver),
+                ("--intel-gpu-driver XE", Error::IntelGpuDriver),
+                ("--intel-gpu-driver amdgpu", Error::IntelGpuDriver),
+            ],
+            duplicate: Some(Error::DuplicateIntelGpuDriver),
+        },
+        Fork {
             valid: &["--audio"],
             set: |o, _| o.audio = true,
             bad: &[],
@@ -304,6 +327,18 @@ fn forks() -> [Fork; 24] {
             set: |o, _| o.no_bluetooth_lend = true,
             bad: &[],
             duplicate: Some(Error::DuplicateNoBluetoothLend),
+        },
+        Fork {
+            valid: &["--iphone-tethering"],
+            set: |o, _| o.iphone_tethering = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
+            valid: &["--no-iphone-tethering"],
+            set: |o, _| o.no_iphone_tethering = true,
+            bad: &[],
+            duplicate: None,
         },
     ]
 }
@@ -352,11 +387,18 @@ fn setup_lines_and_the_stick_s_choices_mean_what_they_meant() {
         assert_eq!(options.gpu_aspm, None);
         assert!(!options.hle && options.hle_off.is_empty());
         assert!(!options.core_trial);
+        // The boot's defaults turn it on (apply_feature_defaults).
+        assert!(!options.iphone_tethering && !options.no_iphone_tethering);
         assert!(options.tier2.is_none() && !options.tier2_check && !options.tier2_runs());
         assert!(options.pack_preload.is_none() && !options.pack_preload());
         assert!(options.host_cursor.is_none() && options.host_cursor());
         assert_eq!(options.i915_guc, None);
         assert_eq!(options.i915_guc(), crate::intel_guc::Setting::Auto);
+        assert_eq!(options.intel_gpu_driver, None);
+        assert_eq!(
+            options.intel_gpu_driver(),
+            crate::intel_driver::Choice::Auto
+        );
         // No line setup or the stick writes gives the guest a speaker;
         // the boot's defaults do (apply_feature_defaults).
         assert!(!options.audio && !options.no_audio && !options.no_bluetooth_lend);

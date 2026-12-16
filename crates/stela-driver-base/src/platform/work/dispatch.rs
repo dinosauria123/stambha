@@ -178,6 +178,13 @@ impl<const N: usize> Runtime<N> {
     /// Callback contexts must be provider-owned stable objects, not escaped
     /// references into this dispatcher stack. Queue ownership covers them.
     pub fn step(self: Pin<&Self>) -> Result<bool, WorkError> {
+        self.step_among(None)
+    }
+
+    /// [`Self::step`] among the tasks of lane `only` alone, if given: no
+    /// other task is assigned, woken or run, and no deadline is inspected,
+    /// so each keeps what it waits for until an ordinary step.
+    fn step_among(self: Pin<&Self>, only: Option<Lane>) -> Result<bool, WorkError> {
         let entry = step_counts::now();
         self.queue.process()?;
         if self.current.get() != NONE {
@@ -189,7 +196,9 @@ impl<const N: usize> Runtime<N> {
         // Deliver only recorded real credit releases, in the actual taskless
         // dispatcher before deadline inspection. Empty passes invoke no sink.
         self.publish_general_resources()?;
-        let due_service = if let Some(domain) = self.domain() {
+        let due_service = if only.is_some() {
+            false
+        } else if let Some(domain) = self.domain() {
             if !self.service_started.get() {
                 return Err(WorkError::Unavailable);
             }
@@ -222,6 +231,9 @@ impl<const N: usize> Runtime<N> {
             // SAFETY: no task runs while the dispatcher steps, so this is the only
             // reference to task `i`.
             let task = unsafe { &mut (*self.task(i)) };
+            if only.is_some_and(|lane| task.lane != lane) {
+                continue;
+            }
             if task.state == TaskState::Idle {
                 match guard.state().select_waiting_job(
                     &mut waiting,
@@ -310,9 +322,12 @@ impl<const N: usize> Runtime<N> {
             }
         }
         drop(guard);
-        // SAFETY: the checked dispatcher still holds IF0; all task
-        // frames are stopped and no mutable task borrow survives the scan.
-        let firmware = unsafe { self.next_firmware(count) };
+        let firmware = match only {
+            // SAFETY: the checked dispatcher still holds IF0; all task
+            // frames are stopped and no mutable task borrow survives the scan.
+            None => unsafe { self.next_firmware(count) },
+            Some(_) => None,
+        };
         // Firmware is outside Linux FIFO ranks. At most one firmware turn
         // separates eligible non-firmware turns; an idle peer set permits it to
         // continue. Due Linux deadline/IRQ work keeps its existing precedence.
@@ -330,7 +345,7 @@ impl<const N: usize> Runtime<N> {
             step_counts::add(&counts.empty_steps, 1);
             return Ok(false);
         };
-        if !(due_service && i == 2) {
+        if only.is_none() && !(due_service && i == 2) {
             self.firmware_turn.set(Some(i) != firmware);
             if Some(i) == firmware {
                 self.firmware_cursor.set((i + 1) % count);
@@ -467,6 +482,35 @@ impl<const N: usize> Runtime<N> {
         ctx: *mut c_void,
         deadline: u64,
     ) -> Result<(), WorkError> {
+        // SAFETY: the caller's contract is the same.
+        unsafe { self.call_foreground_among(None, callback, ctx, deadline) }
+    }
+
+    /// [`Self::call_foreground`] that runs no other task meanwhile: for a
+    /// dispatcher outside the execution scope the other tasks need, as an
+    /// ACPI call's is for Linux tasks. A callback that blocks for another
+    /// task ends this with `Pending`.
+    /// # Safety
+    /// As for [`Self::call_foreground`].
+    pub unsafe fn call_foreground_alone(
+        self: Pin<&Self>,
+        callback: Callback,
+        ctx: *mut c_void,
+        deadline: u64,
+    ) -> Result<(), WorkError> {
+        // SAFETY: the caller's contract is the same.
+        unsafe { self.call_foreground_among(Some(Lane::Foreground), callback, ctx, deadline) }
+    }
+
+    /// # Safety
+    /// As for [`Self::call_foreground`].
+    unsafe fn call_foreground_among(
+        self: Pin<&Self>,
+        only: Option<Lane>,
+        callback: Callback,
+        ctx: *mut c_void,
+        deadline: u64,
+    ) -> Result<(), WorkError> {
         self.queue.process()?;
         if self.current.get() != NONE {
             return Err(WorkError::WouldDeadlock);
@@ -476,7 +520,7 @@ impl<const N: usize> Runtime<N> {
             if self.queue.cpu.ticks() >= deadline {
                 return Err(WorkError::TimedOut);
             }
-            if !self.step()? {
+            if !self.step_among(only)? {
                 return Err(WorkError::Pending);
             }
         }

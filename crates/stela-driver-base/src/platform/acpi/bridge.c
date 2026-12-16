@@ -339,6 +339,20 @@ u8 stela_acpi_set_interpreter_slack(u8 enabled) {
     acpi_gbl_enable_interpreter_slack = enabled ? TRUE : FALSE;
     return previous;
 }
+/* ACPI mode alone (ACPI_ENABLE written to SMI_CMD where SCI_EN is clear), as
+ * Linux's acpi_subsystem_init enters it before any _REG runs. `entered` says
+ * whether this call changed the mode; a later stela_acpi_enable_hardware finds
+ * it entered and writes nothing. The SCI stays without its handler till then. */
+acpi_status stela_acpi_enter_acpi_mode(u8 *entered) {
+    *entered = 0;
+    if (!active) return AE_NOT_EXIST;
+    if (hardware_enabled) return AE_ALREADY_EXISTS;
+    if ((services.capabilities & STELA_ACPI_FULL_CAPABILITIES) != STELA_ACPI_FULL_CAPABILITIES) return AE_SUPPORT;
+    if (acpi_gbl_reduced_hardware || acpi_hw_get_mode() == ACPI_SYS_MODE_ACPI) return AE_OK;
+    acpi_status status = acpi_enable();
+    if (ACPI_SUCCESS(status)) *entered = 1;
+    return status;
+}
 acpi_status stela_acpi_enable_hardware(void) {
     if (!active) return AE_NOT_EXIST;
     if (hardware_enabled) return AE_ALREADY_EXISTS;

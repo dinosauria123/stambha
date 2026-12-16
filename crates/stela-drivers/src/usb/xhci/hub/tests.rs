@@ -511,15 +511,7 @@ fn malformed_hub_descriptors_and_bos_never_reach_configuration_or_child_allocati
         .descriptor
         .unwrap_or_else(|| vec![12, 0x2a, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
     let mut variants = Vec::new();
-    for (at, value) in [
-        (0, 11),
-        (1, 0x29),
-        (2, 0),
-        (2, 16),
-        (3, 3),
-        (3, 0x18),
-        (3, 0x20),
-    ] {
+    for (at, value) in [(0, 11), (1, 0x29), (2, 0), (2, 16)] {
         let mut bytes = valid.clone();
         bytes[at] = value;
         variants.push((Some(bytes), None));
@@ -1492,8 +1484,6 @@ fn usb2_hub_descriptors_need_only_device_removable_like_get_hub_descriptor() {
         // Sixteen ports need DeviceRemovable's third byte.
         vec![9, 0x29, 16, 1, 0, 1, 0, 0, 255],
         vec![8, 0x29, 1, 1, 0, 1, 0, 0],
-        vec![9, 0x29, 1, 3, 0, 1, 0, 0, 255],
-        vec![9, 0x29, 1, 1, 1, 1, 0, 0, 255],
     ] {
         let mut hub = Node::hub(HIGH_SPEED, 1);
         hub.descriptor = Some(bytes);
@@ -1503,6 +1493,39 @@ fn usb2_hub_descriptors_need_only_device_removable_like_get_hub_descriptor() {
         assert_eq!(c.enumerate(&mut dma, &mut failures).len(), 1);
         assert_eq!(failures.len(), 1);
         assert!(!model.borrow().requests.iter().any(|(_, _, q)| q[0] == 0x23));
+    }
+}
+
+/// A Logitech G15's hub, with the keyboard behind it, was refused for its
+/// wHubCharacteristics, so its ports got no power: the keyboard stayed dark.
+#[test]
+fn hubs_start_whatever_their_characteristics_like_hub_configure() {
+    for speed in [FULL_SPEED, HIGH_SPEED, SUPER_SPEED] {
+        for [low, high] in [[3, 0], [2, 0], [0x18, 0], [0x1b, 0], [0xff, 0], [1, 1]] {
+            let mut hub = Node::hub(speed, 1);
+            hub.descriptor = Some(if speed == SUPER_SPEED {
+                vec![12, 0x2a, 1, low, high, 1, 0, 0, 0, 0, 0, 0]
+            } else {
+                vec![9, 0x29, 1, low, high, 1, 0, 0, 255]
+            });
+            let nodes = BTreeMap::from([(0, hub), (1, Node::leaf(speed))]);
+            let mut dma = TestRegion::new(256 * 1024 * 8);
+            let (mut c, model) = controller(&mut dma, 32, nodes);
+            let mut failures = Vec::new();
+            let devices = c.enumerate(&mut dma, &mut failures);
+            let name = format!("speed {speed} characteristics {high:02x}{low:02x}");
+            assert!(failures.is_empty(), "{name}: {failures:?}");
+            assert_eq!(devices.len(), 2, "{name}");
+            // SET_FEATURE(PORT_POWER) on port 1.
+            assert!(
+                model
+                    .borrow()
+                    .requests
+                    .iter()
+                    .any(|(_, _, q)| q[..6] == [0x23, SET_FEATURE, 8, 0, 1, 0]),
+                "{name}"
+            );
+        }
     }
 }
 

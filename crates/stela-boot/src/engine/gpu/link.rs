@@ -8,12 +8,12 @@
 //! every GPU's does, keeps its own configuration page with the fabric's
 //! owner of it, beside which no other mapping may open, so it is read
 //! through that owner; another port through a read-only mapping kept for
-//! the boot. Only the substates, or with `--gpu-aspm off` the link's power
+//! the boot. Only the substates, or where [`choose`] turned it off the link's power
 //! management, are written, through the fabric that owns the port.
 use crate::{native_mmio, output};
 use alloc::{format, string::String};
 use core::sync::atomic::{AtomicBool, Ordering};
-use stela_boot_core::options::GpuAspm;
+use stela_boot_core::options::{GpuAspm, System};
 use stela_drivers::bus::pci::{
     Address, ConfigError, ConfigFailure, ConfigSpace, Function, link_report, owned::ObservedConfig,
     owned::OwnedConfig,
@@ -189,17 +189,51 @@ pub(in crate::engine) unsafe fn set_substates(
     output::arguments(format_args!("GPU {address} L1 PM Substates: {done}\n"));
 }
 
-/// Whether the GPUs' links go without power management (`--gpu-aspm off`).
+/// Whether the GPUs' links go without power management.
 static ASPM_OFF: AtomicBool = AtomicBool::new(false);
+/// Whether that is this PC's default rather than `--gpu-aspm off`.
+static BY_DEFAULT: AtomicBool = AtomicBool::new(false);
 
-/// What [`set_link_power`] does at each GPU's claim from here: the boot's
-/// `--gpu-aspm`, chosen before the GPUs are claimed.
-pub(in crate::engine) fn choose(aspm: GpuAspm) {
-    ASPM_OFF.store(aspm == GpuAspm::Off, Ordering::Relaxed);
+/// What [`set_link_power`] does at each GPU's claim from here, chosen before
+/// the GPUs are claimed: the boot's `--gpu-aspm`, else off on a PC whose
+/// GPU drops off the bus otherwise ([`GpuAspm::off_by_default`]), which
+/// `firmware`, the PC's captured SMBIOS among it, names.
+pub(in crate::engine) fn choose(
+    options: &System,
+    firmware: Option<&dyn stela_drivers::firmware::Provider>,
+) {
+    use stela_drivers::firmware::smbios::{self, Observation};
+    let pc = firmware
+        .and_then(|firmware| smbios::load(firmware).ok())
+        .and_then(|snapshot| {
+            match (
+                snapshot.identity.system_vendor,
+                snapshot.identity.product_name,
+            ) {
+                (Observation::Value(vendor), Observation::Value(product)) => {
+                    GpuAspm::off_by_default(vendor, product)
+                }
+                _ => None,
+            }
+        });
+    let off = options.gpu_aspm(pc) == GpuAspm::Off;
+    ASPM_OFF.store(off, Ordering::Relaxed);
+    BY_DEFAULT.store(off && options.gpu_aspm.is_none(), Ordering::Relaxed);
+    if let Some(pc) = pc {
+        output::arguments(format_args!(
+            "GPU LINK POWER this PC is a {pc}, whose GPU drops off the bus with its link's power \
+             management on: {}\n",
+            match (options.gpu_aspm, off) {
+                (None, _) => "off by default (--gpu-aspm firmware keeps the firmware's)",
+                (_, true) => "off by --gpu-aspm off",
+                (_, false) => "left as the firmware set it by --gpu-aspm firmware",
+            }
+        ));
+    }
 }
 
-/// `GPU <address> link power: <what was found and done>`: with
-/// `--gpu-aspm off`, the link above the GPU `function` at `address`, in D0,
+/// `GPU <address> link power: <what was found and done>`: where
+/// [`choose`] turned it off, the link above the GPU `function` at `address`, in D0,
 /// with ASPM L0s and L1 and every L1 PM Substate off at both ends
 /// ([`stela_drivers::bus::pci::disable_link_power`]), before the claim's
 /// reset, which saves and restores the GPU's side as set here. Without a
@@ -228,23 +262,27 @@ pub(in crate::engine) unsafe fn set_link_power(
                 .map_err(|error| format!("{error:?}"))
         }
     };
+    let by = match BY_DEFAULT.load(Ordering::Relaxed) {
+        true => "this PC's default",
+        false => "--gpu-aspm off",
+    };
     let line = match done {
         Ok((found, Some(at))) => {
             let port = found
                 .port
                 .map_or_else(|| String::from("unread"), |end| format!("{end}"));
             format!(
-                "off at both ends by --gpu-aspm off: the GPU was {}, its port {at} {port}; \
+                "off at both ends by {by}: the GPU was {}, its port {at} {port}; \
                  both read back off",
                 found.device
             )
         }
         Ok((found, None)) => format!(
-            "off at the GPU's end only by --gpu-aspm off (no port above it is read), which \
+            "off at the GPU's end only by {by} (no port above it is read), which \
              keeps the link out of L1: the GPU was {}; read back off",
             found.device
         ),
-        Err(why) => format!("--gpu-aspm off failed, the link may be left as it was: {why}"),
+        Err(why) => format!("off by {by} failed, the link may be left as it was: {why}"),
     };
     output::arguments(format_args!("GPU {address} link power: {line}\n"));
 }

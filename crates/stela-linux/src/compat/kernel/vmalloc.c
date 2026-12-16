@@ -98,7 +98,7 @@ static unsigned long purge_cached_mappings(void)
 	return freed;
 }
 
-static void *map_area(struct area *area, bool write_combining)
+static void *map_area(struct area *area, pgprot_t prot)
 {
 	const struct stela_linux_owner *owner = stela_linux_owner();
 	if (stela_linux_kernel_hosted() || !owner->services->map_pages) {
@@ -111,10 +111,10 @@ static void *map_area(struct area *area, bool write_combining)
 	for (unsigned int i = 0; i < area->count; i++)
 		physical[i] = page_to_phys(area->pages[i]);
 	void *address = owner->services->map_pages(owner->context, physical, area->count,
-						    write_combining);
+						    pgprot_val(prot));
 	if (!address && purge_cached_mappings())
 		address = owner->services->map_pages(owner->context, physical, area->count,
-						     write_combining);
+						     pgprot_val(prot));
 	kfree(physical);
 	if (address) {
 		area->address = address;
@@ -159,7 +159,7 @@ void *__vmalloc_noprof(unsigned long size, gfp_t gfp_mask)
 			return NULL;
 		}
 	}
-	void *address = map_area(area, false);
+	void *address = map_area(area, PAGE_KERNEL);
 	if (!address) {
 		free_pages_of(area, area->count);
 		kfree(area);
@@ -177,25 +177,40 @@ void *vzalloc_noprof(unsigned long size)
 	return __vmalloc_noprof(size, GFP_KERNEL | __GFP_ZERO);
 }
 
-/* Pages mapped write-back (PAGE_KERNEL) or write-combining
- * (pgprot_writecombine(PAGE_KERNEL)), as drivers map buffers the CPU fills
- * for the GPU; another protection is refused, said once. */
+/* Says once, with its page count, a vmap that gives no mapping: its caller
+ * only answers -ENOMEM (xe's "GuC init failed with -12" on Lunar Lake). */
+static void say_vmap_failure(const char *kind, unsigned int count, pgprot_t prot)
+{
+	char text[96];
+
+	snprintf(text, sizeof(text), "vmap of %u pages with %s %#llx", count, kind,
+		 (unsigned long long)pgprot_val(prot));
+	stela_linux_unsupported(text);
+}
+
+/* Pages mapped write-back (PAGE_KERNEL), write-combining
+ * (pgprot_writecombine), as drivers map buffers the CPU fills for the GPU, or
+ * uncached (pgprot_noncached), as TTM maps a ttm_uncached buffer: xe's page
+ * fault queue on an integrated Xe2 or Xe3 GPU (XE_BO_FLAG_NEEDS_UC), without
+ * which its GuC does not start. Another protection is refused, said once. */
 void *vmap(struct page **pages, unsigned int count, unsigned long flags, pgprot_t prot)
 {
-	bool write_combining = pgprot_val(prot) == pgprot_val(pgprot_writecombine(PAGE_KERNEL));
-
 	(void)flags;
-	if (pgprot_val(prot) != pgprot_val(PAGE_KERNEL) && !write_combining) {
-		stela_linux_unsupported("vmap with another protection");
+	if (pgprot_val(prot) != pgprot_val(PAGE_KERNEL) &&
+	    pgprot_val(prot) != pgprot_val(pgprot_writecombine(PAGE_KERNEL)) &&
+	    pgprot_val(prot) != pgprot_val(pgprot_noncached(PAGE_KERNEL))) {
+		say_vmap_failure("unsupported protection", count, prot);
 		return NULL;
 	}
 	struct area *area = new_area(count, false);
 	if (!area)
 		return NULL;
 	memcpy(area->pages, pages, count * sizeof(*pages));
-	void *address = map_area(area, write_combining);
-	if (!address)
+	void *address = map_area(area, prot);
+	if (!address) {
+		say_vmap_failure("no room to map them, protection", count, prot);
 		kfree(area);
+	}
 	return address;
 }
 
@@ -429,12 +444,12 @@ static bool aliasing;
 
 /* The pages are contiguous here, so the window already maps them; a second
  * mapping of them lies elsewhere, as the owner's would. */
-static bool combined;
+static u64 mapped_protection;
 
-static void *map_pages(void *context, const u64 *physical, size_t count, bool write_combining)
+static void *map_pages(void *context, const u64 *physical, size_t count, u64 protection)
 {
 	(void)context;
-	combined = write_combining;
+	mapped_protection = protection;
 	for (size_t i = 1; i < count; i++)
 		assert(physical[i] == physical[0] + i * PAGE_SIZE);
 	return aliasing ? alias : memory + (physical[0] - PHYSICAL);
@@ -454,7 +469,7 @@ static unsigned int refusals;
 static void unsupported(void *context, const char *operation)
 {
 	(void)context;
-	assert(!strcmp(operation, "vmap with another protection") ||
+	assert(!strcmp(operation, "vmap of 2 pages with unsupported protection 0x0") ||
 	       !strcmp(operation, "vmap_pfn of frames that are not contiguous"));
 	refusals++;
 }
@@ -511,14 +526,24 @@ int main(void)
 	aliasing = false;
 	assert(again == alias && vmalloc_to_page(again + PAGE_SIZE) == second);
 	vunmap(again);
-	assert(unmapped == 2 && is_vmalloc_addr(zeroed) && !combined);
+	assert(unmapped == 2 && is_vmalloc_addr(zeroed));
+	assert(mapped_protection == pgprot_val(PAGE_KERNEL));
 	/* Write-combining, as a driver maps what the CPU fills for its GPU. */
 	aliasing = true;
 	again = vmap(pages, 2, VM_MAP, pgprot_writecombine(PAGE_KERNEL));
 	aliasing = false;
-	assert(again == alias && combined);
+	assert(again == alias);
+	assert(mapped_protection == pgprot_val(pgprot_writecombine(PAGE_KERNEL)));
 	vunmap(again);
 	assert(unmapped == 4);
+	/* Uncached, as TTM maps xe's page fault queue on Lunar Lake. */
+	aliasing = true;
+	again = vmap(pages, 2, 0, pgprot_noncached(PAGE_KERNEL));
+	aliasing = false;
+	assert(again == alias && !refusals);
+	assert(mapped_protection == pgprot_val(pgprot_noncached(PAGE_KERNEL)));
+	vunmap(again);
+	assert(unmapped == 6);
 	assert(!vmap(pages, 2, VM_MAP, PAGE_NONE) && refusals == 1);
 	unmapped = 2;
 

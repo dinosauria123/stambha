@@ -229,8 +229,19 @@ pub(super) fn plan_with_controller(
             .map_err(|_| "unsupported or malformed UAC2 function descriptors"),
         storage::CLASS => storage::plan(device, interface, all, controller),
         hid::CLASS => hid::plan(interface),
+        // A phone's RNDIS tethering, before the Bluetooth class (e0) it shares.
+        _ if cdc::rndis::matches(interface.class, interface.subclass, interface.protocol) => {
+            cdc::plan(interface, all)
+        }
         cdc::COMMUNICATIONS => cdc::plan(interface, all),
         bluetooth::CLASS => bluetooth::Binding::new(device, interface).map(Plan::Bluetooth),
+        // With `--no-iphone-tethering` no driver takes the interface.
+        0xff if interface.subclass == iphone::SUBCLASS
+            && interface.protocol == iphone::PROTOCOL
+            && controller.is_none_or(|c| c.iphone_tethering) =>
+        {
+            iphone::plan(device, interface, all)
+        }
         0xff if bluetooth::broadcom::is_vendor_interface(device, interface) => {
             bluetooth::Binding::new(device, interface).map(Plan::Bluetooth)
         }
@@ -308,6 +319,40 @@ pub(super) fn select_with_controller(
     device: &mut Device,
     controller: Option<&Controller>,
 ) -> Result<(), &'static str> {
+    // An Apple phone that offers USB tethering must be asked for the
+    // configuration that carries it: the configurations that come first are
+    // for its still images and files, and the generic supported-function
+    // score does not know the tethering interface. The first tethering
+    // configuration whose interface also survives sanitization and plans is
+    // the one taken: a configuration whose bulk endpoints sanitization
+    // dropped, or whose tethering interface does not plan, is skipped —
+    // binding would reject it, and a later configuration may carry a usable
+    // one — and a phone with no such configuration falls to the score below.
+    // With `--no-iphone-tethering` every phone does, so it keeps the
+    // configuration it had before the driver.
+    let tethering = match controller.is_none_or(|c| c.iphone_tethering) {
+        true => iphone::configurations(device),
+        false => Vec::new(),
+    };
+    for index in tethering {
+        let Ok(configuration) = sanitize(&device.configurations[index], device.speed) else {
+            continue;
+        };
+        device.configuration = configuration;
+        let all = interfaces(&device.configuration);
+        let tethering = all
+            .iter()
+            .filter(|interface| primary(interface))
+            .any(|interface| {
+                matches!(
+                    plan_with_controller(device, interface, &all, controller),
+                    Ok(Plan::Iphone(_))
+                )
+            });
+        if tethering {
+            return Ok(());
+        }
+    }
     let mut candidates = Vec::new();
     for index in 0..device.configurations.len() {
         let Ok(configuration) = sanitize(&device.configurations[index], device.speed) else {
@@ -320,6 +365,7 @@ pub(super) fn select_with_controller(
         let mut uas_count = 0;
         let mut asix = false;
         let mut cdc = false;
+        let mut rndis = false;
         let mut endpoints = Vec::new();
         let mut claimed = Vec::new();
         for interface in all.iter().filter(|i| primary(i)) {
@@ -332,7 +378,8 @@ pub(super) fn select_with_controller(
                     vendor_ethernet |= binding.observed_vendor();
                     asix |= binding.asix_candidate();
                 }
-                cdc |= matches!(&binding, Plan::Ethernet(_));
+                cdc |= matches!(&binding, Plan::Ethernet(binding) if !binding.rndis());
+                rndis |= matches!(&binding, Plan::Ethernet(binding) if binding.rndis());
                 uas_count +=
                     usize::from(matches!(&binding, Plan::Storage(binding) if binding.uas()));
                 for (number, alternate) in binding.settings(interface.number) {
@@ -351,7 +398,7 @@ pub(super) fn select_with_controller(
             }
         }
         active_settings(&all, &claimed)?;
-        candidates.push((index, (count, vendor_ethernet, uas_count), asix, cdc));
+        candidates.push((index, (count, vendor_ethernet, uas_count), asix, cdc, rndis));
     }
     let maximum = candidates
         .iter()
@@ -367,6 +414,12 @@ pub(super) fn select_with_controller(
     // over an ASIX-only candidate; unrelated configurations still tie normally.
     if !maximum.1 && finalists.iter().any(|candidate| candidate.3) {
         finalists.retain(|candidate| !candidate.2 || candidate.3);
+    }
+    // A device offering standard CDC Ethernet and RNDIS in separate
+    // configurations (QEMU's usb-net, Linux g_ether) keeps the standard one
+    // at equal coverage; Linux, with rndis_host built, would take the first.
+    if finalists.iter().any(|candidate| candidate.3) {
+        finalists.retain(|candidate| !candidate.4 || candidate.3);
     }
     // Linux `usb_choose_configuration` takes the first of equal candidates.
     let best = finalists.first().map(|candidate| candidate.0);

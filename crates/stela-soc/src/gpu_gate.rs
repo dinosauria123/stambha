@@ -32,7 +32,7 @@ use stela_contracts::{
         window::{
             ACK, BUNDLE, CALL, CLOSE, COUNT, FAULT, FAULT_DENIED, FAULT_NOT_RAM, FAULT_UNSUPPORTED,
             IMPORT, IMPORT_ADDRESS, IMPORT_BYTES, IMPORT_TOKEN, IMPORTED, OPEN, OPENED, PAGE,
-            RETIRE, RETIRED, STATUS,
+            POINTER, RETIRE, RETIRED, STATUS,
         },
     },
     interrupt::{AicInput, Wire},
@@ -275,6 +275,7 @@ impl MmioDevice for Gate {
             (0, RETIRE) => "RETIRE",
             (0, RETIRED) => "RETIRED",
             (0, BUNDLE) => "BUNDLE",
+            (0, POINTER) => "POINTER",
             (0, _) => return None,
             (_, CALL) => "CALL",
             (_, FAULT) => "FAULT",
@@ -358,6 +359,8 @@ impl MmioDevice for Gate {
                     BundleReport::from_raw(value).ok_or_else(|| refused("no such report"))?;
                 self.hold(access.cpu, GateRequest::Bundle(report));
             }
+            // The host's pointer's alone: no service call.
+            (0, POINTER) => crate::dcp::host_cursor::HOST_CURSOR.set_settings(value),
             (_, CALL) => {
                 let gate = gate_index(page).ok_or_else(|| refused("no such register"))?;
                 let Slot::Open(connection) = self.slots[gate] else {
@@ -607,7 +610,8 @@ mod tests {
             assert_eq!(gate.register_name(page * PAGE + FAULT), Some("FAULT"));
             assert_eq!(gate.register_name(page * PAGE + 0x10), None);
         }
-        assert_eq!(gate.register_name(0x70), None);
+        assert_eq!(gate.register_name(POINTER), Some("POINTER"));
+        assert_eq!(gate.register_name(POINTER + 8), None);
     }
 
     #[test]
@@ -816,6 +820,15 @@ mod tests {
         log.0.lock().unwrap().awaiting = true;
         let next = gate.advance(&mut Access::new(0, 100, &mut line)).unwrap();
         assert_eq!(next, Some(100 + COMPLETION_POLL_TICKS));
+    }
+
+    #[test]
+    fn the_kext_gives_the_host_cursor_macos_settings() {
+        let log = Arc::new(Service(Mutex::default()));
+        let mut gate = gate(&log);
+        store(&mut gate, 0, POINTER, 98_304).unwrap();
+        let settings = crate::dcp::host_cursor::HOST_CURSOR.settings();
+        assert_eq!((settings.trackpad, settings.mouse), (Some(98_304), Some(0)));
     }
 
     #[test]

@@ -55,11 +55,12 @@
 //! calibration: it only leaves the registers as the first
 //! `rtw89_phy_dm_init` after probe does.
 use super::bb;
-use super::efuse::PhyEfuse;
+use super::efuse::{PhyEfuse, RxGain};
 use super::elements::RfPath;
 use super::io::{self, AxError, AxIo};
 use super::power::{xtal_si_read, xtal_si_write};
 use super::rf;
+use super::variant::Variant;
 
 /// `RR_TM` (reg.h:8635), `RR_TM_TRI` b19 and `RR_TM_VAL` [6:1].
 const RR_TM: u32 = 0x42;
@@ -491,6 +492,51 @@ impl Dig {
         self.paused = false;
         Ok(())
     }
+
+    /// [`Dig::suspend`] for `variant`'s chip: the RTL8852CE's unchanged; the
+    /// RTL8852BE's in its `seg0_pd_reg` `R_SEG0R_PD_V1` with spatial reuse
+    /// b30 (`rtw8852b_dig_regs`, rtw8852b.c:217-220).
+    pub fn suspend_variant<I: AxIo + ?Sized>(
+        &mut self,
+        io: &mut I,
+        variant: Variant,
+    ) -> Result<(), AxError> {
+        if variant == Variant::Rtl8852C {
+            return self.suspend(io);
+        }
+        if self.paused {
+            return Ok(());
+        }
+        bb::field32(io, R_SEG0R_PD_V1, B_SEG0R_PD_LOWER_BOUND_MSK, 0)?;
+        bb::field32(io, R_SEG0R_PD_V1, B_SEG0R_PD_SPATIAL_REUSE_EN_MSK_V1, 0)?;
+        self.paused = true;
+        Ok(())
+    }
+
+    /// [`Dig::resume`] for `variant`'s chip, in the registers
+    /// [`Dig::suspend_variant`] names.
+    pub fn resume_variant<I: AxIo + ?Sized>(
+        &mut self,
+        io: &mut I,
+        linked: bool,
+        variant: Variant,
+    ) -> Result<(), AxError> {
+        if variant == Variant::Rtl8852C {
+            return self.resume(io, linked);
+        }
+        if !self.paused {
+            return Ok(());
+        }
+        bb::field32(io, R_SEG0R_PD_V1, B_SEG0R_PD_LOWER_BOUND_MSK, 0)?;
+        bb::field32(
+            io,
+            R_SEG0R_PD_V1,
+            B_SEG0R_PD_SPATIAL_REUSE_EN_MSK_V1,
+            u32::from(linked),
+        )?;
+        self.paused = false;
+        Ok(())
+    }
 }
 
 /// `B_AX_XTAL_SC_MASK` (reg.h:289): the crystal cap's 7 bits, applied to
@@ -770,6 +816,358 @@ pub fn cfg_txrx_path<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
     }
     bb::field32(io, R_RXHE, B_RXHE_USER_MAX, 8)?;
     rx_nss_limits(io, RX_NSS)
+}
+
+// The RTL8852BE's chip ops in `rtw89_phy_dm_init`, from rtw8852b_common.c
+// (`rtw8852bx_info`, :2061) and its chip info (rtw8852b.c:153-260, 946-1092).
+// `rtw89_phy_env_monitor_init`, `rtw89_physts_parsing_init`,
+// `rtw89_phy_edcca_init` (`rtw8852b_edcca_regs.tx_collision_t2r_st` is
+// the RTL8852C's 0x0C70 [25:20]) and the chip's `set_txpwr_ctrl`
+// (`__rtw8852bx_set_txpwr_ctrl` and `rtw8852bx_set_txpwr_ref`,
+// :1205-1267, 1379-1383, the RTL8852C's reference writes word for word)
+// write the same registers as on the RTL8852C, so they are shared.
+
+/// `__rtw8852bx_get_thermal` (rtw8852b_common.c:1769-1784) on `path`
+/// outside TSSI mode (`is_tssi_mode` is false at the first start): pulse
+/// the meter trigger, wait 200 us, read [6:1] of RF 0x42. Unlike the
+/// RTL8852C, no efuse trim is added.
+fn thermal_8852b<I: AxIo + ?Sized>(io: &mut I, path: RfPath) -> Result<u8, AxError> {
+    rf::write_rf(io, path, RR_TM, RR_TM_TRI, 1)?;
+    rf::write_rf(io, path, RR_TM, RR_TM_TRI, 0)?;
+    rf::write_rf(io, path, RR_TM, RR_TM_TRI, 1)?;
+    io.delay_us(THERMAL_SETTLE_US);
+    // A 6-bit field.
+    Ok(rf::read_rf(io, path, RR_TM, RR_TM_VAL)? as u8)
+}
+
+/// [`stat_init`] on the RTL8852BE: its thermal meter, path A then B.
+pub fn stat_init_8852b<I: AxIo + ?Sized>(io: &mut I) -> Result<[u8; 2], AxError> {
+    let a = thermal_8852b(io, RfPath::A)?;
+    let b = thermal_8852b(io, RfPath::B)?;
+    Ok([a, b])
+}
+
+/// `R_P0_EN_SOUND_WO_NDP` and `R_P1_EN_SOUND_WO_NDP`, b1 each
+/// (reg.h:9057-9058, 9411-9412).
+const R_P0_EN_SOUND_WO_NDP: u32 = 0x0D7C;
+const R_P1_EN_SOUND_WO_NDP: u32 = 0x2D7C;
+const B_EN_SOUND_WO_NDP: u32 = 1 << 1;
+/// `R_P0_RPL1` and `R_P1_RPL1` with `B_P0_RPL1_BIAS_MASK` [7:0]
+/// (reg.h:9722-9743).
+const R_P0_RPL1: u32 = 0x49B0;
+const R_P1_RPL1: u32 = 0x4A00;
+const B_RPL1_BIAS_MASK: u32 = 0xFF;
+
+/// `__rtw8852bx_bb_sethw` (rtw8852b_common.c:1099-1113) with
+/// `rtw8852bx_bb_macid_ctrl_init` (:1089-1097): clear sounding without NDP
+/// on both paths, zero the 128 per-MACID TX power limits, then read the
+/// RPL biases the BB table left: `efuse_gain.offset_base[PHY0]` from
+/// `R_P0_RPL1` and `efuse_gain.rssi_base[PHY0]` from `R_P1_RPL1`, an s8
+/// each. Returns `[offset_base, rssi_base]`.
+pub fn bb_sethw_8852b<I: AxIo + ?Sized>(io: &mut I) -> Result<[i8; 2], AxError> {
+    bb::clear32(io, R_P0_EN_SOUND_WO_NDP, B_EN_SOUND_WO_NDP)?;
+    bb::clear32(io, R_P1_EN_SOUND_WO_NDP, B_EN_SOUND_WO_NDP)?;
+    for addr in (R_AX_PWR_MACID_LMT_TABLE0..=R_AX_PWR_MACID_LMT_TABLE127).step_by(4) {
+        io.write32(addr, 0)?;
+    }
+    let offset_base = bb::read32_mask(io, R_P0_RPL1, B_RPL1_BIAS_MASK)? as u8 as i8;
+    let rssi_base = bb::read32_mask(io, R_P1_RPL1, B_RPL1_BIAS_MASK)? as u8 as i8;
+    Ok([offset_base, rssi_base])
+}
+
+// rtw8852b_dig_regs (rtw8852b.c:217-239) over reg.h, BB offsets, where they
+// differ from the RTL8852C's.
+/// `R_SEG0R_PD_V1` and `B_SEG0R_PD_SPATIAL_REUSE_EN_MSK_V1` b30
+/// (reg.h:9686-9694); the lower bound is the RTL8852C's [10:6].
+const R_SEG0R_PD_V1: u32 = 0x4860;
+const B_SEG0R_PD_SPATIAL_REUSE_EN_MSK_V1: u32 = 1 << 30;
+/// The `_V2` P20/S20 "follow PAGC UGC" enables of path 0, then path 1,
+/// each b5 (reg.h:9606-9668).
+const PAGCUGC_EN_V2: [u32; 4] = [0x46E8, 0x46EC, 0x47A8, 0x47AC];
+/// `CHIP_CAV` (core.h:202): `hal.support_cckpd` is false for an RTL8852B at
+/// or below it (core.c:7169-7171).
+const CHIP_CAV: u8 = 0;
+
+/// [`dig_init`] on the RTL8852BE at cut `cv`, over `rtw8852b_dig_regs`:
+/// the PD lower bound 0 and spatial reuse off in `R_SEG0R_PD_V1`, then,
+/// when `support_cckpd` (a cut past CAV), the CCK limit off and the CCK
+/// lower bound in the RTL8852C's registers, then `sdagc_follow_pagc` off
+/// in its four `_V2` enables.
+pub fn dig_init_8852b<I: AxIo + ?Sized>(io: &mut I, cv: u8) -> Result<(), AxError> {
+    let enable = 0;
+    bb::field32(io, R_SEG0R_PD_V1, B_SEG0R_PD_LOWER_BOUND_MSK, 0)?;
+    bb::field32(
+        io,
+        R_SEG0R_PD_V1,
+        B_SEG0R_PD_SPATIAL_REUSE_EN_MSK_V1,
+        enable,
+    )?;
+    if cv > CHIP_CAV {
+        bb::field32(io, R_BMODE_PDTH_EN_V1, B_BMODE_PDTH_LIMIT_EN_MSK_V1, enable)?;
+        bb::field32(
+            io,
+            R_BMODE_PDTH_V1,
+            B_BMODE_PDTH_LOWER_BOUND_MSK_V1,
+            cck_pd_lower_bound(RSSI_NOLINK, IGI_RSSI_FIRST_START),
+        )?;
+    }
+    for reg in PAGCUGC_EN_V2 {
+        bb::field32(io, reg, B_PAGCUGC_EN_MSK, 0)?;
+    }
+    Ok(())
+}
+
+/// The `B_AX_PWR_UL_CFO_MASK` value `rtw89_dcfo_comp_init` writes with
+/// `cfo_hw_comp` (phy.c:5061-5063).
+const PWR_UL_CFO_HW_COMP: u32 = 0x6;
+
+/// [`cfo_init`] on the RTL8852BE: the same crystal cap writes and reads,
+/// then `rtw89_dcfo_comp_init` with `cfo_hw_comp` true (rtw8852b.c:1069):
+/// the DCFO enable and weighting, then `R_AX_PWR_UL_CTRL2` [2:0] = 6 (a
+/// read-modify-write) in place of the RTL8852C's `R_DCFO` write and clear.
+pub fn cfo_init_8852b<I: AxIo + ?Sized>(io: &mut I, xtal_cap: u8) -> Result<(u8, u8), AxError> {
+    let cap = xtal_cap & B_AX_XTAL_SC_MASK;
+    xtal_si_write(io, XTAL_SI_XTAL_SC_XO, cap, XTAL_SC_MASK)?;
+    xtal_si_write(io, XTAL_SI_XTAL_SC_XI, cap, XTAL_SC_MASK)?;
+    let xo = xtal_si_read(io, XTAL_SI_XTAL_SC_XO)?;
+    let xi = xtal_si_read(io, XTAL_SI_XTAL_SC_XI)?;
+    bb::field32(io, R_DCFO_OPT, B_DCFO_OPT_EN, 1)?;
+    bb::field32(io, R_DCFO_WEIGHT, B_DCFO_WEIGHT_MSK, 8)?;
+    io::field32(
+        io,
+        R_AX_PWR_UL_CTRL2,
+        B_AX_PWR_UL_CFO_MASK,
+        PWR_UL_CFO_HW_COMP,
+    )?;
+    Ok((xo, xi))
+}
+
+/// `__thm_setting(raw)` of `rtw8852bx_thermal_trim`
+/// (rtw8852b_common.c:337-341): the sign bit ORed into b3 over [4:1]
+/// moved down to [3:0]. 0xFF gives 0xF.
+fn thm_setting_8852b(raw: u8) -> u8 {
+    ((raw & 0x1) << 3) | ((raw & 0x1F) >> 1)
+}
+
+/// [`power_trim`] on the RTL8852BE, `__rtw8852bx_power_trim`
+/// (rtw8852b_common.c:445-449): `rtw8852bx_thermal_trim` (:335-361), whose
+/// setting keeps four bits of the raw byte where the RTL8852C's keeps
+/// three, then `rtw8852bx_pa_bias_trim` (:383-407), the RTL8852C's. The
+/// trims are read from the same phycap cells (`thm_trim_addr` and
+/// `pabias_trim_addr`, :319, 367).
+pub fn power_trim_8852b<I: AxIo + ?Sized>(io: &mut I, efuse: &PhyEfuse) -> Result<(), AxError> {
+    if let Some(trim) = efuse.thermal_trim {
+        for (path, raw) in [RfPath::A, RfPath::B].into_iter().zip(trim) {
+            rf::write_rf(
+                io,
+                path,
+                RR_TM2,
+                RR_TM2_OFF,
+                u32::from(thm_setting_8852b(raw)),
+            )?;
+        }
+    }
+    if let Some(trim) = efuse.pa_bias_trim {
+        for (path, raw) in [RfPath::A, RfPath::B].into_iter().zip(trim) {
+            rf::write_rf(io, path, RR_BIASA, RR_BIASA_TXG, u32::from(raw & 0xF))?;
+            rf::write_rf(io, path, RR_BIASA, RR_BIASA_TXA, u32::from(raw >> 4))?;
+        }
+    }
+    Ok(())
+}
+
+// rtw8852bx_bb_ctrl_rx_path, rtw8852bx_ctrl_btg_bt_rx and
+// rtw8852bx_set_gain_offset over reg.h, BB offsets, where they differ from
+// the RTL8852C's.
+/// `R_CHBW_MOD_V1` and `R_FC0_BW_V1` (reg.h:9702, 9712), with the
+/// RTL8852C's fields.
+const R_CHBW_MOD_V1: u32 = 0x49C4;
+const R_FC0_BW_V1: u32 = 0x49C0;
+/// `R_BT_DYN_DC_EST_EN_V1` b31 (reg.h:9502-9503).
+const R_BT_DYN_DC_EST_EN_V1: u32 = 0x4420;
+/// `R_P0_RFMODE`/`R_P1_RFMODE` with `B_*_RFMODE_ORI_TXRX_FTM_TX` [31:4],
+/// and `R_P0_RFMODE_FTM_RX`/`R_P1_RFMODE_FTM_RX` with `B_*_RFMODE_FTM_RX`
+/// [11:0] (reg.h:9091-9097, 9432-9438).
+const R_RFMODE: [u32; 2] = [0x12AC, 0x32AC];
+const B_RFMODE_ORI_TXRX_FTM_TX: u32 = 0xFFFF_FFF0;
+const R_RFMODE_FTM_RX: [u32; 2] = [0x12B0, 0x32B0];
+const B_RFMODE_FTM_RX: u32 = 0xFFF;
+/// `R_MAC_SEL` with `B_MAC_SEL_MOD` [4:2] (reg.h:8944-8949).
+const R_MAC_SEL: u32 = 0x09A4;
+const B_MAC_SEL_MOD: u32 = 0x1C;
+/// `rtw8852bx_set_gain_offset`'s `gain_err_addr`, `R_P0_AGC_RSVD` and
+/// `R_P1_AGC_RSVD` (reg.h:9756-9759), written with `MASKBYTE0`
+/// (core.h:40).
+const R_AGC_RSVD: [u32; 2] = [0x4ACC, 0x4AD8];
+const MASKBYTE0: u32 = 0xFF;
+/// Its `rssi_ofst_addr`, `R_PATH0_G_TIA1_LNA6_OP1DB_V1` and
+/// `R_PATH1_G_TIA1_LNA6_OP1DB_V1`, with `B_PATH0_R_G_OFST_MASK` [23:16]
+/// (reg.h:9622-9623, 9671).
+const R_G_TIA1_LNA6_OP1DB_V1: [u32; 2] = [0x4694, 0x4778];
+const B_R_G_OFST_MASK: u32 = 0x00FF_0000;
+/// `R_RX_RPL_OFST` with `B_RX_RPL_OFST_CCK_MASK` [6:0] (reg.h:9362-9363).
+const R_RX_RPL_OFST: u32 = 0x23AC;
+const B_RX_RPL_OFST_CCK_MASK: u32 = 0x7F;
+/// `RTW89_GAIN_OFFSET_2G_CCK` and `_2G_OFDM` (core.h:139-140), the
+/// `RxGain::offset` indices; `rtw89_subband_to_gain_offset_band_of_ofdm`
+/// maps `RTW89_CH_2G` to the latter.
+const GAIN_OFFSET_2G_CCK: usize = 0;
+const GAIN_OFFSET_2G_OFDM: usize = 1;
+/// `RTW89_CH_2G`, the subband of the zeroed channel (spec S1.7) and the
+/// `PhyEfuse8852b::gain_comp` index.
+const SUBBAND_2G: usize = 0;
+
+/// `__rtw8852bx_ctrl_btg_bt_rx(en, PHY0)` (rtw8852b_common.c:1608-1650):
+/// as the RTL8852C's [`ctrl_btg_bt_rx`] over the `_V1` channel-width, FC0
+/// and DC estimation registers, with the dynamic DC estimation on either
+/// way and, without `en`, the PMAC grant of P1 at 0xC and P2 untouched.
+pub(super) fn ctrl_btg_bt_rx_8852b<I: AxIo + ?Sized>(io: &mut I, en: bool) -> Result<(), AxError> {
+    let on = u32::from(en);
+    bb::field32(io, R_PATH0_BT_SHARE_V1, B_PATH0_BT_SHARE_V1, on)?;
+    bb::field32(io, R_PATH0_BTG_PATH_V1, B_PATH0_BTG_PATH_V1, 0)?;
+    let (lna6, tia0) = if en { (0x20, 0x30) } else { (0x1A, 0x2A) };
+    bb::field32(io, R_PATH1_G_LNA6_OP1DB_V1, B_PATH1_G_LNA6_OP1DB_V1, lna6)?;
+    bb::field32(
+        io,
+        R_PATH1_G_TIA0_LNA6_OP1DB_V1,
+        B_PATH1_G_TIA0_LNA6_OP1DB_V1,
+        tia0,
+    )?;
+    bb::field32(io, R_PATH1_BT_SHARE_V1, B_PATH1_BT_SHARE_V1, on)?;
+    bb::field32(io, R_PATH1_BTG_PATH_V1, B_PATH1_BTG_PATH_V1, on)?;
+    bb::field32(io, R_PMAC_GNT, B_PMAC_GNT_P1, if en { 0 } else { 0xC })?;
+    bb::field32(io, R_CHBW_MOD_V1, B_BT_SHARE, on)?;
+    bb::field32(io, R_FC0_BW_V1, B_ANT_RX_BT_SEG0, if en { 2 } else { 0 })?;
+    bb::field32(io, R_BT_DYN_DC_EST_EN_V1, B_BT_DYN_DC_EST_EN_MSK, 1)?;
+    bb::field32(io, R_GNT_BT_WGT_EN, B_GNT_BT_WGT_EN, on)
+}
+
+/// What `rtw8852bx_set_gain_offset` reads besides the registers: the
+/// efuse RX gain offsets, the phycap gain compensation and the RPL biases
+/// [`bb_sethw_8852b`] read.
+#[derive(Clone, Copy, Debug)]
+pub struct GainOffset8852b<'a> {
+    /// `efuse_gain.offset` and `offset_valid` ([`super::efuse::rx_gain_8852b`]).
+    pub rx_gain: &'a RxGain,
+    /// `efuse_gain.comp` when `comp_valid`
+    /// (`super::efuse::PhyEfuse8852b::gain_comp`).
+    pub gain_comp: Option<[[i8; 5]; 2]>,
+    /// `efuse_gain.offset_base[PHY0]` and `rssi_base[PHY0]`.
+    pub bases: [i8; 2],
+}
+
+fn clamp_s8(v: i32) -> u32 {
+    v.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as u32
+}
+
+/// `rtw8852bx_set_gain_offset(RTW89_CH_2G, PHY0)` (rtw8852b_common.c:
+/// 632-703) with `antenna_rx` 0, for an RTL8852B (the RTL8852BT's
+/// external loss update does not apply):
+/// 1. with `comp_valid`, each path's 2G compensation times 4, cut to an s8,
+///    into its `AGC_RSVD` byte;
+/// 2. with `offset_valid`, each path's RSSI offset `-(4 * -offset_ofdm +
+///    offset_base / 4)`, then the OFDM RPL bias `16 * -offset_ofdm(A) +
+///    offset_base` and the RSSI RPL bias `16 * -offset_ofdm(A) + rssi_base`,
+///    each cut to an s8, then the CCK RPL offset `8 * -offset_cck(A) +
+///    offset_base / 2`, cut to [-64, 63].
+///
+/// The divisions are C's arithmetic shifts of the s8 bases.
+fn set_gain_offset_8852b<I: AxIo + ?Sized>(
+    io: &mut I,
+    gain: &GainOffset8852b<'_>,
+) -> Result<(), AxError> {
+    set_gain_offset_8852b_at(io, gain, SUBBAND_2G, GAIN_OFFSET_2G_OFDM, true)
+}
+
+/// `rtw8852bx_set_gain_offset(subband, PHY0)` (rtw8852b_common.c:632-703)
+/// for any 2.4 or 5 GHz subband, as [`set_gain_offset_8852b`] describes it
+/// for 2.4 GHz: `subband` is the `rtw89_subband` value (the
+/// `PhyEfuse8852b::gain_comp` index), `ofdm` the
+/// `rtw89_subband_to_gain_offset_band_of_ofdm` index into
+/// `RxGain::offset`, and the CCK RPL offset is written on 2.4 GHz only
+/// (`is_2g`). The channel switch's `rtw8852bx_ctrl_ch` runs it.
+pub(super) fn set_gain_offset_8852b_at<I: AxIo + ?Sized>(
+    io: &mut I,
+    gain: &GainOffset8852b<'_>,
+    subband: usize,
+    ofdm: usize,
+    is_2g: bool,
+) -> Result<(), AxError> {
+    if let Some(comp) = gain.gain_comp {
+        for (reg, path) in R_AGC_RSVD.into_iter().zip(comp) {
+            let tmp = clamp_s8(i32::from(path[subband]) << 2);
+            bb::field32(io, reg, MASKBYTE0, tmp)?;
+        }
+    }
+    if !gain.rx_gain.valid {
+        return Ok(());
+    }
+    let [offset_base, rssi_base] = gain.bases.map(i32::from);
+    let offset = gain.rx_gain.offset;
+    for (reg, path) in R_G_TIA1_LNA6_OP1DB_V1.into_iter().zip(offset) {
+        let ofst = -i32::from(path[ofdm]);
+        let tmp = clamp_s8(-((ofst << 2) + (offset_base >> 2)));
+        bb::field32(io, reg, B_R_G_OFST_MASK, tmp)?;
+    }
+    // `antenna_rx` is not RF_B: path A's offsets.
+    let offset_ofdm = -i32::from(offset[0][ofdm]);
+    let offset_cck = -i32::from(offset[0][GAIN_OFFSET_2G_CCK]);
+    bb::field32(
+        io,
+        R_P0_RPL1,
+        B_RPL1_BIAS_MASK,
+        clamp_s8((offset_ofdm << 4) + offset_base),
+    )?;
+    bb::field32(
+        io,
+        R_P1_RPL1,
+        B_RPL1_BIAS_MASK,
+        clamp_s8((offset_ofdm << 4) + rssi_base),
+    )?;
+    if !is_2g {
+        return Ok(());
+    }
+    let cck = ((offset_cck << 3) + (offset_base >> 1))
+        .clamp(i32::from(i8::MIN >> 1), i32::from(i8::MAX >> 1));
+    bb::field32(io, R_RX_RPL_OFST, B_RX_RPL_OFST_CCK_MASK, cck as u32)
+}
+
+/// `__rtw8852bx_bb_cfg_txrx_path` (rtw8852b_common.c:1741-1767) with
+/// Linux's defaults, `antenna_rx = 0` (so `RF_AB`) and `rx_nss = 2`
+/// (rtw8852b.c:1013), at the zeroed channel's 2G band (spec S1.7):
+/// 1. `__rtw8852bx_bb_ctrl_rx_path(RF_AB)` (:1652-1706): both antennas on
+///    segment 0 and the 1RCCA segments, two-stream HT/VHT limits, 4 HE
+///    users and two HE and HE TB streams; [`set_gain_offset_8852b`];
+///    [`ctrl_btg_bt_rx_8852b`] on; then the TX power reset of path B only
+///    (MANON|TSSI to 1, then 3), as Linux resets path A only for `RF_A`;
+/// 2. `rtw8852bx_bb_ctrl_rf_mode_rx_path(RF_AB)` (:1708-1739): both paths'
+///    RF mode 0x1233312 and FTM RX 0x333;
+/// 3. the two-stream limits again, then `R_MAC_SEL` [4:2] = 0.
+///
+/// Every write is a read-modify-write. The single-path and 5G branches are
+/// not ported.
+pub fn cfg_txrx_path_8852b<I: AxIo + ?Sized>(
+    io: &mut I,
+    gain: &GainOffset8852b<'_>,
+) -> Result<(), AxError> {
+    bb::field32(io, R_CHBW_MOD_V1, B_ANT_RX_SEG0, 3)?;
+    bb::field32(io, R_FC0_BW_V1, B_ANT_RX_1RCCA_SEG0, 3)?;
+    bb::field32(io, R_FC0_BW_V1, B_ANT_RX_1RCCA_SEG1, 3)?;
+    bb::field32(io, R_RXHT_MCS_LIMIT, B_RXHT_MCS_LIMIT, 1)?;
+    bb::field32(io, R_RXVHT_MCS_LIMIT, B_RXVHT_MCS_LIMIT, 1)?;
+    bb::field32(io, R_RXHE, B_RXHE_USER_MAX, 4)?;
+    bb::field32(io, R_RXHE, B_RXHE_MAX_NSS, 1)?;
+    bb::field32(io, R_RXHE, B_RXHETB_MAX_NSS, 1)?;
+    set_gain_offset_8852b(io, gain)?;
+    ctrl_btg_bt_rx_8852b(io, true)?;
+    bb::field32(io, R_P1_TXPW_RSTB, B_TXPW_RSTB_MANON_TSSI, 1)?;
+    bb::field32(io, R_P1_TXPW_RSTB, B_TXPW_RSTB_MANON_TSSI, 3)?;
+    for (rfmode, ftm_rx) in R_RFMODE.into_iter().zip(R_RFMODE_FTM_RX) {
+        bb::field32(io, rfmode, B_RFMODE_ORI_TXRX_FTM_TX, 0x123_3312)?;
+        bb::field32(io, ftm_rx, B_RFMODE_FTM_RX, 0x333)?;
+    }
+    rx_nss_limits(io, RX_NSS)?;
+    bb::field32(io, R_MAC_SEL, B_MAC_SEL_MOD, 0)
 }
 
 #[cfg(test)]

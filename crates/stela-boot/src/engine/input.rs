@@ -74,7 +74,9 @@ const _: () = assert!(
 struct Reported {
     /// The device's identity while it is read ([`HeldInputs`]).
     id: u64,
-    failed: bool,
+    /// The polling failures logged, each once, [`NAMED_FAILURES`] at most:
+    /// an i8042 key no usage stands for fails with its scan code.
+    failures: Vec<alloc::string::String>,
     leds: bool,
     /// The device's last polling failure, for the line that says why it
     /// stopped when the device holds no cause of its own.
@@ -117,6 +119,8 @@ struct Times {
     gap: Spread,
 }
 
+/// The different polling failures of one device the log names.
+const NAMED_FAILURES: usize = 8;
 /// How often the input devices' poll times are reported.
 const TIMES_SECONDS: u64 = 10;
 
@@ -155,6 +159,8 @@ pub struct HostInput {
     /// `--host-cursor on`: mouse motion made the guest's absolute pointer's
     /// position ([`Self::host_cursor`]).
     pointer: host_cursor::Pointer,
+    /// macOS's pointer settings as last logged.
+    settings: host_cursor::Settings,
 }
 
 impl HostInput {
@@ -190,6 +196,7 @@ impl HostInput {
             trackpad_seen: trackpad::Counters::default(),
             trackpad_reported: 0,
             pointer: host_cursor::Pointer::default(),
+            settings: host_cursor::Settings::default(),
         }
     }
 
@@ -198,8 +205,17 @@ impl HostInput {
     /// position ([`host_cursor::Pointer::convert`]); otherwise leave them.
     pub fn host_cursor(&mut self, inputs: &mut Vec<Input>, now: u64, tsc_hz: u64) {
         host_cursor::HOST_CURSOR.tap_waiting(trackpad::tap_waiting());
+        host_cursor::HOST_CURSOR.buttons_waiting(stela_soc::usb::hid::buttons_waiting());
         self.pointer
             .convert(&host_cursor::HOST_CURSOR, inputs, now, tsc_hz);
+        for click in self.pointer.take_clicks() {
+            output::arguments(format_args!("CLICK {click}\n"));
+        }
+        let settings = host_cursor::HOST_CURSOR.settings();
+        if settings != self.settings {
+            self.settings = settings;
+            output::arguments(format_args!("POINTER SETTINGS of macOS: {settings}\n"));
+        }
     }
 
     /// `--trackpad`: switch every precision touchpad to frames mode, now
@@ -212,6 +228,9 @@ impl HostInput {
             surface = surface.or(frames(device));
         }
         self.trackpad_surface = surface.is_some();
+        if let Some(surface) = surface {
+            self.pointer.set_surface(surface);
+        }
         let identity = match kind {
             GuestTrackpad::Mt2 => Identity::MagicTrackpad2,
             GuestTrackpad::Builtin => Identity::Builtin,
@@ -252,6 +271,7 @@ impl HostInput {
                         Millimetres(surface)
                     ));
                     self.new_surface = Some(surface);
+                    self.pointer.set_surface(surface);
                 }
             }
         }
@@ -465,8 +485,9 @@ impl HostInput {
             }
             if let Err(error) = polled {
                 let error = alloc::format!("{error}");
-                if !core::mem::replace(&mut reported.failed, true) {
+                if reported.failures.len() < NAMED_FAILURES && !reported.failures.contains(&error) {
                     output::arguments(format_args!("INPUT {}: {error}\n", device.name()));
+                    reported.failures.push(error.clone());
                 }
                 reported.last_failure = Some(error);
             }

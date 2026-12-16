@@ -56,6 +56,21 @@
 //! counted, and the queue never grows past its bound. This module reads no
 //! register and grants no DMA, no channel switch, no decryption and no
 //! frame parsing past the frame control field.
+//!
+//! A receiver for the RTL8852BE ([`Receiver::new_variant`]) reads its own
+//! RX descriptor ([`rx::parse_variant`]) and PPDU status
+//! ([`ppdu::parse_variant`]), takes a SCANOFLD_RSP's band from its channel
+//! as a chip without 6 GHz does (`mac.c:5317-5318`), and, as its
+//! `rx_freq_from_ie` is set (rtw8852b.c:1002), tags a beacon or probe
+//! response delivered in [`Mode::Scan`] (Linux's `rtwdev->scanning`) with
+//! the channel its DS Parameter Set or HT Operation element names
+//! (`rtw89_core_update_rx_freq_from_ie`, `core.c:3822-3858`, with
+//! cfg80211's `cfg80211_get_ies_channel_number` and `cfg80211_find_elem`,
+//! `net/wireless/util.c` and `include/net/cfg80211.h`), after the PPDU
+//! status and the CCK correction, as `rtw89_core_rx_to_mac80211` applies it
+//! last (`core.c:4026`): above channel 14 as 5 GHz, else 2.4 GHz. That
+//! element walk covers the frame's whole payload from byte 36 on, its FCS
+//! included, as Linux's `skb->len` does.
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
@@ -66,6 +81,7 @@ use super::ppdu::{self, MAX_PPDU_CNT, PhyPpdu, RateKey};
 use super::rx::{
     self, FRAME_DATA, FRAME_MGNT, RX_TYPE_C2H, RX_TYPE_PPDU_STAT, RX_TYPE_WIFI, RxBuffer, RxDesc,
 };
+use super::variant::Variant;
 use crate::wifi::frame::header_len;
 
 /// The most frames that wait for their PPDU status.
@@ -177,6 +193,9 @@ pub struct RxCounts {
 struct Pending {
     frame: Received,
     key: RateKey,
+    /// The RTL8852BE's channel from the frame's elements, applied at
+    /// delivery in [`Mode::Scan`].
+    ie_tag: Option<Tag>,
 }
 
 /// The dispatcher's state: what it keeps, the current and previous channel
@@ -185,6 +204,7 @@ struct Pending {
 /// oldest first.
 pub struct Receiver {
     pub counts: RxCounts,
+    variant: Variant,
     mode: Mode,
     cur: Tag,
     prev: Tag,
@@ -208,6 +228,52 @@ fn scan_band(band: u8) -> HwBand {
     }
 }
 
+/// `offsetof(struct ieee80211_mgmt, u.beacon.variable)`, which is also
+/// `u.probe_resp.variable`'s: the header, timestamp, interval and
+/// capabilities.
+const MGMT_VARIABLE: usize = 36;
+/// `WLAN_EID_DS_PARAMS`, `WLAN_EID_HT_OPERATION` and
+/// `sizeof(struct ieee80211_ht_operation)`.
+const EID_DS_PARAMS: u8 = 3;
+const EID_HT_OPERATION: u8 = 61;
+const HT_OPERATION_LEN: usize = 22;
+
+/// `rtw89_core_update_rx_freq_from_ie`'s channel for a beacon or probe
+/// response `payload` (FCS included): `cfg80211_get_ies_channel_number`
+/// for 2.4 GHz over its elements, `None` for `-1` and for any other frame
+/// or one without elements.
+fn ie_channel(payload: &[u8]) -> Option<Tag> {
+    let fc0 = *payload.first()?;
+    if !matches!(fc0 & FC0_TYPE_SUBTYPE, FC0_BEACON | FC0_PROBE_RESP) {
+        return None;
+    }
+    let ies = payload.get(MGMT_VARIABLE..).filter(|ies| !ies.is_empty())?;
+    let channel = match find_elem(ies, EID_DS_PARAMS) {
+        Some(&[channel]) => channel,
+        _ => match find_elem(ies, EID_HT_OPERATION) {
+            Some(ht) if ht.len() >= HT_OPERATION_LEN => ht[0],
+            _ => return None,
+        },
+    };
+    let band = if channel > 14 { HwBand::G5 } else { HwBand::G2 };
+    Some(Tag { band, channel })
+}
+
+/// `cfg80211_find_elem`: the data of the first element `id` that
+/// `for_each_element` reaches, which stops at the first element whose
+/// header or data runs past `ies`.
+fn find_elem(ies: &[u8], id: u8) -> Option<&[u8]> {
+    let mut rest = ies;
+    while let [eid, len, tail @ ..] = rest {
+        let data = tail.get(..usize::from(*len))?;
+        if *eid == id {
+            return Some(data);
+        }
+        rest = &tail[usize::from(*len)..];
+    }
+    None
+}
+
 /// `rtw8852c_query_ppdu` for a matched frame: the stronger path's RSSI as
 /// the signal, both paths as chains, and the IE01 channel of a completed
 /// walk. A signal of exactly 0 dBm is no signal, as
@@ -227,8 +293,14 @@ impl Receiver {
     /// A [`Mode::Scan`] receiver tagging frames with `tag` (spec S6's
     /// channel) until the first ENTER_CH, with no PPDU seen yet.
     pub fn new(tag: Tag) -> Self {
+        Self::new_variant(tag, Variant::Rtl8852C)
+    }
+
+    /// [`Receiver::new`] for `variant`'s chip (module doc).
+    pub fn new_variant(tag: Tag, variant: Variant) -> Self {
         Self {
             counts: RxCounts::default(),
+            variant,
             mode: Mode::Scan,
             cur: tag,
             prev: tag,
@@ -279,7 +351,7 @@ impl Receiver {
         buffer: &[u8],
         sink: &mut dyn FnMut(Event<'_>),
     ) -> Result<(), AxError> {
-        let frame = match rx::parse(buffer)? {
+        let frame = match rx::parse_variant(buffer, self.variant)? {
             RxBuffer::Frame(frame) => frame,
             RxBuffer::Segment => {
                 bump(&mut self.counts.segments);
@@ -301,7 +373,19 @@ impl Receiver {
     /// ends, so frames whose status never came are not lost.
     pub fn flush(&mut self, sink: &mut dyn FnMut(Event<'_>)) {
         while let Some(p) = self.pending.pop_front() {
-            sink(Event::Frame(p.frame));
+            let mut frame = p.frame;
+            self.freq_from_ie(&mut frame, p.ie_tag);
+            sink(Event::Frame(frame));
+        }
+    }
+
+    /// `rtw89_core_update_rx_freq_from_ie` at delivery: the RTL8852BE's
+    /// element channel replaces the tag while scanning.
+    fn freq_from_ie(&self, frame: &mut Received, ie_tag: Option<Tag>) {
+        if self.mode == Mode::Scan
+            && let Some(tag) = ie_tag
+        {
+            frame.tag = tag;
         }
     }
 
@@ -315,9 +399,15 @@ impl Receiver {
         {
             // Not connected, an ENTER on 2G 1 finds the default `op_chan`
             // (`mac.c:5372-5376`); assigning it gives the same tag.
+            // A chip without 6 GHz takes the band from the channel.
+            let band = match self.variant {
+                Variant::Rtl8852C => scan_band(s.band),
+                Variant::Rtl8852B if s.pri_ch > 14 => HwBand::G5,
+                Variant::Rtl8852B => HwBand::G2,
+            };
             self.prev = self.cur;
             self.cur = Tag {
-                band: scan_band(s.band),
+                band,
                 channel: s.pri_ch,
             };
         }
@@ -376,7 +466,11 @@ impl Receiver {
             bump(&mut self.counts.short_frames);
             return;
         };
-        let frame = Received {
+        let ie_tag = match self.variant {
+            Variant::Rtl8852C => None,
+            Variant::Rtl8852B => ie_channel(payload),
+        };
+        let mut frame = Received {
             mpdu: payload[..len].to_vec(),
             tag: self.cur,
             signal: None,
@@ -395,17 +489,20 @@ impl Receiver {
         };
         // Only a beacon or a probe response waits for its status.
         if !(scanned && desc.long && matches!(desc.frame_type, Some(FRAME_MGNT | FRAME_DATA))) {
+            self.freq_from_ie(&mut frame, ie_tag);
             sink(Event::Frame(frame));
             return;
         }
         if self.pending.len() >= MAX_PENDING {
             bump(&mut self.counts.overflow);
+            self.freq_from_ie(&mut frame, ie_tag);
             sink(Event::Frame(frame));
             return;
         }
         self.pending.push_back(Pending {
             frame,
             key: ppdu::frame_key(desc),
+            ie_tag,
         });
     }
 
@@ -415,8 +512,13 @@ impl Receiver {
             return;
         }
         bump(&mut self.counts.ppdu);
-        let phy = ppdu::parse(desc, payload);
-        while let Some(Pending { mut frame, key }) = self.pending.pop_front() {
+        let phy = ppdu::parse_variant(desc, payload, self.variant);
+        while let Some(Pending {
+            mut frame,
+            key,
+            ie_tag,
+        }) = self.pending.pop_front()
+        {
             if ppdu::matches(self.curr_ppdu, desc, &key) {
                 query_ppdu(&phy, &mut frame);
             }
@@ -424,6 +526,7 @@ impl Receiver {
             if frame.tag.band != HwBand::G2 && key.legacy && key.rate_idx < HW_RATE_OFDM6 {
                 frame.tag = self.prev;
             }
+            self.freq_from_ie(&mut frame, ie_tag);
             sink(Event::Frame(frame));
         }
     }

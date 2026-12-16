@@ -53,6 +53,7 @@ struct stela_acpi_services {
 acpi_status stela_acpi_start(const struct stela_acpi_services *, u8);
 acpi_status stela_acpi_stop(void);
 acpi_status stela_acpi_initialize_devices(void);
+acpi_status stela_acpi_enter_acpi_mode(u8 *);
 const char *stela_acpi_status_name(acpi_status);
 u8 stela_acpi_osi_windows(void);
 acpi_status stela_acpi_preflight_wait_events(void);

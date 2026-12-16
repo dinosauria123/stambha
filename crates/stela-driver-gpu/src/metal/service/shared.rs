@@ -251,13 +251,13 @@ impl Jobs {
     }
 
     /// The oldest queued job that may start: with two pipeline creations
-    /// set aside, the AIR compiler's only, as a third long one would take
-    /// the last stack, and more memory than two.
+    /// set aside, only one its calls cannot go on without, as a third long
+    /// compile would take the last stack, and more memory than two.
     fn startable(&self) -> Option<usize> {
         let crowded = self.aside_keys.len() >= 2;
         self.queued
             .iter()
-            .position(|(job, _)| !crowded || job.owner == Owner::Compiler)
+            .position(|(job, _)| !crowded || !job.passable)
     }
 
     /// Whether the job of `key` is still to run or runs.
@@ -337,6 +337,8 @@ struct Parked {
     key: [u8; 32],
     /// When it was first answered `Pending`, in the platform's ticks.
     at: u64,
+    /// When it parked again after a run in the background.
+    tried: Option<u64>,
 }
 
 /// What a call made again while it is parked is answered
@@ -1036,8 +1038,8 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     /// Sets a pipeline creation that ran `after` ticks in its slices aside
     /// while another job waits, keeping `stack`, a second compile stack, for
     /// the queue's jobs ([`deferred::sets_aside`]). With a third stack, given
-    /// by a second call, another is set aside while one is, for the AIR
-    /// compiler's jobs alone ([`Jobs::startable`]). Before it, jobs ran one
+    /// by a second call, another is set aside while one is, for jobs
+    /// calls cannot go on without ([`Jobs::startable`]). Before it, jobs ran one
     /// at a time to their end, the queue waiting behind a compile of 45 s.
     pub fn set_aside_stack(&self, stack: u64, after: u64) {
         self.aside_after.store(after, Ordering::Release);
@@ -1574,7 +1576,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                 let queued = jobs
                     .queued
                     .iter()
-                    .any(|(job, _)| jobs.aside_keys.is_empty() || job.owner == Owner::Compiler);
+                    .any(|(job, _)| jobs.aside_keys.is_empty() || !job.passable);
                 if !deferred::sets_aside(active.owner, active.ticks, after, queued, free) {
                     jobs.active = Some(active);
                     return;
@@ -1800,7 +1802,12 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                     call.request.address,
                 )
             })?;
-            let Parked { key, at: first, .. } = jobs.parked[at];
+            let Parked {
+                key,
+                at: first,
+                tried,
+                ..
+            } = jobs.parked[at];
             // Read only for a call that parked: another reads the clock as
             // it rings, enters and leaves.
             let now = (self.host.ticks)();
@@ -1808,7 +1815,10 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             let long =
                 background_after != 0 && jobs.waited(connection.get()).again(now, background_after);
             if jobs.waits(key) {
-                if long && backgrounds(call.operation) {
+                if long
+                    && backgrounds(call.operation)
+                    && deferred::runs_again(tried, now, background_after)
+                {
                     jobs.parked.remove(at);
                     jobs.report.backgrounded += 1;
                     return Some(Again::Background(first));
@@ -2008,6 +2018,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             request: call.request.address,
             key: keys[0],
             at: first.unwrap_or(now),
+            tried: first.map(|_| now),
         };
         let new = jobs;
         let (unwanted, unstarted) = self.jobs.with(|jobs| {
@@ -3225,6 +3236,7 @@ mod tests {
             request: 0,
             key: [key; 32],
             at,
+            tried: None,
         };
         assert_eq!(shared.longest_parked_wait(1_000), 0);
         shared.jobs.with(|jobs| {

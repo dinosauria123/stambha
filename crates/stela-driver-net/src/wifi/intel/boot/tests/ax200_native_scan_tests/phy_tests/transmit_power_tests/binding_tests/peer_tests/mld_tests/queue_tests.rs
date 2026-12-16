@@ -216,7 +216,7 @@ fn exercise(bytes: &[u8]) {
     );
     let acquired = policy.acquired.load(Ordering::SeqCst);
     native.revoked.store(true, Ordering::SeqCst);
-    queue.begin_remove_station().unwrap();
+    queue.begin_remove_station(Vec::new()).unwrap();
     // SAFETY: the fixture's `source` hands out fresh exclusive pages for its sole simulated
     // requester domain.
     unsafe { queue.advance(&source) }.unwrap();
@@ -441,7 +441,7 @@ fn missing_scheduler_add_or_remove_ack_freezes_extra_dma_and_parent_through_fail
             // requester domain.
             unsafe { queue.advance(&source) }.unwrap();
             queue.replenish_completed_receive().unwrap();
-            queue.begin_remove_station().unwrap();
+            queue.begin_remove_station(Vec::new()).unwrap();
             // SAFETY: the fixture's `source` hands out fresh exclusive pages for its sole simulated
             // requester domain.
             unsafe { queue.advance(&source) }.unwrap();

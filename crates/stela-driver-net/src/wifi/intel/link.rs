@@ -951,6 +951,8 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
                                 scan.defer_country_updates();
                             }
                             self.client.channels = scan.regulated_channels();
+                            self.client
+                                .note_channels(scan.answer(), scan.world_fallback());
                             self.chains = scan.chains();
                             self.eht = scan.eht_limits();
                             #[cfg(test)]

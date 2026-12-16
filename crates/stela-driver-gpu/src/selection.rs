@@ -20,6 +20,10 @@
 //!   driver lights that display (a laptop's panel on its integrated GPU).
 //!   Elsewhere it is left with the firmware, untouched: no display needs it,
 //!   and its start would cost time and could stop the boot.
+//! - Such a GPU is left with the firmware even with the picture on it where
+//!   its driver is known not to light it ([`Driven::keeps_picture`], AMD's
+//!   Picasso): the firmware's picture then shows the frames by copy, as it
+//!   does on a GPU no stack drives.
 //! - A GPU whose kind only its probe tells may be a second discrete GPU and
 //!   is started, after the GPUs that surely draw, so its probe never delays
 //!   or ends theirs.
@@ -51,6 +55,10 @@ pub struct Driven {
     /// Its driver's table calls it integrated, discrete, or leaves that to
     /// its probe ([`crate::stack::Kernel::table_integrated`]).
     pub integrated: Option<bool>,
+    /// Beside a discrete GPU that draws, the firmware's picture on it shows
+    /// the frames better than its own driver
+    /// ([`crate::stack::Kernel::keeps_picture`]).
+    pub keeps_picture: bool,
 }
 
 /// What became of one display controller.
@@ -66,6 +74,9 @@ pub enum Choice {
     /// Left with the firmware: it would only show the frames `beside` draws,
     /// and the firmware's picture is not on it.
     Left { beside: usize },
+    /// Left with the firmware, whose picture on it shows the frames `beside`
+    /// draws by copy ([`Driven::keeps_picture`]).
+    Picture { beside: usize },
     /// Its claim was refused; the claim says why.
     Refused,
 }
@@ -105,10 +116,13 @@ pub fn select(found: &[Found], mut claim: impl FnMut(usize) -> bool) -> Selectio
     for &(index, driven) in &order {
         let kinds: Vec<bool> = drawing.iter().map(|&(_, kind)| kind).collect();
         if let Some(beside) = only_shows_frames_of(&kinds, driven.draws, driven.integrated)
-            && !found[index].firmware_screen
+            && (!found[index].firmware_screen || driven.keeps_picture)
         {
-            choices[index] = Choice::Left {
-                beside: drawing[beside].0,
+            let beside = drawing[beside].0;
+            choices[index] = if found[index].firmware_screen {
+                Choice::Picture { beside }
+            } else {
+                Choice::Left { beside }
             };
             continue;
         }
@@ -258,6 +272,7 @@ pub fn driven(
         // it and it gets a chance to open a Metal device.
         draws: stack.draws() || crate::stack::software_for(u32::from(adapter.device)).is_some(),
         integrated: stack.kernel.table_integrated(adapter).or(told),
+        keeps_picture: (stack.kernel.keeps_picture)(adapter),
     }
 }
 
@@ -373,6 +388,11 @@ impl Choice {
                  firmware's picture is not on it",
                 name(beside)
             ),
+            Self::Picture { beside } => format!(
+                "left with the firmware: its picture on this GPU shows the frames {} draws by \
+                 copy, as this GPU's own driver is not known to light its display",
+                name(beside)
+            ),
             Self::Refused => String::from("not started: its claim was refused"),
         }
     }
@@ -386,21 +406,25 @@ mod tests {
     const DISCRETE: Driven = Driven {
         draws: true,
         integrated: Some(false),
+        keeps_picture: false,
     };
     /// An integrated GPU its table names (an Intel GPU, an older AMD APU).
     const INTEGRATED: Driven = Driven {
         draws: true,
         integrated: Some(true),
+        keeps_picture: false,
     };
     /// An AMD GPU amdgpu matches by class: its probe tells its kind.
     const PROBED: Driven = Driven {
         draws: true,
         integrated: None,
+        keeps_picture: false,
     };
     /// A stack without its Vulkan driver in the image (xe today).
     const SHOWS: Driven = Driven {
         draws: false,
         integrated: Some(true),
+        keeps_picture: false,
     };
 
     fn gpu(driven: Driven, firmware_screen: bool) -> Found {
@@ -475,6 +499,60 @@ mod tests {
         assert!(matches!(chosen.choices[0], Choice::Unused(_)));
         assert_eq!(chosen.choices[1], Choice::First);
         assert_eq!(chosen.claimed, [1]);
+    }
+
+    /// The FX505DT (Ryzen 7 3750H, GTX 1650): amdgpu did not start Picasso
+    /// on any boot and the panel went dark, while the firmware's picture on
+    /// it showed the GTX 1650's frames before the image held amdgpu.
+    #[test]
+    fn picasso_keeps_the_firmwares_picture_beside_a_discrete_gpu() {
+        const PICASSO: Driven = Driven {
+            keeps_picture: true,
+            ..INTEGRATED
+        };
+        let laptop = [gpu(DISCRETE, false), gpu(PICASSO, true)];
+        let chosen = all(&laptop);
+        assert_eq!(
+            chosen.choices,
+            [Choice::First, Choice::Picture { beside: 0 }]
+        );
+        assert_eq!(chosen.claimed, [0]);
+        assert_eq!(memory(&laptop), Memory::Own);
+        assert!(integrated_may_draw_instead(&laptop));
+        // Without the picture on it, as any integrated GPU.
+        assert_eq!(
+            all(&[gpu(DISCRETE, true), gpu(PICASSO, false)]).choices,
+            [Choice::First, Choice::Left { beside: 0 }]
+        );
+        // Alone, or where the discrete GPU cannot draw, its driver starts.
+        assert_eq!(all(&[gpu(PICASSO, true)]).choices, [Choice::First]);
+        assert_eq!(all(&[unsupported(false), gpu(PICASSO, true)]).claimed, [1]);
+        let after = fall_back(&laptop, &chosen, &[0], |index| index == 1);
+        assert_eq!(after.choices, [Choice::Refused, Choice::First]);
+    }
+
+    #[cfg(feature = "amdgpu-port")]
+    #[test]
+    fn only_picasso_keeps_the_firmwares_picture() {
+        for (device, keeps) in [(0x15d8, true), (0x15dd, false), (0x1636, false)] {
+            let adapter = crate::Adapter {
+                address: Address {
+                    segment: 0,
+                    bus: 5,
+                    device: 0,
+                    function: 0,
+                },
+                vendor: crate::Vendor::Amd,
+                device,
+                class: [0x03, 0x00, 0x00],
+                revision: 0,
+            };
+            assert_eq!(
+                driven(&crate::stack::AMD, &adapter, None).keeps_picture,
+                keeps,
+                "{device:#x}"
+            );
+        }
     }
 
     #[test]
@@ -668,6 +746,7 @@ mod tests {
         let shows = Driven {
             draws: false,
             integrated: Some(false),
+            keeps_picture: false,
         };
         assert_eq!(
             memory(&[gpu(INTEGRATED, true), gpu(shows, false)]),

@@ -21,6 +21,7 @@
 use super::cmac::{self, check_cmac_en};
 use super::dmac::{self, check_dmac_en};
 use super::io::{AxError, AxIo, clear32, field32, set32};
+use super::variant::Variant;
 
 // DMAC IMR registers and masks (`reg.h`, `rtw8852c_imr_info`).
 const R_AX_WDRLS_ERR_IMR: u32 = 0x9430;
@@ -260,6 +261,80 @@ pub fn init<I: AxIo + ?Sized>(io: &mut I) -> Result<bool, TrxError> {
     let bacam_reset_timed_out = cmac::init(io).map_err(at("cmac init"))?;
     imr_tail(io).map_err(at("imr"))?;
     Ok(bacam_reset_timed_out)
+}
+
+/// `rtw8852b_imr_info` (`rtw8852b.c`), its masks evaluated from pinned
+/// `reg.h`: `(register, clear, set)` in `enable_imr_ax`'s order; a `None`
+/// clear is a set alone.
+const DMAC_IMR_8852B: [(u32, Option<u32>, u32); 18] = [
+    (R_AX_WDRLS_ERR_IMR, Some(0x3337), 0x3327),
+    // R_AX_SEC_DEBUG, B_AX_IMR_ERROR.
+    (0x9D1C, None, 0x8),
+    (R_AX_MPDU_TX_ERR_IMR, Some(MPDU_TX_IMR_CLR), 0),
+    (R_AX_MPDU_RX_ERR_IMR, Some(MPDU_RX_IMR_CLR), 0),
+    (R_AX_STA_SCHEDULER_ERR_IMR, Some(STA_SCH_IMR), STA_SCH_IMR),
+    // R_AX_TXPKTCTL_ERR_IMR_ISR and _B1.
+    (0x9F1C, Some(0x030F), 0x0101),
+    (0x9F2C, Some(0x030F), 0x0303),
+    (R_AX_WDE_ERR_IMR, Some(0x070F_F0FF), 0x070F_F0FF),
+    (R_AX_PLE_ERR_IMR, Some(0x070F_F0FF), 0x070F_F0DF),
+    (R_AX_PKTIN_ERR_IMR, None, B_AX_PKTIN_GETPKTID_ERR_INT_EN),
+    (R_AX_HOST_DISPATCHER_ERR_IMR, Some(0xFF0F_FFFF), 0x0C00_0161),
+    (R_AX_CPU_DISPATCHER_ERR_IMR, Some(0xFF07_FFFF), 0x0400_0062),
+    (R_AX_OTHER_DISPATCHER_ERR_IMR, Some(0x3F03_1F1F), 0),
+    (R_AX_CPUIO_ERR_IMR, Some(CPUIO_IMR), CPUIO_IMR),
+    // R_AX_BBRPT_COM_ERR_IMR_ISR, _CHINFO_ERR_IMR_ISR, _DFS_ERR_IMR_ISR.
+    (0x960C, None, B_AX_BBRPT_COM_NULL_PLPKTID_ERR_INT_EN),
+    (0x962C, Some(BBRPT_CHINFO_IMR), 0),
+    (0x963C, None, B_AX_BBRPT_DFS_TO_ERR_INT_EN),
+    (R_AX_LA_ERRFLAG, None, B_AX_LA_IMR_DATA_LOSS_ERR),
+];
+
+/// The CMAC half of `rtw8852b_imr_info` after the scheduler's.
+const CMAC_IMR_8852B: [(u32, u32, u32); 5] = [
+    // R_AX_PTCL_IMR0: B_AX_PTCL_IMR_CLR_ALL, B_AX_PTCL_IMR_SET.
+    (R_AX_PTCL_IMR0, 0xFFFF_FFFF, 0x1080_0001),
+    // R_AX_DLE_CTRL: B_AX_DLE_IMR_CLR/SET; no second CDMA register.
+    (0xC800, 0x0080_C000, 0x0000_C000),
+    // R_AX_PHYINFO_ERR_IMR with nothing to clear or set.
+    (0xCCFC, 0, 0),
+    // R_AX_RMAC_ERR_ISR, R_AX_TMAC_ERR_IMR_ISR.
+    (0xCEF4, 0x000F_F000, 0x000E_4000),
+    (0xCCEC, 0x0780, 0x0780),
+];
+
+/// [`init`] for `variant`: the RTL8852BE's DMAC and CMAC init, its IMR
+/// table, and no RTL8852C tail.
+pub fn init_variant<I: AxIo + ?Sized>(io: &mut I, variant: Variant) -> Result<bool, TrxError> {
+    if variant == Variant::Rtl8852C {
+        return init(io);
+    }
+    dmac::init_variant(io, variant).map_err(at("dmac init"))?;
+    let bacam_reset_timed_out = cmac::init_variant(io, variant).map_err(at("cmac init"))?;
+    imr_8852b(io).map_err(at("imr"))?;
+    Ok(bacam_reset_timed_out)
+}
+
+fn imr_8852b<I: AxIo + ?Sized>(io: &mut I) -> Result<(), AxError> {
+    check_dmac_en(io)?;
+    for (reg, clr, set) in DMAC_IMR_8852B {
+        if let Some(clr) = clr {
+            clear32(io, reg, clr)?;
+        }
+        set32(io, reg, set)?;
+    }
+    check_cmac_en(io)?;
+    clr_set(
+        io,
+        R_AX_SCHEDULE_ERR_IMR,
+        B_AX_SORT_NON_IDLE_ERR_INT_EN | B_AX_FSM_TIMEOUT_ERR_INT_EN,
+        B_AX_FSM_TIMEOUT_ERR_INT_EN,
+    )?;
+    for (reg, clr, set) in CMAC_IMR_8852B {
+        clr_set(io, reg, clr, set)?;
+    }
+    err_imr(io)?;
+    host_rpr(io)
 }
 
 #[cfg(test)]

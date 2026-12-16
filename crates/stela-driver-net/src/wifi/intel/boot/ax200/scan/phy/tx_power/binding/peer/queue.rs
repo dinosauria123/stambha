@@ -5,6 +5,7 @@
 //! MLD station0's queue allocation and lifetime: the non-QoS queue, each
 //! TID's as `operation` adds it, and their removal.
 use super::*;
+use alloc::collections::VecDeque;
 mod coexistence;
 mod operation;
 use crate::wifi::intel::transmit::{
@@ -34,6 +35,7 @@ pub enum Ax200ManagementQueuePhase {
     ManagementFramesRequired,
     WaitingFlush,
     WaitingRemove,
+    WaitingDisassociation,
     WaitingStationRemove,
     Removed,
     Failed,
@@ -66,6 +68,8 @@ pub struct Ax200ManagementQueue<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolic
     ticket: Option<CommandTicket>,
     deadline: Option<crate::Deadline>,
     responses: Vec<CommandResponse>,
+    /// What still has to tell firmware the association is over.
+    disassociation: VecDeque<(Id, Vec<u8>)>,
     first_error: Option<Ax200ManagementQueueError>,
 }
 impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200LegacyPeer<'a, Q, B, O> {
@@ -95,6 +99,7 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200LegacyPeer<'a, Q, B
             ticket: None,
             deadline: None,
             responses: Vec::new(),
+            disassociation: VecDeque::new(),
             first_error: None,
         })
     }
@@ -196,13 +201,20 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200ManagementQueue<'a,
         clippy::result_large_err,
         reason = "preserve complete typed PCI and timing causes without allocating on recovery or refusal"
     )]
-    pub fn begin_remove_station(&mut self) -> Result<(), Ax200ManagementQueueError> {
+    /// `disassociation` ends an association in firmware between the queues'
+    /// removal and the station's (`iwl_mvm_sta_del`: "if associated - we
+    /// can't remove the AP STA now").
+    pub fn begin_remove_station(
+        &mut self,
+        disassociation: Vec<(Id, Vec<u8>)>,
+    ) -> Result<(), Ax200ManagementQueueError> {
         if self.phase != Ax200ManagementQueuePhase::ManagementFramesRequired
             || self.ticket.is_some()
             || self.first_error.is_some()
         {
             return Err(Ax200ManagementQueueError::State);
         }
+        self.disassociation = disassociation.into();
         self.phase = Ax200ManagementQueuePhase::WaitingFlush;
         Ok(())
     }
@@ -254,6 +266,14 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200ManagementQueue<'a,
         }
         self.phase = Ax200ManagementQueuePhase::Stopped;
         Ok(())
+    }
+    /// The step once the queues are gone.
+    fn after_queues(&self) -> Ax200ManagementQueuePhase {
+        if self.disassociation.is_empty() {
+            Ax200ManagementQueuePhase::WaitingStationRemove
+        } else {
+            Ax200ManagementQueuePhase::WaitingDisassociation
+        }
     }
     /// Move the accepted queue's memory into `tid`'s ring.
     fn attach_ring(&mut self, tid: u8, reply: Reply) {
@@ -372,6 +392,12 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200ManagementQueue<'a,
                 CommandProgress::Completed(response) => {
                     let expected = match phase {
                         Ax200ManagementQueuePhase::WaitingFlush => FLUSH,
+                        Ax200ManagementQueuePhase::WaitingDisassociation => {
+                            self.disassociation
+                                .front()
+                                .ok_or(Ax200ManagementQueueError::State)?
+                                .0
+                        }
                         Ax200ManagementQueuePhase::WaitingStationRemove => STATION_REMOVE,
                         _ => SCHEDULER,
                     }
@@ -416,9 +442,14 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200ManagementQueue<'a,
                                 let released = unsafe { ring.release() }
                                     .map_err(Ax200ManagementQueueError::Ring);
                                 if self.rings.is_empty() {
-                                    self.phase = Ax200ManagementQueuePhase::WaitingStationRemove;
+                                    self.phase = self.after_queues();
                                 }
                                 released
+                            }
+                            Ax200ManagementQueuePhase::WaitingDisassociation => {
+                                self.disassociation.pop_front();
+                                self.phase = self.after_queues();
+                                Ok(())
                             }
                             Ax200ManagementQueuePhase::WaitingStationRemove => {
                                 let peer = self.peer();
@@ -523,6 +554,11 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200ManagementQueue<'a,
                 Ax200ManagementQueuePhase::WaitingFlush => {
                     (FLUSH, alloc::vec![0, 0, 0, 0, 255, 255, 0, 0])
                 }
+                Ax200ManagementQueuePhase::WaitingDisassociation => self
+                    .disassociation
+                    .front()
+                    .cloned()
+                    .ok_or(Ax200ManagementQueueError::State)?,
                 Ax200ManagementQueuePhase::WaitingStationRemove => {
                     (STATION_REMOVE, alloc::vec![0;4])
                 }
@@ -531,7 +567,7 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200ManagementQueue<'a,
                     remove_bytes(1, self.rings.last().map_or(15, |(tid, _)| *tid)),
                 ),
             };
-            // SAFETY: FLUSH and REMOVE create no new RF.
+            // SAFETY: FLUSH, REMOVE and an association's end create no new RF.
             unsafe {
                 self.peer()
                     .binding

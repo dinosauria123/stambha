@@ -1590,6 +1590,16 @@ mod ec_binding_tests {
         assert_eq!(integer("INI0"), 1);
         assert_eq!(integer("ECOK"), 0);
         assert!(LEGACY.lock().unwrap().as_ref().unwrap().smi.is_empty());
+        // ACPI mode before the EC's `_REG`, as under Linux; once.
+        assert!(session.enter_acpi_mode().unwrap());
+        assert!(!session.enter_acpi_mode().unwrap());
+        {
+            let legacy = LEGACY.lock().unwrap();
+            let legacy = legacy.as_ref().unwrap();
+            assert_eq!(legacy.smi, [0xa0]);
+            assert!(legacy.sci.is_none(), "no SCI handler yet");
+        }
+        assert_eq!(integer("ECOK"), 0, "ACPI mode came before _REG");
         let device = Device::discover(session.devices("PNP0C09").unwrap()[0]).unwrap();
         assert_eq!(device.gpe, Some(3));
         let config = ec::Config {

@@ -326,14 +326,21 @@ fn corrected(mut state: State, unit: Unit) -> State {
     }
     state
 }
+/// As Linux's `extract_package` stores `_BST`'s integers in an `int`: the
+/// low 32 bits. ASUS firmware negates a 32-bit rate in 64-bit AML, which
+/// leaves the high half all ones.
 fn parse_state(value: Value<'_>) -> Result<State, Error> {
     let method = Method::State;
     let mut items = package(value, method, 4)?.into_iter();
+    let mut number = || match items.next() {
+        Some(Value::Integer(value)) => Ok(value as u32),
+        _ => Err(Error::Malformed(method)),
+    };
     Ok(State {
-        flags: integer(items.next().unwrap(), method)?,
-        rate: known(integer(items.next().unwrap(), method)?),
-        remaining_capacity: known(integer(items.next().unwrap(), method)?),
-        voltage_mv: known(integer(items.next().unwrap(), method)?),
+        flags: number()?,
+        rate: known(number()?),
+        remaining_capacity: known(number()?),
+        voltage_mv: known(number()?),
     })
 }
 fn parse_information(value: Value<'_>, extended: bool) -> Result<Information, Error> {

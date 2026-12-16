@@ -131,11 +131,12 @@ fn a_failed_or_slow_reading_doubles_the_period_up_to_5_minutes_and_says_so_once(
     assert!(relay.turn(0).refresh);
     // Failing: the period doubles each time, from 30 s to 5 min at most,
     // and only the first failure is said.
-    let first = relay.polled(true, 2);
+    let first = relay.polled(true, false, 2);
     assert_eq!(
         first,
         Polled {
             failed: true,
+            ac_failed: false,
             slow: false,
             recovered: false,
             period_ms: 2 * REFRESH_MILLIS
@@ -143,7 +144,7 @@ fn a_failed_or_slow_reading_doubles_the_period_up_to_5_minutes_and_says_so_once(
     );
     let mut period = 2 * REFRESH_MILLIS;
     for _ in 0..6 {
-        let again = relay.polled(true, 2);
+        let again = relay.polled(true, false, 2);
         period = (period * 2).min(MAX_REFRESH_MILLIS);
         assert_eq!(again.period_ms, period);
         assert!(!again.failed);
@@ -153,24 +154,52 @@ fn a_failed_or_slow_reading_doubles_the_period_up_to_5_minutes_and_says_so_once(
     assert!(!relay.turn(MAX_REFRESH_MILLIS - 1).refresh);
     assert!(relay.turn(MAX_REFRESH_MILLIS).refresh);
     // A success says it recovered and goes back to 30 s.
-    let back = relay.polled(false, 2);
+    let back = relay.polled(false, false, 2);
     assert!(back.recovered && !back.failed);
     assert_eq!(back.period_ms, REFRESH_MILLIS);
-    assert!(!relay.polled(false, 2).recovered);
+    assert!(!relay.polled(false, false, 2).recovered);
     // A reading that took past the bound backs off as a failure does, and
     // is said once.
-    let slow = relay.polled(false, SLOW_REFRESH_MILLIS);
+    let slow = relay.polled(false, false, SLOW_REFRESH_MILLIS);
     assert!(slow.slow && !slow.failed);
     assert_eq!(slow.period_ms, 2 * REFRESH_MILLIS);
-    assert!(!relay.polled(false, SLOW_REFRESH_MILLIS).slow);
-    assert_eq!(relay.polled(false, 1).period_ms, REFRESH_MILLIS);
+    assert!(!relay.polled(false, false, SLOW_REFRESH_MILLIS).slow);
+    assert_eq!(relay.polled(false, false, 1).period_ms, REFRESH_MILLIS);
     // Waiting, the period starts from a second.
     let waiting = Relay::new();
     waiting.wait(0);
     assert_eq!(
-        waiting.polled(true, 1).period_ms,
+        waiting.polled(true, false, 1).period_ms,
         2 * WAITING_REFRESH_MILLIS
     );
+}
+
+/// An ASUS FA608UH, whose `_PSR` fails at every reading.
+#[test]
+fn a_failed_ac_adapter_leaves_the_batterys_period_and_is_said_once() {
+    let relay = Relay::new();
+    relay.attached();
+    for turn in 0..10 {
+        assert!(relay.turn(turn * REFRESH_MILLIS).refresh);
+        assert_eq!(
+            relay.polled(false, true, 2),
+            Polled {
+                failed: false,
+                ac_failed: turn == 0,
+                slow: false,
+                recovered: false,
+                period_ms: REFRESH_MILLIS
+            }
+        );
+    }
+    // A failed battery beside it still backs off.
+    assert_eq!(relay.polled(true, true, 2).period_ms, 2 * REFRESH_MILLIS);
+    let back = relay.polled(false, true, 2);
+    assert!(back.recovered && !back.ac_failed);
+    assert_eq!(back.period_ms, REFRESH_MILLIS);
+    // Said again after the adapter read once.
+    assert!(!relay.polled(false, false, 2).ac_failed);
+    assert!(relay.polled(false, true, 2).ac_failed);
 }
 
 #[test]
