@@ -1162,6 +1162,7 @@ stela_metal_compile_reflected(const void *air, size_t size, const char *entry,
       .linked_function_count = specialization->linked_function_count,
       .max_call_stack_depth = specialization->max_call_stack_depth,
       .round_toward_zero = specialization->round_toward_zero != 0,
+      .uniform_image_indexing = target->uniform_image_indexing != 0,
    };
    if (compute) {
       memcpy(resources.workgroup_size, specialization->workgroup_size,

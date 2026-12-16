@@ -503,6 +503,13 @@ emit(const struct call *call, const struct tex *t)
    tex->is_new_style_shadow = t->shadow && t->op != nir_texop_tg4;
    tex->is_sparse = call->sparse;
    tex->component = t->component;
+   /* The descriptor heap arrays are dynamic; where the driver lacks native
+    * non-uniform image array indexing, mark every access so the driver can
+    * drop uniform ones and lower the rest to loops over uniform indices. */
+   if (call->c->options->uniform_image_indexing) {
+      tex->texture_non_uniform = true;
+      tex->sampler_non_uniform = true;
+   }
    if (t->coord)
       tex->coord_components = t->coord->num_components;
    switch (t->op) {
@@ -1176,12 +1183,15 @@ image_level(struct call *call, nir_def **level)
 }
 
 /* The access of an image intrinsic through a deref of level: the binding
- * indexes descriptors by level, which may differ between invocations. */
+ * indexes descriptors by level, which may differ between invocations. A
+ * driver without native non-uniform image array indexing also lowers the
+ * descriptor heap's array index itself. */
 static enum gl_access_qualifier
 image_access(const struct call *call, nir_def *level)
 {
    return (call->coherent ? ACCESS_COHERENT : 0) |
-          (level && !nir_src_is_const(nir_src_for_ssa(level)) ? ACCESS_NON_UNIFORM : 0);
+          (call->c->options->uniform_image_indexing ||
+           (level && !nir_src_is_const(nir_src_for_ssa(level))) ? ACCESS_NON_UNIFORM : 0);
 }
 
 /* The name of the function value calls directly, or NULL. */
@@ -1918,7 +1928,8 @@ atomic(struct call *call, unsigned index, bool is_signed, nir_def **result)
       nir_def *old = nir_image_deref_atomic_swap(b, 32, &deref->def, coord, nir_undef(b, 1, 32),
                                                  compare, data, .image_dim = shape->dim,
                                                  .image_array = shape->array, .format = format,
-                                                 .atomic_op = nir_atomic_op_cmpxchg);
+                                                 .atomic_op = nir_atomic_op_cmpxchg,
+                                                 .access = image_access(call, NULL));
       /* expected receives the texel seen, which success leaves unchanged. */
       if (!call->c->store_word(call->c->translator, expected, old))
          return false;
@@ -1931,7 +1942,8 @@ atomic(struct call *call, unsigned index, bool is_signed, nir_def **result)
                                          .image_dim = shape->dim, .image_array = shape->array,
                                          .format = format,
                                          .atomic_op = is_signed ? atomics[index].signed_op :
-                                                                  atomics[index].op);
+                                                                  atomics[index].op,
+                                         .access = image_access(call, NULL));
    nir_def *zero = nir_imm_int(b, 0);
    if (!store)
       *result = nir_vec4(b, old, zero, zero, nir_imm_int(b, 1));
@@ -1977,7 +1989,8 @@ query(struct call *call, enum operation op, nir_def **result)
    if (image) {
       nir_def *value = op == SAMPLES ?
          nir_image_deref_samples(b, 32, &deref->def, .image_dim = shape->dim,
-                                 .image_array = shape->array) :
+                                 .image_array = shape->array,
+                                 .access = image_access(call, NULL)) :
          nir_image_deref_size(b, size, 32, &deref->def, nir_imm_int(b, 0),
                               .image_dim = shape->dim, .image_array = shape->array,
                               .access = image_access(call, lod));

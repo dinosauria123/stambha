@@ -548,6 +548,10 @@ struct stela_air_options {
    /* Narrowing floating-point conversions round toward zero rather than to
     * nearest even (MTLCompileOptions.floatingPointConversionRoundingMode). */
    bool round_toward_zero;
+   /* Mark texture, sampler and image array accesses potentially non-uniform
+    * when the driver lacks non-uniform indexing, so its lowering loops over
+    * uniform indices instead of failing on a non-uniform binding table index. */
+   bool uniform_image_indexing;
 };
 
 /* Additive VS/FS frontend. No runtime/Metal pipeline is constructed. resources

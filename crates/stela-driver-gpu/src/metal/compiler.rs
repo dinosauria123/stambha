@@ -466,6 +466,17 @@ impl AirCompiler {
             .into_iter()
             .filter(|(supported, _)| !supported)
             .fold(0, |memory, (_, bit)| memory | bit),
+            // A device without native non-uniform image array indexing
+            // declares Emulations::UNIFORM_IMAGE_INDEXING; the AIR translator
+            // marks the accesses and the driver's lowering loops over
+            // uniform indices.
+            uniform_image_indexing: (!device
+                .features
+                .shader_sampled_image_array_non_uniform_indexing
+                || !device
+                    .features
+                    .shader_storage_image_array_non_uniform_indexing)
+                .into(),
         };
         // The boot image mounts the linked AIR compiler. Hosted all-feature
         // builds also expose `Service::linked`, but only pull in its external
@@ -2069,7 +2080,7 @@ unsafe extern "C" {
 
 /// Every limit of `target`, which the NIR it compiles depends on, in the
 /// order of its fields; the driver's NIR options are keyed by its build.
-fn target_limits(target: &ffi::Target) -> [u32; 12] {
+fn target_limits(target: &ffi::Target) -> [u32; 13] {
     let ffi::Target {
         nir: _,
         max_instructions,
@@ -2084,6 +2095,7 @@ fn target_limits(target: &ffi::Target) -> [u32; 12] {
         raster_order_groups,
         fragment_tests,
         float_add_by_swap,
+        uniform_image_indexing,
     } = *target;
     [
         max_instructions,
@@ -2098,6 +2110,7 @@ fn target_limits(target: &ffi::Target) -> [u32; 12] {
         raster_order_groups,
         fragment_tests,
         float_add_by_swap,
+        uniform_image_indexing,
     ]
 }
 
