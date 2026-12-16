@@ -75,6 +75,7 @@ use super::{
 use crate::metal::{
     compiler::{self, AirCompiler, CompileLock, SharedHold},
     deferred::{self, Done, Job, JobLock, Lanes, Made, Owner, Pick, Sliced, Slicer},
+    error::Error,
     shader::Compiler,
     timing::CallPhases,
     vulkan::{
@@ -2161,7 +2162,15 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             done = turn.device().completes(serial);
         });
         drop(turn);
-        done.ok()
+        match done {
+            Ok(done) => Some(done),
+            // Only the loss of the device (or its replacement, caught by the
+            // generation checks) ends a read: another queue's ordinary
+            // failure leaves this serial's completion unknown, so keep it
+            // pending rather than let the display release it early.
+            Err(Error::DeviceLost) => None,
+            Err(_) => Some(false),
+        }
     }
 
     /// Submissions seen complete since the last call, the ticks from their

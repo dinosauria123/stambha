@@ -2541,8 +2541,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         // Restore the freed descriptor runs now where the backend can (no
         // pending readers, no blocked heap): only a null that cannot land
-        // yet keeps the views and images below alive with it.
-        let _ = self.flush_pending_nulls();
+        // yet keeps the views and images below alive with it. A lost device
+        // is recorded at once, so no later call enters the backend before a
+        // poll notices; the freed handles stay with lost-device cleanup.
+        if let Err(error) = self.flush_pending_nulls() {
+            self.lost |= matches!(error, Error::DeviceLost);
+        }
         for view in texture
             .views
             .iter()
@@ -2822,8 +2826,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         // Restore the freed sampler slots now where the backend can: the
         // sampler objects are destroyed at once then, and only a null that
-        // cannot land yet keeps them alive.
-        let _ = self.flush_pending_nulls();
+        // cannot land yet keeps them alive. A lost device is recorded at
+        // once, so no later call enters the backend before a poll notices.
+        if let Err(error) = self.flush_pending_nulls() {
+            self.lost |= matches!(error, Error::DeviceLost);
+        }
         if !sampler.samplers.is_empty() {
             let release = self.release_now();
             if self.lost || self.pending_nulls.iter().any(|(held, ..)| held == &release) {

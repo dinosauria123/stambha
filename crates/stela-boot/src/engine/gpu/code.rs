@@ -120,15 +120,14 @@ fn allocate(size: usize) -> Result<u64, c_int> {
         return Err(EINVAL);
     }
     let count = size.div_ceil(PAGE as usize);
+    // `count` pages' bytes, which the allocator and the report both name;
+    // reject a request whose rounded size does not fit rather than wrap.
+    let bytes = count.checked_mul(PAGE as usize).ok_or(ENOMEM)?;
     // The window's locks are taken below, so no yield may happen here.
     slice::without_yields(|| {
         let gpu = installed().ok_or(ENODEV)?;
         let held = SOURCE
-            .allocate(
-                count * PAGE as usize,
-                PAGE as usize,
-                CacheAttribute::WriteBack,
-            )
+            .allocate(bytes, PAGE as usize, CacheAttribute::WriteBack)
             .map_err(|_| ENOMEM)?;
         let address = gpu.window.reserve(count).ok_or(ENOMEM);
         let address = match address {
@@ -164,10 +163,9 @@ fn allocate(size: usize) -> Result<u64, c_int> {
                 .allocations
                 .insert(address, Allocation { pages: count, _held: held })
         });
-        report(address, address + count as u64 * PAGE);
+        report(address, address + bytes as u64);
         output::arguments(format_args!(
-            "GPU JIT code alloc {address:#x} +{:#x} bytes ({count} pages)\n",
-            count * PAGE as usize
+            "GPU JIT code alloc {address:#x} +{bytes:#x} bytes ({count} pages)\n"
         ));
         Ok(address)
     })
@@ -243,11 +241,24 @@ extern "C" fn stela_libc_code_protect(
     writable: c_int,
 ) -> c_int {
     let address = address as u64;
+    // LLVM protects a section of an allocation rather than the whole of it,
+    // so accept any range inside one allocation: the one starting at or
+    // before the address that also ends at or after the requested end.
+    let Some(end) = address.checked_add(size as u64) else {
+        return 1;
+    };
     let known = with(|table| {
         table
             .allocations
-            .get(&address)
-            .is_some_and(|a| size <= a.pages * PAGE as usize)
+            .range(..=address)
+            .next_back()
+            .is_some_and(|(&base, allocation)| {
+                allocation
+                    .pages
+                    .checked_mul(PAGE as usize)
+                    .and_then(|bytes| base.checked_add(bytes as u64))
+                    .is_some_and(|allocation_end| end <= allocation_end)
+            })
     });
     if !known {
         return 1;

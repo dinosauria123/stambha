@@ -1144,9 +1144,12 @@ impl Derivation<'_> {
             limits.timestamp_compute_and_graphics && limits.timestamp_period > 0.0,
             ApiFeatures::TIMESTAMP_COUNTERS,
         ));
+        // Sampling accumulates each run through a buffer device address,
+        // which a device without one cannot supply: the native recorder
+        // would reject every run and discard the command buffer.
         let statistics = self.check(api(
             "statistic counters",
-            features.pipeline_statistics_query,
+            features.pipeline_statistics_query && features.buffer_device_address,
             ApiFeatures::STATISTIC_COUNTERS,
         ));
         let counters = timestamps || statistics;

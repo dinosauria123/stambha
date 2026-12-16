@@ -5651,6 +5651,24 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
             // The host drivers' lock was taken: whoever holds it runs Linux
             // or a driver, and the work stays pending for the next pump.
             PUMPS.turn_busy.fetch_add(1, Ordering::Relaxed);
+            // Work raised while this processor held the turn called no core
+            // ([`call_for_work`]); giving the turn back with the same
+            // pending check as the normal exit calls one for it now.
+            if turn.release(|| {
+                gpu.events.pending.load(Ordering::Acquire)
+                    || {
+                        #[cfg(feature = "nvk")]
+                        {
+                            display::relight_pending()
+                        }
+                        #[cfg(not(feature = "nvk"))]
+                        {
+                            false
+                        }
+                    }
+            }) {
+                call_for_work();
+            }
             return;
         }
     }

@@ -2042,7 +2042,12 @@ fn place_devices(
                 crate::console::reclaim_after_retirement();
                 screen.unfenced()
             };
-            let scanout = display::GopScanout::new(screen, options.scanout_mirror, handoff.tsc_hz);
+            let scanout = display::GopScanout::new(
+                screen,
+                options.scanout_mirror,
+                options.display_trace,
+                handoff.tsc_hz,
+            );
             let scanout = match copied {
                 true => scanout.copying_gpu_frames(),
                 false => scanout,

@@ -190,7 +190,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 self.allocated += allocation.allocated;
                 Some(allocation)
             }
-            Err(Error::OutOfMemory) => {
+            // The staging buffer is optional: any failure but the device's
+            // loss falls back to composing into the import directly, even
+            // when direct import would work. A lost device refuses the
+            // import itself.
+            Err(error) if !matches!(error, Error::DeviceLost) => {
                 // The fallback consumes this attempt's refusal: it must not
                 // ride along to a later operation's refusal line.
                 self.clear_allocation_refusal();

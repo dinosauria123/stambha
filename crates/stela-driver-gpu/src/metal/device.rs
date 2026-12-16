@@ -662,8 +662,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         // A backend that would have to wait for unrelated pending work
         // keeps every null queued for a later poll instead of blocking
-        // completion reporting behind that wait (or failing it).
-        if self.backend.descriptor_write_blocked()? {
+        // completion reporting behind that wait (or failing it). With no
+        // null queued there is nothing to write, so skip the readiness
+        // check (and its driver call); the sampler drain below still runs.
+        if !self.pending_nulls.is_empty() && self.backend.descriptor_write_blocked()? {
             return Ok(());
         }
         let mut kept = VecDeque::new();
@@ -739,8 +741,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// slots already written (before their views are destroyed by the
     /// caller) and releases the whole run so no capacity leaks.
     fn fail_run(&mut self, array: HeapArray, first: u32, written: u32, total: u32) {
-        for index in first..first.saturating_add(written) {
-            let _ = self.null_descriptor(array, index);
+        // A lost device writes no descriptor: its slots and backing stay
+        // under lost-device cleanup, as `flush_pending_nulls` leaves them.
+        if !self.lost {
+            for index in first..first.saturating_add(written) {
+                let _ = self.null_descriptor(array, index);
+            }
         }
         for index in first..first.saturating_add(total) {
             self.release_descriptor(array, index);

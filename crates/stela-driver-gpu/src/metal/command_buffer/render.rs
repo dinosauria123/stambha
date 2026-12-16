@@ -563,6 +563,7 @@ impl CommandBuffer {
         mut state: RenderState,
     ) -> Result<()> {
         state.pass.finish()?;
+        note_pass(&state.pass);
         end_query(&mut self.recorder, &mut state.visibility);
         for &(sample, boundary) in &state.samples {
             let stage = match boundary {
@@ -613,6 +614,13 @@ impl CommandBuffer {
         }
         self.average_samples(resolver, &state.pass)?;
         self.narrow_plane_decodes(resolver, &state, DrawnArea::bounds(&drawn))?;
+        // Publish each decode with the count its command now dispatches:
+        // narrowing may have shrunk it after the begin recorded the whole.
+        for &(at, _) in &state.plane_decodes {
+            if let Command::StoreTexels { count, .. } = self.recorder.commands()[at] {
+                crate::metal::device::pass_times::note_conversion(true, false, false, count);
+            }
+        }
         self.extended_planes(resolver, &state.pass, false, Some(&drawn), draws_only)?;
         self.follow_depth(resolver, &state.pass)?;
         self.resolve_visibility(resolver, state.visibility)
@@ -717,27 +725,31 @@ impl CommandBuffer {
                     ordered = true;
                 }
                 let counts = &mut self.planes.counts;
-                crate::metal::device::pass_times::note_conversion(
-                    begins,
-                    stages,
-                    stamp != 0,
-                    count,
-                );
                 if begins {
+                    // A decode's texels are published once the pass ends and
+                    // its drawn part may have narrowed the dispatch.
                     decodes.push((self.recorder.commands().len(), index));
                     counts.decoded += 1;
                     counts.decoded_texels += u64::from(count);
-                } else if stages {
-                    staged.push(arguments);
-                    counts.copied += 1;
-                    counts.copied_texels += u64::from(count);
-                } else if stamp != 0 {
-                    counts.stamped += 1;
-                    let tile = TexelArguments::DIRTY_TILE;
-                    counts.stamped_tiles += u64::from(count / tile);
                 } else {
-                    counts.direct += 1;
-                    counts.direct_texels += u64::from(count);
+                    crate::metal::device::pass_times::note_conversion(
+                        false,
+                        stages,
+                        stamp != 0,
+                        count,
+                    );
+                    if stages {
+                        staged.push(arguments);
+                        counts.copied += 1;
+                        counts.copied_texels += u64::from(count);
+                    } else if stamp != 0 {
+                        counts.stamped += 1;
+                        let tile = TexelArguments::DIRTY_TILE;
+                        counts.stamped_tiles += u64::from(count / tile);
+                    } else {
+                        counts.direct += 1;
+                        counts.direct_texels += u64::from(count);
+                    }
                 }
                 self.recorder.push(if begins {
                     Command::StoreTexels {
@@ -1466,6 +1478,23 @@ fn follows_depth(pass: &RenderPassPlan<ImageView>) -> Option<FollowedStencil> {
         .and(pass.inputs.follows_depth)
 }
 
+/// Stela: the largest pass is the display's; its clear colour tells a frame
+/// the guest left black from a clear that never reached the image. Noted
+/// once the pass has finished, when its deferred store action is resolved.
+fn note_pass(pass: &RenderPassPlan<ImageView>) {
+    let Some(Some(color)) = pass.color.first() else {
+        return;
+    };
+    if let crate::metal::pass::ClearValue::Float(clear) = &color.clear {
+        crate::metal::device::pass_times::note_render(
+            pass.extent,
+            *clear,
+            matches!(color.load_op, AttachmentLoadOp::Clear),
+            matches!(color.store_op, AttachmentStoreOp::Store),
+        );
+    }
+}
+
 /// The `VkRenderingInfo` of one instance of a pass: only the first loads
 /// as Metal asked and only the last stores and resolves as Metal asked.
 fn rendering(pass: &RenderPassPlan<ImageView>, first: bool, last: bool) -> Rendering {
@@ -1494,18 +1523,6 @@ fn rendering(pass: &RenderPassPlan<ImageView>, first: bool, last: bool) -> Rende
             },
             clear: attachment.clear,
         };
-    // Stela: the largest pass is the display's; its clear colour tells a
-    // frame the guest left black from a clear that never reached the image.
-    if first && let Some(Some(color)) = pass.color.first() {
-        if let crate::metal::pass::ClearValue::Float(clear) = &color.clear {
-            crate::metal::device::pass_times::note_render(
-                pass.extent,
-                *clear,
-                matches!(color.load_op, AttachmentLoadOp::Clear),
-                matches!(color.store_op, AttachmentStoreOp::Store),
-            );
-        }
-    }
     Rendering {
         extent: pass.extent,
         layer_count: pass.layer_count,
@@ -1605,12 +1622,22 @@ impl CommandBuffer {
             matches(plan.stencil_format, pass.stencil_format),
             "pipeline stencil format differs from the pass",
         )?;
-        // Stela: a pipeline that reads an attachment whose pass bound the
-        // null descriptor reads zero; let it draw rather than refuse the
-        // commit. WindowServer's programmable blending then loses its
-        // backdrop, but its desktop still renders (and the display's own
-        // composition no longer needs the guest planes).
-        let _storage = storage_attachments(state);
+        // Stela: a pipeline that reads or writes an attachment whose pass
+        // bound the null descriptor has no backdrop or target. Haswell's
+        // exhausted storage heap binds null to keep direct framebuffer
+        // outputs drawing; such a pipeline still draws, but one that reads
+        // or writes that attachment is refused rather than recorded with a
+        // substituted input. The display's own composition no longer needs
+        // the guest planes, so losing only these blending draws is safe.
+        let storage = storage_attachments(state);
+        ensure(
+            (0..MAX_COLOR_ATTACHMENTS).all(|index| {
+                storage & (1 << index) == 0
+                    || pass.color[index].is_none()
+                    || pass.inputs.textures[index] != ResourceId::NULL
+            }),
+            "a fragment function reads a color attachment with no storage view",
+        )?;
         let rebind = render
             .pipeline
             .as_ref()

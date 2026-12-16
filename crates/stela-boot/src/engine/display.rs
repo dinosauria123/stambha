@@ -125,6 +125,9 @@ pub struct GopScanout {
     /// keeps them as its bottom layer ([`Scanout::keeps_read_back`]).
     #[cfg(feature = "nvk")]
     read_back: bool,
+    /// Whether `--display-trace` asked for exact per-pixel samples in the
+    /// scanout diagnostics; the aggregate counts log either way.
+    trace: bool,
 }
 
 /// The screen and the frame kept for it ([`GopScanout`]).
@@ -522,7 +525,12 @@ fn texel_channel(texel: usize, source: &[u8], at: usize, channel: usize, srgb: b
             linear_level(value)
         }
     } else {
-        (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+        // The plane encoder rounds alpha to its byte nearest, ties to even
+        // (metal_abi.c's `fround_even`), so decode it the same way.
+        let scaled = value.clamp(0.0, 1.0) * 255.0;
+        let floor = scaled as u32;
+        let fraction = scaled - floor as f32;
+        (floor + u32::from(fraction > 0.5 || fraction == 0.5 && floor & 1 == 1)) as u8
     }
 }
 
@@ -684,8 +692,9 @@ impl GopScanout {
     /// A scanout over `screen`, already relocated to the engine's physmap.
     /// With `mirror` (`--scanout-mirror`) the boot log names the address of
     /// its kept frame, which a debugger reads as QEMU's `memsave` does: its
-    /// rows are blue-low `width` pixels top to bottom.
-    pub fn new(screen: Framebuffer, mirror: bool, tsc_hz: u64) -> Self {
+    /// rows are blue-low `width` pixels top to bottom. `trace`
+    /// (`--display-trace`) adds exact pixel samples to the diagnostics.
+    pub fn new(screen: Framebuffer, mirror: bool, trace: bool, tsc_hz: u64) -> Self {
         let (width, height) = screen.resolution();
         #[cfg(feature = "nvk")]
         let probe_every = tsc_hz;
@@ -710,6 +719,7 @@ impl GopScanout {
             next_probe: host::rdtsc().saturating_add(probe_every),
             #[cfg(feature = "nvk")]
             read_back: false,
+            trace,
         };
         let frame = StagedFrame::new(width * 4, height);
         if mirror {
@@ -868,9 +878,18 @@ impl Scanout for GopScanout {
                         }
                     }
                 }
-                crate::output::arguments(format_args!(
-                    "SCANOUT present n={n} sampled={sampled} nonblack={nonblack} first={first:?}\n"
-                ));
+                if self.trace {
+                    crate::output::arguments(format_args!(
+                        "SCANOUT present n={n} sampled={sampled} nonblack={nonblack} \
+                         first={first:?}\n"
+                    ));
+                } else {
+                    // Aggregate counts only: an exact pixel needs an explicit
+                    // diagnostic opt-in (`--display-trace`).
+                    crate::output::arguments(format_args!(
+                        "SCANOUT present n={n} sampled={sampled} nonblack={nonblack}\n"
+                    ));
+                }
             }
         }
         with_staged(|staged| match staged {
@@ -908,7 +927,11 @@ impl Scanout for GopScanout {
         let _ = (layers, physical);
         #[cfg(feature = "nvk")]
         {
-            let start = self.gpu.is_none();
+            // A layered offer can create the read state without starting a
+            // read; the next offer, now eligible, must start one at once
+            // rather than wait for the probe timer. Only an offer with no
+            // read pending starts, so repeated offers keep the timer.
+            let start = self.gpu.as_ref().is_none_or(|gpu| gpu.pending().is_none());
             let screen = [self.mode.width, self.mode.height];
             if let Err(reason) = crate::engine::gpu::display::compose_framebuffer(
                 &mut self.gpu,
@@ -981,6 +1004,7 @@ impl Scanout for GopScanout {
         static SEEN: AtomicU64 = AtomicU64::new(0);
         let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
         let log = n <= 40 || n % 600 == 0;
+        let trace = self.trace;
         match gpu.completed() {
             Some(true) => {
                 let Some(read) = gpu.take() else {
@@ -1021,7 +1045,7 @@ impl Scanout for GopScanout {
                                     "the read-back holds fewer rows than the screen"
                                 ));
                             };
-                            if n <= 8 && y < 2 {
+                            if trace && n <= 8 && y < 2 {
                                 for x in 0..4 {
                                     let at = x * texel;
                                     let raw = &source[at..at + texel];
@@ -1061,11 +1085,19 @@ impl Scanout for GopScanout {
                     };
                     gpu.release(read);
                     decoded?;
-                    crate::output::arguments(format_args!(
-                        "SCANOUT gpu read n={n} serial={serial} surface={surface} texture={texture} \
-                         bpr={bpr} height={rows} sampled={sampled} nonblack={nonblack} \
-                         first={first:?} probe=true\n"
-                    ));
+                    if trace {
+                        crate::output::arguments(format_args!(
+                            "SCANOUT gpu read n={n} serial={serial} surface={surface} \
+                             texture={texture} bpr={bpr} height={rows} sampled={sampled} \
+                             nonblack={nonblack} first={first:?} probe=true\n"
+                        ));
+                    } else {
+                        crate::output::arguments(format_args!(
+                            "SCANOUT gpu read n={n} serial={serial} surface={surface} \
+                             texture={texture} bpr={bpr} height={rows} sampled={sampled} \
+                             nonblack={nonblack} probe=true\n"
+                        ));
+                    }
                     return Ok(());
                 }
                 // A later composition may have stopped offering this
@@ -1175,11 +1207,19 @@ impl Scanout for GopScanout {
                 // rebuilding the desktop from the guest's older planes.
                 self.read_back = true;
                 if log {
-                    crate::output::arguments(format_args!(
-                        "SCANOUT gpu read n={n} serial={serial} surface={surface} texture={texture} \
-                         bpr={bpr} height={rows} sampled={sampled} nonblack={nonblack} \
-                         first={first:?}\n"
-                    ));
+                    if trace {
+                        crate::output::arguments(format_args!(
+                            "SCANOUT gpu read n={n} serial={serial} surface={surface} \
+                             texture={texture} bpr={bpr} height={rows} sampled={sampled} \
+                             nonblack={nonblack} first={first:?}\n"
+                        ));
+                    } else {
+                        crate::output::arguments(format_args!(
+                            "SCANOUT gpu read n={n} serial={serial} surface={surface} \
+                             texture={texture} bpr={bpr} height={rows} sampled={sampled} \
+                             nonblack={nonblack}\n"
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -1230,12 +1270,13 @@ impl Scanout for GopScanout {
         static SEEN: AtomicU64 = AtomicU64::new(0);
         let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
         let log = n <= 3 || n % 600 == 0;
+        let trace = self.trace;
         let mut sampled = 0u64;
         let mut nonblack = 0u64;
         let mut first = None;
         let mut wrapped = |y: usize, row: &mut [u8]| {
             fill(y, row)?;
-            if log && y < 2 {
+            if log && trace && y < 2 {
                 for (x, pixel) in row.chunks_exact(4).take(4).enumerate() {
                     crate::output::arguments(format_args!(
                         "SCANOUT PIXEL n={n} x={x} y={y} bgra={pixel:?}\n"
@@ -1312,11 +1353,22 @@ impl Scanout for GopScanout {
             None => Ok(false),
         });
         if log {
-            crate::output::arguments(format_args!(
-                "SCANOUT present n={n} sampled={sampled} nonblack={nonblack} first={first:?} \
-                 kept_sampled={kept_sampled} kept_nonblack={kept_nonblack} kept_first={kept_first:?} \
-                 width={width} height={height}\n"
-            ));
+            if trace {
+                crate::output::arguments(format_args!(
+                    "SCANOUT present n={n} sampled={sampled} nonblack={nonblack} \
+                     first={first:?} kept_sampled={kept_sampled} \
+                     kept_nonblack={kept_nonblack} kept_first={kept_first:?} \
+                     width={width} height={height}\n"
+                ));
+            } else {
+                // Aggregate counts only: an exact pixel needs an explicit
+                // diagnostic opt-in (`--display-trace`).
+                crate::output::arguments(format_args!(
+                    "SCANOUT present n={n} sampled={sampled} nonblack={nonblack} \
+                     kept_sampled={kept_sampled} kept_nonblack={kept_nonblack} \
+                     width={width} height={height}\n"
+                ));
+            }
         }
         result
     }

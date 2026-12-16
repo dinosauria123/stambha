@@ -2370,26 +2370,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 core::mem::take(&mut flight.named),
             ));
         }
-        for (semaphore, value) in refused_signals {
-            // A destroyed event's semaphore has no promise and may already
-            // have been handed to a new event; do not signal that.
-            if !self
-                .queue
-                .promised
-                .iter()
-                .any(|&(promised, _)| promised == semaphore)
-            {
-                continue;
-            }
-            self.backend
-                .signal_semaphore(semaphore, value)
-                .inspect_err(|error| self.lost |= lost(error))?;
-        }
-        for (semaphore, value) in reached_events {
-            self.note_reached_event(semaphore, value);
-        }
         // A submission the driver refused still signaled, after its waits
         // and what of it ran: its command buffer fails, the device goes on.
+        // Recorded before the signals below, whose non-loss failure would
+        // otherwise return early and let a later poll retire the flight as
+        // if it had run, publishing its encode.
         for (key, serial, named) in done {
             let mut refusal = None;
             let mut records = 0;
@@ -2412,6 +2397,24 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 }
                 self.queue.refused.push((key, serial, error, records));
             }
+        }
+        for (semaphore, value) in refused_signals {
+            // A destroyed event's semaphore has no promise and may already
+            // have been handed to a new event; do not signal that.
+            if !self
+                .queue
+                .promised
+                .iter()
+                .any(|&(promised, _)| promised == semaphore)
+            {
+                continue;
+            }
+            self.backend
+                .signal_semaphore(semaphore, value)
+                .inspect_err(|error| self.lost |= lost(error))?;
+        }
+        for (semaphore, value) in reached_events {
+            self.note_reached_event(semaphore, value);
         }
         // Everything through the first command buffer whose submitted work
         // still runs; held segments run nothing yet. So `completed` may pass
@@ -2639,6 +2642,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // keeps its runs queued (and out of reuse below) without blocking
         // unrelated retirement; the error surfaces at the end.
         let nulls = self.flush_pending_nulls();
+        // A lost device destroys nothing: its deferred objects, their
+        // slots and the queued nulls stay for lost-device cleanup, and the
+        // loss is reported even over an earlier, ordinary retirement
+        // error. `poll` records it once this returns.
+        if matches!(nulls, Err(Error::DeviceLost)) {
+            return Err(Error::DeviceLost);
+        }
         // Each release waits only for the command buffers that may read it
         // (`pins`), and whole memory for any that went to the GPU before it
         // too: another connection's held work does not keep it.

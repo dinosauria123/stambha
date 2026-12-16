@@ -103,6 +103,9 @@ static CONVERSION_LOCK: Spin = Spin::new();
 /// conversions it ran (zero when the encode was skipped). Which copy the
 /// display takes is device state published at commit, not this recorder's.
 pub fn note_encode(surface: u32, _copy: u64, stores: bool, conversions: u32) {
+    // The record and the zero count are one update: a snapshot reads them
+    // together, and the zero count drains with them.
+    let _held = CONVERSION_LOCK.lock();
     ENC_SURFACE.store(u64::from(surface), Ordering::Relaxed);
     ENC_STORES.store(u64::from(stores), Ordering::Relaxed);
     ENC_CONVERSIONS.store(u64::from(conversions), Ordering::Relaxed);
@@ -118,6 +121,7 @@ static BUF_BYTES: AtomicU64 = AtomicU64::new(0);
 /// imported memory (which the display scans) or an allocation of the
 /// device's own (which the display never sees).
 pub fn note_buffer(imported: bool, bytes: u64) {
+    let _held = CONVERSION_LOCK.lock();
     BUF_IMPORTED.store(u64::from(imported), Ordering::Relaxed);
     BUF_BYTES.store(bytes, Ordering::Relaxed);
 }
@@ -157,6 +161,9 @@ pub fn note_extended(
     copy: bool,
     encoding: u32,
 ) {
+    // One pass's record, stored as a unit: the reporter never pairs one
+    // pass's surface with another's addresses or rows.
+    let _held = CONVERSION_LOCK.lock();
     LAST_SURFACE.store(u64::from(surface), Ordering::Relaxed);
     LAST_COLOR.store(color, Ordering::Relaxed);
     LAST_ALPHA.store(alpha, Ordering::Relaxed);
@@ -178,6 +185,9 @@ pub fn note_extended(
 /// `GPU EXTENDED`'s line since the last call, or the empty string while
 /// nothing converted.
 pub fn take_extended_line() -> alloc::string::String {
+    // Every counter and every metadata record is read under one lock, so
+    // the line pairs one pass's surface with its own addresses, rows and
+    // encode, never with another pass's.
     let (
         decoded,
         direct,
@@ -188,6 +198,17 @@ pub fn take_extended_line() -> alloc::string::String {
         copied_texels,
         stamped_texels,
         encode_zero,
+        rows,
+        flags,
+        surface,
+        color,
+        alpha,
+        encoding,
+        encode_surface,
+        encode_stores,
+        encode_conversions,
+        buffer_imported,
+        buffer_bytes,
     ) = {
         let _held = CONVERSION_LOCK.lock();
         (
@@ -200,6 +221,17 @@ pub fn take_extended_line() -> alloc::string::String {
             CONVERSION_TEXELS[2].swap(0, Ordering::Relaxed),
             CONVERSION_TEXELS[3].swap(0, Ordering::Relaxed),
             ENC_ZERO.swap(0, Ordering::Relaxed),
+            LAST_ROWS.load(Ordering::Relaxed),
+            LAST_FLAGS.load(Ordering::Relaxed),
+            LAST_SURFACE.load(Ordering::Relaxed),
+            LAST_COLOR.load(Ordering::Relaxed),
+            LAST_ALPHA.load(Ordering::Relaxed),
+            LAST_ENCODING.load(Ordering::Relaxed),
+            ENC_SURFACE.load(Ordering::Relaxed),
+            ENC_STORES.load(Ordering::Relaxed),
+            ENC_CONVERSIONS.load(Ordering::Relaxed),
+            BUF_IMPORTED.load(Ordering::Relaxed),
+            BUF_BYTES.load(Ordering::Relaxed),
         )
     };
     if decoded | direct | copied | stamped | encode_zero == 0
@@ -207,18 +239,13 @@ pub fn take_extended_line() -> alloc::string::String {
     {
         return alloc::string::String::new();
     }
-    let rows = LAST_ROWS.load(Ordering::Relaxed);
-    let flags = LAST_FLAGS.load(Ordering::Relaxed);
     alloc::format!(
         "decoded={decoded}/{decoded_texels} direct={direct}/{direct_texels} \
          copied={copied}/{copied_texels} stamped={stamped}/{stamped_texels} \
-         surface={} color={:#x} alpha={:#x} color_bpr={} alpha_bpr={} \
+         surface={surface} color={color:#x} alpha={alpha:#x} color_bpr={} alpha_bpr={} \
          loads={} stores={} settled={} current={} copy={} encoding={} \
-         encode_surface={} encode_stores={} encode_conversions={} encode_zero={} \
-         last_buffer_imported={} last_buffer_bytes={}",
-        LAST_SURFACE.load(Ordering::Relaxed),
-        LAST_COLOR.load(Ordering::Relaxed),
-        LAST_ALPHA.load(Ordering::Relaxed),
+         encode_surface={encode_surface} encode_stores={} encode_conversions={} \
+         encode_zero={encode_zero} last_buffer_imported={} last_buffer_bytes={}",
         rows as u32,
         (rows >> 32) as u32,
         flags & 1 != 0,
@@ -226,13 +253,11 @@ pub fn take_extended_line() -> alloc::string::String {
         flags & 4 != 0,
         flags & 8 != 0,
         flags & 16 != 0,
-        LAST_ENCODING.load(Ordering::Relaxed) as u32,
-        ENC_SURFACE.load(Ordering::Relaxed),
-        ENC_STORES.load(Ordering::Relaxed) != 0,
-        ENC_CONVERSIONS.load(Ordering::Relaxed),
-        encode_zero,
-        BUF_IMPORTED.load(Ordering::Relaxed) != 0,
-        BUF_BYTES.load(Ordering::Relaxed),
+        encoding as u32,
+        encode_stores != 0,
+        encode_conversions,
+        buffer_imported != 0,
+        buffer_bytes,
     )
 }
 
