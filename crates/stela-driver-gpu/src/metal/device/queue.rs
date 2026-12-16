@@ -2640,8 +2640,15 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // their views or frees their slots for reuse: recorded work that
         // may still read them has finished retiring above. A failed null
         // keeps its runs queued (and out of reuse below) without blocking
-        // unrelated retirement; the error surfaces at the end.
-        let nulls = self.flush_pending_nulls();
+        // unrelated retirement; the error surfaces at the end. A loss an
+        // earlier step (a query result's read) recorded stops the flush
+        // entirely: a lost device takes no descriptor write, and the runs,
+        // their views and samplers stay queued for lost-device cleanup.
+        let nulls = if matches!(&outcome, Err(Error::DeviceLost)) {
+            Err(Error::DeviceLost)
+        } else {
+            self.flush_pending_nulls()
+        };
         // A lost device destroys nothing: its deferred objects, their
         // slots and the queued nulls stay for lost-device cleanup, and the
         // loss is reported even over an earlier, ordinary retirement

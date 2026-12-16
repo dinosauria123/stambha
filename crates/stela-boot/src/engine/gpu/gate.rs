@@ -113,10 +113,36 @@ pub(super) fn relax() {
     hint::spin_loop();
 }
 
+/// Whether this processor's MONITOR reliably wakes MWAIT, the same policy
+/// the doorbell tier uses (`stela_boot_core::doorbell::hint`): Goldmont and
+/// Lunar Lake miss stores to the armed line, so their waits end only on an
+/// interrupt and must keep the spin loop.
+fn monitor_parks() -> bool {
+    let identity = core::arch::x86_64::__cpuid(0);
+    let max_leaf = identity.eax;
+    let leaf5 = if max_leaf >= 5 {
+        core::arch::x86_64::__cpuid(5)
+    } else {
+        identity
+    };
+    let leaf1 = core::arch::x86_64::__cpuid(1);
+    stela_boot_core::doorbell::hint(stela_boot_core::doorbell::Cpuid {
+        max_leaf,
+        // "GenuineIntel".
+        intel: (identity.ebx, identity.edx, identity.ecx)
+            == (0x756e_6547, 0x4965_6e69, 0x6c65_746e),
+        leaf1_eax: leaf1.eax,
+        leaf1_ecx: leaf1.ecx,
+        leaf5_ecx: leaf5.ecx,
+        leaf5_edx: leaf5.edx,
+    })
+    .is_some()
+}
+
 /// Parks a processor waiting for the compile lock on its word: MONITOR the
 /// word and MWAIT until the holder stores to it or an interrupt comes. The
 /// boot processor keeps spinning, since its guest's Linux work runs nowhere
-/// else. Only set where MONITOR/MWAIT is present.
+/// else. Only set where MONITOR/MWAIT is present and wakes reliably.
 fn park_on_lock(word: *const core::sync::atomic::AtomicBool) {
     if host::processor() == BOOT_CPU.load(Ordering::Relaxed) {
         return;
@@ -1829,8 +1855,8 @@ fn open_gpu(gpu: &Installed, index: usize, bound: &Bound) -> Result<Arc<Shared>,
                 service.set_job_slicer(slice::start);
                 stela_boot_core::heap::set_allocation_hook(slice::allocation_point);
                 // A processor waiting for the compile lock parks on its
-                // word where the CPU offers MONITOR/MWAIT.
-                if core::arch::x86_64::__cpuid(1).ecx & (1 << 3) != 0 {
+                // word where MONITOR/MWAIT is present and wakes reliably.
+                if monitor_parks() {
                     compiler::set_park(park_on_lock);
                 }
                 core::mem::forget(compiling);

@@ -5533,9 +5533,15 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
         return;
     };
     // A DCP mode set or power-on asked for the panel's backlight back; the
-    // request is applied here, where the GPU service's turn is held.
+    // request is applied here, where the GPU service's turn is held. A
+    // resumable job slice must not wait for the posted call while holding
+    // the turn: its suspension leaves no other pump to serve the call, so
+    // the request stays pending for the run loop's next pump, which waits
+    // without suspending.
     #[cfg(feature = "nvk")]
-    display::apply_relight();
+    if !slice::can_end() {
+        display::apply_relight();
+    }
     let entered = host::rdtsc();
     let budget = gpu.tsc_after(if boot { PUMP_NS } else { WAITING_PUMP_NS });
     let mut steps = 0u32;

@@ -325,8 +325,24 @@ int stela_libc_code_release(void *address, size_t size)
 
 int stela_libc_code_protect(void *address, size_t size, int executable, int writable)
 {
+	/* LLVM protects a section of an allocation, not its page-aligned
+	 * whole: mprotect accepts only page-aligned ranges. */
+	const uintptr_t page = 4096;
+	uintptr_t base = (uintptr_t)address;
+	uintptr_t last;
+	uintptr_t start;
+	uintptr_t end;
 	long protection = PROT_READ | (writable ? PROT_WRITE : 0) | (executable ? PROT_EXEC : 0);
-	return (int)linux_call(LINUX_MPROTECT, (long)address, (long)size, protection, 0, 0, 0);
+	if (size > UINTPTR_MAX - base)
+		return -EINVAL;
+	last = base + size;
+	if (last > UINTPTR_MAX - (page - 1))
+		return -EINVAL;
+	start = base & ~(page - 1);
+	end = (last + page - 1) & ~(page - 1);
+	if (end < start)
+		return -EINVAL;
+	return (int)linux_call(LINUX_MPROTECT, (long)start, (long)(end - start), protection, 0, 0, 0);
 }
 
 /* Linux's munmap of any run: a mapping's record goes once nothing of it is

@@ -24,6 +24,7 @@ use super::store_file::{Direct, Held, Queued, Staged};
 use super::translations;
 use crate::{firmware, handoff::Region, output, paging::PAGE};
 use alloc::{format, string::String, vec, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 use stela_drivers::gpu::metal::native::pipeline_store::{
     self, Key, MAX_BYTES,
     kinds::{GROUP, NIR},
@@ -33,7 +34,7 @@ use stela_formats::payload::pieces::Extent;
 use uefi::{
     boot,
     proto::media::{
-        file::{File as _, FileInfo, FileMode},
+        file::{File as _, FileAttribute, FileInfo, FileMode},
         fs::SimpleFileSystem,
     },
 };
@@ -43,6 +44,10 @@ use uefi::{
 pub const FILE: &str = "pipelines";
 /// The file's 8.3 name in the store's directory.
 const NAME: &str = "pipeline.bin";
+/// Whether the pipeline file's FAT directory entry allows writing: a
+/// read-only file must not be written through raw block I/O, however the
+/// pack file's own budget or attributes stand.
+static WRITABLE: AtomicBool = AtomicBool::new(false);
 /// The placement record at the start of the handoff file: magic and the
 /// file's size; the commit's slot ([`SLOT_BYTES`], zeros for none) and the
 /// device's store follow.
@@ -89,7 +94,16 @@ pub fn read() -> Option<Region> {
             ));
             return None;
         };
-        let size = file.get_boxed_info::<FileInfo>().ok()?.file_size();
+        // The file's own FAT write permission, which its read open does not
+        // prove: the raw-block pipeline writer below must not rewrite a file
+        // the volume marks read-only, even when the pack's write was given
+        // up for its RAM budget alone.
+        let info = file.get_boxed_info::<FileInfo>().ok()?;
+        WRITABLE.store(
+            !info.attribute().contains(FileAttribute::READ_ONLY),
+            Ordering::Release,
+        );
+        let size = info.file_size();
         let mut slots = vec![0; DATA_START as usize];
         let found =
             if size >= DATA_START && translations::read_exact(&mut file, &mut slots).is_some() {
@@ -226,6 +240,13 @@ pub fn install(contents: &'static [u8]) {
 /// while its drivers may still be called directly: the writes while the
 /// guest runs only queue.
 pub fn prepare() {
+    if !WRITABLE.load(Ordering::Acquire) {
+        output::arguments(format_args!(
+            "PIPELINES not written: {NAME} is read-only or absent; compiled pipelines compile \
+             every boot\n"
+        ));
+        return;
+    }
     let extents = translations::with_store_file(NAME, |_, extents| extents.to_vec());
     writer(|writer| match extents {
         Ok(extents) => writer.extents = Some(extents),

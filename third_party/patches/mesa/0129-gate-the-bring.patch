@@ -586,3 +586,23 @@ diff --git a/src/compiler/nir/nir_opt_cse.c b/src/compiler/nir/nir_opt_cse.c
           if (nir_instr_set_add_or_rewrite(&instr_set, instr, dominates)) {
              progress = true;
              nir_instr_remove(instr);
+diff --git a/src/compiler/nir/nir_opt_gcm.c b/src/compiler/nir/nir_opt_gcm.c
+--- a/src/compiler/nir/nir_opt_gcm.c
++++ b/src/compiler/nir/nir_opt_gcm.c
+@@ -336,6 +336,15 @@
+          case nir_instr_type_tex: {
+             nir_tex_instr *tex = nir_instr_as_tex(instr);
+             if (nir_tex_instr_has_implicit_derivative(tex))
+                instr->pass_flags = GCM_INSTR_SCHEDULE_EARLIER_ONLY;
++            /* Stela (Haswell experiment): a texel fetch may read an image
++             * that the same loop writes (a read-write texture's sampled
++             * view). Neither moving the fetch out of the loop nor merging
++             * it with an earlier fetch across that write is valid, so pin
++             * it: a pinned instruction keeps its block, and the GVN loop
++             * below skips it.
++             */
++            if (tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms)
++               instr->pass_flags = GCM_INSTR_PINNED;
+ 
+             for (unsigned i = 0; i < tex->num_srcs; i++) {
+                nir_tex_src *src = &tex->src[i];

@@ -3692,11 +3692,17 @@ impl Backend for NativeBackend {
         // Without update-after-bind the heap set must not be rewritten
         // while a submission that reads it is pending: wait for the
         // submissions in flight (already-complete ones cost one poll).
-        // Completion unproven within the bound fails the write instead
-        // of updating the pending set. A failed readiness check (a lost
-        // device) propagates rather than reading as a ready heap.
-        if !self.heap_updates_after_bind() && !self.reach_submitted(0)? {
-            self.wait_submitted(IDLE_WAIT_NS)?;
+        // Completion unproven within the bound fails the write as
+        // unsupported instead of updating the pending set: a busy queue is
+        // not a lost device, and only the readiness check's own driver
+        // error (a real `VK_ERROR_DEVICE_LOST`) propagates as loss.
+        if !self.heap_updates_after_bind()
+            && !self.reach_submitted(0)?
+            && !self.reach_submitted(IDLE_WAIT_NS)?
+        {
+            return Err(Error::Unsupported(
+                "descriptor writes while submitted work still reads the heap",
+            ));
         }
         objects::descriptor_write(self.heap.set, index, descriptor, |write| {
             // SAFETY: either the heap is update-after-bind and

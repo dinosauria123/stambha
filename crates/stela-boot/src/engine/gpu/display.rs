@@ -89,6 +89,10 @@ pub(in crate::engine) struct GpuScanout {
     /// up after this many probes and reissued, instead of blocking every
     /// later working-image read for the rest of the boot.
     pending_age: u32,
+    /// A newly eligible offer arrived while the pending slot was occupied:
+    /// start its read as soon as the slot frees, rather than wait for the
+    /// probe timer. Cleared when a later offer supersedes it.
+    start_wanted: bool,
 }
 
 /// A display read whose command buffer's completion makes its rows readable:
@@ -147,9 +151,32 @@ impl GpuScanout {
         })
     }
 
-    /// Takes the completed read for the CPU to decode.
+    /// Takes the completed read for the CPU to decode. The slot is free
+    /// again: a start the pending read held back begins now.
     pub(in crate::engine) fn take(&mut self) -> Option<DisplayRead> {
-        self.pending.take()
+        let read = self.pending.take();
+        if read.is_some() {
+            self.consume_start();
+        }
+        read
+    }
+
+    /// Starts the eligible offer that waited for the pending slot, once.
+    fn consume_start(&mut self) {
+        if !self.start_wanted || self.pending.is_some() {
+            return;
+        }
+        // One request is consumed by one attempt: a start it cannot make
+        // (no surface, or a device that just went) leaves the probe timer
+        // to the next read, so a stale request cannot bypass that pacing.
+        self.start_wanted = false;
+        let _ = self.start_probe(true);
+    }
+
+    /// Drops a start the pending read held back: its offer is gone or the
+    /// device that made the read was lost.
+    pub(in crate::engine) fn cancel_start(&mut self) {
+        self.start_wanted = false;
     }
 
     /// Whether the pending read, if any, presents its rows when it completes.
@@ -215,6 +242,7 @@ impl GpuScanout {
         self.surfaces.clear();
         self.simple_offer = false;
         self.simple_premultiplied = false;
+        self.start_wanted = false;
         let key = (self.surfaces.clone(), self.simple_offer);
         if self.offer_key != key {
             self.offer_key = key;
@@ -479,6 +507,7 @@ pub(in crate::engine) fn compose_framebuffer(
             stalled: (0, 0),
             start_after: 0,
             pending_age: 0,
+            start_wanted: false,
         });
     }
     let gpu = state.as_mut().ok_or("the read buffer is not shared")?;
@@ -503,12 +532,22 @@ pub(in crate::engine) fn compose_framebuffer(
     // Only the transition into an offer a presenting read can use starts
     // at once; later offers of the same eligibility leave the interval to
     // the probe timer, so a fast swap stream does not submit one
-    // full-image copy per offer.
-    let eligible = present && gpu.simple_offer && !was_simple;
-    match start {
-        true if eligible => gpu.start_probe(present),
-        _ => Ok(()),
+    // full-image copy per offer. A transition while the pending slot is
+    // occupied keeps one start request for when it frees.
+    let eligible = present && gpu.simple_offer;
+    if !eligible {
+        gpu.start_wanted = false;
+    } else if !was_simple {
+        if start {
+            // One attempt now; a start it cannot make (paced or refused) is
+            // the probe timer's to retry, so no stale request outlives it.
+            gpu.start_wanted = false;
+            gpu.start_probe(present)?;
+        } else {
+            gpu.start_wanted = true;
+        }
     }
+    Ok(())
 }
 
 /// A GPU's primary node, the DRM master.
@@ -1232,6 +1271,10 @@ pub(crate) fn relight_panel(cancels: u64, request: u64) {
                 undo_relight_power_on(cancels);
                 return;
             }
+            // This wake powered the panel on: a canceled predecessor's
+            // power-on no longer needs undoing, even if restoring the level
+            // below fails.
+            RELIGHT_UNDO.store(false, Ordering::Release);
             // Read the selection as late as possible: a brightness key that
             // succeeded during the power-on must keep its newer level
             // instead of the one this relight started with.
@@ -1290,16 +1333,30 @@ pub(crate) fn relight_panel(cancels: u64, request: u64) {
 
 /// Undoes this restore's power-on after a display-off canceled it, unless a
 /// newer wake is already pending: that wake wants the panel lit, and its
-/// pump runs after this restore returns, so it must not be left dark.
+/// pump runs after this restore returns, so it must not be left dark. The
+/// obligation to undo this power-on is kept, though, until that newer wake
+/// actually applies: if it is canceled first, the pump performs the
+/// compensation ([`RELIGHT_UNDO`]).
 fn undo_relight_power_on(generation: u64) {
     let current = RELIGHT.load(Ordering::Acquire);
     if current & RELIGHT_PENDING != 0 && current & !RELIGHT_PENDING != generation {
+        RELIGHT_UNDO.store(true, Ordering::Release);
+        // A pump is needed to compensate if that wake never applies; the
+        // obligation alone keeps the environment ready, and this wake makes
+        // sure one runs rather than waiting for unrelated GPU work.
+        if let Some(gpu) = super::installed() {
+            use stela_drivers::platform::work::service::Idle;
+            let _ = gpu.events.notify();
+        }
         return;
     }
     if let Err(error) = client::backlight_power(false) {
         output::arguments(format_args!(
             "GPU panel backlight: power off refused ({error})\n"
         ));
+    } else {
+        // The panel is off: any earlier canceled power-on is undone too.
+        RELIGHT_UNDO.store(false, Ordering::Release);
     }
 }
 
@@ -1339,6 +1396,12 @@ fn relight_retry(generation: u64, request: u64) {
 static RELIGHT: AtomicU64 = AtomicU64::new(0);
 const RELIGHT_PENDING: u64 = 1;
 const RELIGHT_GENERATION: u64 = 2;
+
+/// A canceled relight's power-on that a newer, still-pending wake superseded:
+/// the panel is lit, but that wake may itself be canceled before it applies.
+/// The pump then powers the panel off ([`apply_relight`]); a wake that
+/// applies retires the obligation without turning the panel off.
+static RELIGHT_UNDO: AtomicBool = AtomicBool::new(false);
 
 /// The identity of the newest relight request: routing a fresh wake must
 /// clear an older failure's retry delay, and publish the deadline with the
@@ -1421,6 +1484,14 @@ pub(crate) fn cancel_relight() {
             Err(observed) => current = observed,
         }
     }
+    // A power-on a canceled predecessor left lit for this wake must still be
+    // undone now that this wake will not apply: wake a pump for it.
+    if RELIGHT_UNDO.load(Ordering::Acquire)
+        && let Some(gpu) = super::installed()
+    {
+        use stela_drivers::platform::work::service::Idle;
+        let _ = gpu.events.notify();
+    }
 }
 
 /// Apply a requested backlight re-apply on the GPU pump.
@@ -1435,6 +1506,15 @@ pub(crate) fn apply_relight() {
     let mut current = RELIGHT.load(Ordering::Acquire);
     loop {
         if current & RELIGHT_PENDING == 0 {
+            // A canceled predecessor's power-on awaited a wake that was
+            // itself canceled: compensate now, before no pump runs again.
+            if RELIGHT_UNDO.swap(false, Ordering::AcqRel)
+                && let Err(error) = client::backlight_power(false)
+            {
+                output::arguments(format_args!(
+                    "GPU panel backlight: compensation power off refused ({error})\n"
+                ));
+            }
             return;
         }
         let generation = current & !RELIGHT_PENDING;
@@ -1456,15 +1536,19 @@ pub(crate) fn apply_relight() {
 
 /// Whether a backlight re-apply waits for the pump ([`request_relight`]).
 /// The request alone keeps the environment ready, so one posted while a
-/// pump was inside its event consumption is still applied.
+/// pump was inside its event consumption is still applied. A pending
+/// compensation for a canceled relight ([`RELIGHT_UNDO`]) keeps it ready too.
 pub(crate) fn relight_pending() -> bool {
-    RELIGHT.load(Ordering::Acquire) & RELIGHT_PENDING != 0 && relight_delay().is_none()
+    let pending = RELIGHT.load(Ordering::Acquire) & RELIGHT_PENDING != 0;
+    let undo = RELIGHT_UNDO.load(Ordering::Acquire);
+    (pending || undo) && relight_delay().is_none()
 }
 
 /// The retry deadline to wake the pump for, while a relight stays pending
-/// on a temporary failure's bounded delay.
+/// on a temporary failure's bounded delay, or a compensation waits on one.
 pub(crate) fn relight_wake_at() -> Option<u64> {
-    ((RELIGHT.load(Ordering::Acquire) & RELIGHT_PENDING) != 0)
+    let pending = RELIGHT.load(Ordering::Acquire) & RELIGHT_PENDING != 0;
+    (pending || RELIGHT_UNDO.load(Ordering::Acquire))
         .then(relight_delay)
         .flatten()
 }

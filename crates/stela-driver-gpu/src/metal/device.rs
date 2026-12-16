@@ -670,7 +670,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         let mut kept = VecDeque::new();
         let mut outcome = Ok(());
-        for (release, array, first, length) in core::mem::take(&mut self.pending_nulls) {
+        let mut queued = core::mem::take(&mut self.pending_nulls);
+        while let Some((release, array, first, length)) = queued.pop_front() {
             // Only this run's own readers keep it queued; one failed run
             // must not hold back another array's ready runs. The first
             // error is still reported at the end.
@@ -680,12 +681,26 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             }
             let mut failed = false;
             for index in first..first.saturating_add(length) {
-                if let Err(error) = self.null_descriptor(array, index) {
-                    if outcome.is_ok() {
-                        outcome = Err(error);
+                match self.null_descriptor(array, index) {
+                    Ok(()) => {}
+                    // A lost device writes nothing more: keep this run and
+                    // every run after it queued for lost-device cleanup, and
+                    // report the loss before destroying any sampler those
+                    // runs still hold. An earlier ordinary error no longer
+                    // wins: loss supersedes it.
+                    Err(Error::DeviceLost) => {
+                        kept.push_back((release, array, first, length));
+                        kept.append(&mut queued);
+                        self.pending_nulls = kept;
+                        return Err(Error::DeviceLost);
                     }
-                    failed = true;
-                    break;
+                    Err(error) => {
+                        if outcome.is_ok() {
+                            outcome = Err(error);
+                        }
+                        failed = true;
+                        break;
+                    }
                 }
             }
             if failed {

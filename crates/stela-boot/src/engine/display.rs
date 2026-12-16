@@ -1330,6 +1330,7 @@ impl Scanout for GopScanout {
                         "SCANOUT gpu read n={n} serial={serial} device lost\n"
                     ));
                 }
+                gpu.cancel_start();
                 if let Some(read) = gpu.take() {
                     gpu.release(read);
                 }
