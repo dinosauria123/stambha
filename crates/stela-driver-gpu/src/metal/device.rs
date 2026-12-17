@@ -33,6 +33,7 @@ struct CompletionMarker {
 /// The marker's memory: host-coherent, preferably cached, as the host polls
 /// it and the GPU writes one word a submission.
 const MARKER_MEMORY: MemoryRequest = MemoryRequest {
+    device_address: false,
     required: MemoryProperties::HOST_VISIBLE.union(MemoryProperties::HOST_COHERENT),
     preferred: MemoryProperties::HOST_CACHED,
     mapped: true,

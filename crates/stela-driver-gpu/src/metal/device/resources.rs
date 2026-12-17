@@ -885,6 +885,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             flags: BufferCreate::EMPTY,
         };
         let request = MemoryRequest {
+            device_address: blocks,
             required: MemoryProperties::HOST_VISIBLE | MemoryProperties::HOST_COHERENT,
             preferred: MemoryProperties::HOST_CACHED,
             mapped: true,
@@ -1864,6 +1865,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             linear: None,
         };
         let request = MemoryRequest {
+            device_address: false,
             required: MemoryProperties::DEVICE_LOCAL,
             preferred: MemoryProperties::EMPTY,
             mapped: false,

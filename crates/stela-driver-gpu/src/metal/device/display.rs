@@ -181,6 +181,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             flags: BufferCreate::EMPTY,
         };
         let request = MemoryRequest {
+            device_address: true,
             required: MemoryProperties::DEVICE_LOCAL,
             preferred: MemoryProperties::EMPTY,
             mapped: false,

@@ -56,16 +56,19 @@ pub fn memory(options: ResourceOptions) -> Result<MemoryRequest> {
     };
     match options.storage_mode {
         StorageMode::Shared => Ok(MemoryRequest {
+            device_address: false,
             required: M::HOST_VISIBLE | M::HOST_COHERENT,
             preferred,
             mapped: true,
         }),
         StorageMode::Managed => Ok(MemoryRequest {
+            device_address: false,
             required: M::HOST_VISIBLE,
             preferred,
             mapped: true,
         }),
         StorageMode::Private => Ok(MemoryRequest {
+            device_address: false,
             required: M::DEVICE_LOCAL,
             preferred: M::EMPTY,
             mapped: false,
@@ -92,14 +95,14 @@ pub fn buffer(
         length <= capabilities.limits.max_buffer_length,
         "buffer length",
     )?;
-    Ok(BufferPlan {
-        info: BufferInfo {
-            size: length,
-            usage: BUFFER_USAGE,
-            flags: BufferCreate::EMPTY,
-        },
-        memory: memory(options)?,
-    })
+    let info = BufferInfo {
+        size: length,
+        usage: BUFFER_USAGE,
+        flags: BufferCreate::EMPTY,
+    };
+    let mut memory = memory(options)?;
+    memory.device_address = info.usage.contains(BufferUsage::SHADER_DEVICE_ADDRESS);
+    Ok(BufferPlan { info, memory })
 }
 
 /// `MTLTextureDescriptor`.
@@ -353,6 +356,7 @@ pub fn texture(capabilities: &Capabilities, descriptor: &TextureDescriptor) -> R
     Ok(TexturePlan {
         image,
         memory: MemoryRequest {
+            device_address: false,
             required: M::DEVICE_LOCAL,
             preferred: M::EMPTY,
             mapped: false,

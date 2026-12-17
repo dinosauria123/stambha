@@ -474,6 +474,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             flags: BufferCreate::EMPTY,
         };
         let request = MemoryRequest {
+            device_address: true,
             required: MemoryProperties::DEVICE_LOCAL,
             preferred: MemoryProperties::EMPTY,
             mapped: false,
@@ -902,6 +903,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             linear: None,
         };
         let request = MemoryRequest {
+            device_address: false,
             required: MemoryProperties::DEVICE_LOCAL,
             preferred: MemoryProperties::EMPTY,
             mapped: false,

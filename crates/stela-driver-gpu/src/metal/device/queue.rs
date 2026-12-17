@@ -3015,6 +3015,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     flags: BufferCreate::EMPTY,
                 };
                 let request = MemoryRequest {
+                    device_address: true,
                     required: MemoryProperties::HOST_VISIBLE | MemoryProperties::HOST_COHERENT,
                     preferred: MemoryProperties::HOST_CACHED,
                     mapped: true,
@@ -3157,6 +3158,7 @@ const CHUNK_USAGE: BufferUsage = BufferUsage::SHADER_DEVICE_ADDRESS
 
 /// Upload chunks' memory.
 const CHUNK_MEMORY: MemoryRequest = MemoryRequest {
+    device_address: true,
     required: MemoryProperties::HOST_VISIBLE.union(MemoryProperties::HOST_COHERENT),
     preferred: MemoryProperties::DEVICE_LOCAL,
     mapped: true,

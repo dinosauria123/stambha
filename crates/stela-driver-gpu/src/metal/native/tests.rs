@@ -154,6 +154,7 @@ fn memory() -> crate::metal::vulkan::physical::Memory {
 #[test]
 fn memory_candidates_put_preferred_types_first() {
     let shared_cached = MemoryRequest {
+        device_address: false,
         required: M::HOST_VISIBLE | M::HOST_COHERENT,
         preferred: M::HOST_CACHED,
         mapped: true,
@@ -163,6 +164,7 @@ fn memory_candidates_put_preferred_types_first() {
         [2, 1, 3]
     );
     let write_combined = MemoryRequest {
+        device_address: false,
         preferred: M::DEVICE_LOCAL,
         ..shared_cached
     };
@@ -180,6 +182,7 @@ fn memory_candidates_put_preferred_types_first() {
 #[test]
 fn mapped_requests_need_host_visible_memory() {
     let private = MemoryRequest {
+        device_address: false,
         required: M::DEVICE_LOCAL,
         preferred: M::EMPTY,
         mapped: false,
@@ -189,6 +192,7 @@ fn mapped_requests_need_host_visible_memory() {
         [0, 3]
     );
     let mapped = MemoryRequest {
+        device_address: false,
         mapped: true,
         ..private
     };

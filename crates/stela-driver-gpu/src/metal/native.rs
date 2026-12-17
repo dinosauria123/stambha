@@ -1490,6 +1490,7 @@ impl NativeBackend {
             mappings: &mut self.mappings,
             zeroing: &mut self.zeroing,
             mapped: request.mapped,
+            device_address: request.device_address,
             dedicated: None,
         };
         let mut last = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
@@ -1544,7 +1545,7 @@ impl NativeBackend {
         let growth = self
             .memories
             .blocks
-            .growth(needs, request.mapped, &candidates);
+            .growth(needs, request.mapped, request.device_address, &candidates);
         let bytes = match &growth {
             blocks::Growth::None => return false,
             blocks::Growth::Own(_) => needs.size,
@@ -1568,11 +1569,16 @@ impl NativeBackend {
                     .map(|candidate| candidate.memory_type)
                     .collect(),
                 request.mapped,
+                request.device_address,
             ),
             blocks::Growth::Block(candidate) => {
                 if self
                     .premade
-                    .failed(&premade::block_key(candidate.memory_type, request.mapped))
+                    .failed(&premade::block_key(
+                        candidate.memory_type,
+                        request.mapped,
+                        request.device_address,
+                    ))
                 {
                     return false;
                 }
@@ -1582,6 +1588,7 @@ impl NativeBackend {
                     candidate.memory_type,
                     candidate.block_bytes,
                     request.mapped,
+                    request.device_address,
                 )
             }
         };
@@ -1659,7 +1666,13 @@ impl NativeBackend {
         }
         self.memories
             .blocks
-            .adopt_block(block.memory_type, block.mapped, block.memory, block.size);
+            .adopt_block(
+                block.memory_type,
+                block.mapped,
+                block.device_address,
+                block.memory,
+                block.size,
+            );
     }
 
     /// The memory types a resource of `requirements` may take for
@@ -1717,12 +1730,16 @@ impl NativeBackend {
             mappings: &mut self.mappings,
             zeroing: &mut self.zeroing,
             mapped: request.mapped,
+            device_address: request.device_address,
             dedicated,
         };
-        let resident =
-            self.memories
-                .blocks
-                .allocate(&mut source, needs, request.mapped, &candidates);
+        let resident = self.memories.blocks.allocate(
+            &mut source,
+            needs,
+            request.mapped,
+            request.device_address,
+            &candidates,
+        );
         match resident {
             Ok(Resident::Placed(place)) => {
                 let (block, _) = self
@@ -1761,6 +1778,7 @@ impl NativeBackend {
                 Ok(properties.memory_type_bits)
             })?;
         let request = MemoryRequest {
+            device_address: false,
             required: super::vulkan::MemoryProperties::EMPTY,
             preferred: super::vulkan::MemoryProperties::HOST_COHERENT,
             mapped: false,
@@ -1890,6 +1908,7 @@ impl NativeBackend {
             mappings: &mut self.mappings,
             zeroing: &mut self.zeroing,
             mapped: false,
+            device_address: false,
             dedicated: None,
         };
         match allocation {
@@ -2480,6 +2499,7 @@ impl Drop for NativeBackend {
             mappings: &mut self.mappings,
             zeroing: &mut self.zeroing,
             mapped: false,
+            device_address: false,
             dedicated: None,
         };
         self.memories.blocks.release_all(&mut source);

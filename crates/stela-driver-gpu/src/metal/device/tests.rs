@@ -1772,6 +1772,7 @@ fn generated_layouts_are_created_once_per_key() {
         },
     };
     let request = MemoryRequest {
+        device_address: false,
         required: MemoryProperties::HOST_VISIBLE,
         preferred: MemoryProperties::EMPTY,
         mapped: true,

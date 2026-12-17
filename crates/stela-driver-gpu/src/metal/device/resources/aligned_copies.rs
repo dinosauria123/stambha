@@ -224,6 +224,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .map_err(|_| Error::Invalid("bytesPerRow exceeds the row pitch range"))?;
         let info = resource::aligned_copy(&plan.image);
         let request = MemoryRequest {
+            device_address: false,
             required: MemoryProperties::DEVICE_LOCAL,
             preferred: MemoryProperties::EMPTY,
             mapped: false,
