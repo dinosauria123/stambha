@@ -1317,6 +1317,10 @@ stela_metal_deserialize(const void *data, size_t size, const struct stela_metal_
       return NULL;
    }
    shader->options = target->nir[shader->info.stage];
+   if (!shader->options->support_16bit_alu) {
+      bool rtz = nir_is_rounding_mode_rtz(shader->info.float_controls_execution_mode, 16);
+      stela_air_lower_fp16_alu(shader, rtz);
+   }
    return shader;
 }
 
