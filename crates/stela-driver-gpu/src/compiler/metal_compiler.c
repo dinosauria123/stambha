@@ -279,6 +279,11 @@ static bool
 add_output(struct reflecting *r, const struct stela_air_stage_io *io)
 {
    struct stela_metal_reflection *out = r->out;
+   /* A false function constant leaves the output out: its NIR stores
+    * nothing, and as a producer varying it would only add a hole to the
+    * linked interface and its VUE. */
+   if (io->absent)
+      return true;
    switch (io->semantic) {
    case STELA_AIR_VARYING: return add_varying(r, io);
    case STELA_AIR_RENDER_TARGET:
