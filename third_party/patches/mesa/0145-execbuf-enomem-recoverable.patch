@@ -3,12 +3,14 @@ From: dino <dino@localhost>
 Date: Tue, 22 Dec 2026 12:00:00 +0900
 Subject: [PATCH] i915: keep execbuf ENOMEM recoverable and retry the frame
 
-An execbuf that fails with ENOMEM changed nothing, so it is answered as not taken and the submission runs again, rather than losing the device.
+An execbuf that fails with ENOMEM changed nothing, so it is answered as
+not taken and the submission runs again, rather than losing the device.
+The batch dump's source group also prints all seven dwords it passes.
 
 ---
  src/intel/common/intel_gem.h            | 10 ++++----
- src/intel/vulkan/i915/anv_batch_chain.c | 51 +++++++++++++++++++++++++++++----
- 2 files changed, 61 insertions(+), 8 deletions(-)
+ src/intel/vulkan/i915/anv_batch_chain.c | 52 +++++++++++++++++++++++++------
+ 2 files changed, 55 insertions(+), 10 deletions(-)
 
 diff --git a/src/intel/common/intel_gem.h b/src/intel/common/intel_gem.h
 index 51ec8f0d42ebbf44dda16955b663e3e22650af56..c99191855a86bed8dea05b1e53224fc903c01c09 100644

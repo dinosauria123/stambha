@@ -1,20 +1,22 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: dino <dino@localhost>
-Date: Tue, 22 Dec 2026 14:00:00 +0900
+Date: Tue, 22 Dec 2026 12:00:00 +0900
 Subject: [PATCH] hasvk: read and write the block pool's growth failure atomically
 
 A growing thread sets grow_failed while allocation threads read it
 without the device mutex, which is a data race on a plain bool. Make it
-an unsigned read and written with Mesa's atomic helpers: the flag is
-one-way, so relaxed ordering is enough.
+an unsigned read and written with Mesa's atomic helpers, and end the
+waiters on a terminal failure by changing the word they wait on before
+waking them: one that read the old value could sleep after the wake,
+with nothing left to wake it.
 
 ---
- src/intel/vulkan_hasvk/anv_allocator.c | 10 +++++-----
- src/intel/vulkan_hasvk/anv_private.h |  7 +++----
- 2 files changed, 8 insertions(+), 9 deletions(-)
+ src/intel/vulkan_hasvk/anv_allocator.c | 36 +++++++++++++++------
+ src/intel/vulkan_hasvk/anv_private.h  |  7 ++--
+ 2 files changed, 30 insertions(+), 13 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_allocator.c b/src/intel/vulkan_hasvk/anv_allocator.c
-index 206f2ebd72406064292c8cd63fe5a55ad589b756..cf08c7b3d18f70c590e94ce4c5bc1399eaa3a22e 100644
+index 206f2ebd72406064292c8cd63fe5a55ad589b756..b84ef95f59ca74a07a03f9804af92b91f65e78e7 100644
 --- a/src/intel/vulkan_hasvk/anv_allocator.c
 +++ b/src/intel/vulkan_hasvk/anv_allocator.c
 @@ -380,7 +380,7 @@ anv_block_pool_init(struct anv_block_pool *pool,
@@ -35,7 +37,26 @@ index 206f2ebd72406064292c8cd63fe5a55ad589b756..cf08c7b3d18f70c590e94ce4c5bc1399
           return vk_errorf(pool->device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                            "block pool %s would exceed its address window",
                            pool->name);
-@@ -769,7 +769,7 @@ anv_block_pool_alloc_new(struct anv_block_pool *pool,
+@@ -756,6 +756,18 @@ done:
+    }
+ }
+ 
++/* Ends every waiter on `word`: its value changes before the wake, so one
++ * that read the old value cannot go to sleep after it. A pool whose growth
++ * failed for good never hands out another block, so the value it is left
++ * with does not matter.
++ */
++static void
++end_waiters(volatile uint32_t *word)
++{
++   __sync_lock_test_and_set(word, UINT32_MAX);
++   futex_wake(word, INT32_MAX);
++}
++
+ static uint32_t
+ anv_block_pool_alloc_new(struct anv_block_pool *pool,
+                          struct anv_block_state *pool_state,
+@@ -769,7 +781,7 @@ anv_block_pool_alloc_new(struct anv_block_pool *pool,
  
     while (1) {
        state.u64 = __sync_fetch_and_add(&pool_state->u64, block_size);
@@ -44,7 +65,7 @@ index 206f2ebd72406064292c8cd63fe5a55ad589b756..cf08c7b3d18f70c590e94ce4c5bc1399
           return (uint32_t)-1;
        if (state.next + block_size <= state.end) {
           return state.next;
-@@ -798,7 +798,7 @@ anv_block_pool_alloc_new(struct anv_block_pool *pool,
+@@ -798,10 +810,10 @@ anv_block_pool_alloc_new(struct anv_block_pool *pool,
           new.next = state.next + block_size;
           do {
              new.end = anv_block_pool_grow(pool, pool_state, block_size);
@@ -52,16 +73,37 @@ index 206f2ebd72406064292c8cd63fe5a55ad589b756..cf08c7b3d18f70c590e94ce4c5bc1399
 +            if (p_atomic_read(&pool->grow_failed)) {
                 /* The pool's address window is exhausted: end the
                  * allocation and let the waiters observe the failure. */
-                futex_wake(&pool_state->end, INT32_MAX);
-@@ -932,7 +932,7 @@ anv_fixed_size_state_pool_alloc_new(struct anv_fixed_size_state_pool *pool,
+-               futex_wake(&pool_state->end, INT32_MAX);
++               end_waiters(&pool_state->end);
+                return (uint32_t)-1;
+             }
+             /* A zero from a recoverable backing-allocation failure is
+@@ -927,13 +939,13 @@ anv_fixed_size_state_pool_alloc_new(struct anv_fixed_size_state_pool *pool,
+    if (state_size >= block_size) {
+       offset = anv_block_pool_alloc(block_pool, state_size, padding);
+       if ((int32_t)offset < 0)
+-         futex_wake(&pool->block.end, INT32_MAX);
++         end_waiters(&pool->block.end);
+       return offset;
     }
  
   restart:
 -   if (block_pool->grow_failed) {
+-      futex_wake(&pool->block.end, INT32_MAX);
 +   if (p_atomic_read(&block_pool->grow_failed)) {
-       futex_wake(&pool->block.end, INT32_MAX);
++      end_waiters(&pool->block.end);
        return (uint32_t)-1;
     }
+    block.u64 = __sync_fetch_and_add(&pool->block.u64, state_size);
+@@ -943,7 +955,7 @@ anv_fixed_size_state_pool_alloc_new(struct anv_fixed_size_state_pool *pool,
+    } else if (block.next == block.end) {
+       offset = anv_block_pool_alloc(block_pool, block_size, padding);
+       if ((int32_t)offset < 0) {
+-         futex_wake(&pool->block.end, INT32_MAX);
++         end_waiters(&pool->block.end);
+          return offset;
+       }
+       new.next = offset + state_size;
 diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
 index 3e21da5da02d7ea2cc0cb96860ac6e2efe105646..1ada4a9f3710dfcf460682b8ea19b9e008f2508d 100644
 --- a/src/intel/vulkan_hasvk/anv_private.h
