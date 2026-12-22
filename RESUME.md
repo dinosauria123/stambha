@@ -30,11 +30,13 @@ branches carry the changes; this only names them.
   DEVICE_ADDRESS flag, #6 address probe binding, #7 extended-range backing
   layouts, #8 device loss announced once, and the compile stack kept until
   its job is stored again.
+- #10: the Gen7 context workaround write of `CACHE_MODE_0_GEN7` clears
+  `RC_OP_FLUSH_ENABLE` in the rmw's value as well as its mask
+  (`third_party/patches/linux/0246-gen7-ctx-wa-masked.patch`), where the
+  lower half kept the bit the hardware then set.
 
 ## Open
 
-- #10: the detail at `third_party/patches/mesa/0246-gen7-ctx-wa-masked.patch`
-  line 52.
 - #9 is judged addressed: the Gen7 context workarounds are implemented by
   0246.
 - The macOS UI still does not appear: the guest draws almost no UI content
