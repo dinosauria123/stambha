@@ -49,7 +49,7 @@ index 85beb555aef5b2ee6a8128a867a036654f16e5e0..80fd586fcc4b4e67b9fc8277b29f7987
 +		u32 cache1 = PIXEL_SUBSPAN_COLLECT_OPT_DISABLE;
 +
 +		intel_uncore_rmw(gt->uncore, INSTPM, 0, instpm | instpm << 16);
-+		intel_uncore_rmw(gt->uncore, CACHE_MODE_0_GEN7, 0, cache0 << 16);
++		intel_uncore_rmw(gt->uncore, CACHE_MODE_0_GEN7, cache0, cache0 << 16);
 +		intel_uncore_rmw(gt->uncore, CACHE_MODE_1, 0, cache1 | cache1 << 16);
 +	}
  	return 0;
