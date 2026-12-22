@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: dino <dino@localhost>
-Date: Tue, 22 Dec 2026 12:00:00 +0900
-Subject: [PATCH] util/ra: choose the best spill nodes in one scan, and bound the adjacency bitset
+Date: Tue, 22 Dec 2026 14:00:00 +0900
+Subject: [PATCH] util/ra: choose the best spill nodes in one scan, and bound the
+ adjacency bitset
 
 Hundreds of spills were chosen one at a time, each choice scanning every
 node of the graph and computing its spill benefit, which took seconds on
@@ -13,8 +14,9 @@ adjacency lists, which hold every edge anyway.
 
 ---
  src/util/register_allocate.c          | 150 +++++++++++++++++++++++++----
- src/util/register_allocate_internal.h |   3 +
- 2 files changed, 135 insertions(+), 18 deletions(-)
+ src/util/register_allocate.h          |   1 +
+ src/util/register_allocate_internal.h |   5 +
+ 3 files changed, 138 insertions(+), 18 deletions(-)
 
 diff --git a/src/util/register_allocate.c b/src/util/register_allocate.c
 index c8eccf7d1c64ceccfa8541722da75c7b6f4add94..9728ecf6e4d09b2941f5eb9a1b2bdc1ec9849eec 100644
@@ -166,3 +168,17 @@ index d580fb249fe443d62dcd3f59b19f49e6409caa54..e9afa5cafabf208f42124d1beab7415c
  /** @} */
  
  float ra_debug_get_node_spill_cost(struct ra_graph *g, unsigned int n);
+diff --git a/src/util/register_allocate_internal.h b/src/util/register_allocate_internal.h
+index e83065140a986d181d7ef4913f0ee082b2c90d0f..96c434b63792950ce65559e37b42b4d2006ec21f 100644
+--- a/src/util/register_allocate_internal.h
++++ b/src/util/register_allocate_internal.h
+@@ -146,6 +146,9 @@ struct ra_graph {
+    struct ra_node_extra *nodes_extra;
+ 
+    BITSET_WORD *adjacency;
++
++   /** The nodes the bitset covers; pairs past them are in the lists alone. */
++   unsigned int bitset_nodes;
+    unsigned int count; /**< count of nodes. */
+ 
+    unsigned int alloc; /**< count of nodes allocated. */
