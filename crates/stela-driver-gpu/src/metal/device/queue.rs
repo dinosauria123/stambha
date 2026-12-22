@@ -3374,8 +3374,9 @@ impl<B: Backend, C: Compiler> Resolver for DeviceResolver<'_, B, C> {
         state: &RenderPipelineState,
         bicubic: [u32; 2],
         class: PrimitiveTopologyClass,
+        working: u32,
     ) -> Result<Pipeline> {
-        self.device.render_variant(state.id, bicubic, class)
+        self.device.render_variant(state.id, bicubic, class, working)
     }
 
     fn mesh_pipeline(

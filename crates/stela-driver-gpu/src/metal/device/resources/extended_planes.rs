@@ -1180,6 +1180,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let extended = ExtendedPlanes {
             storage: working.id,
             encoding,
+            working: true,
             surface: surface.map_or(0, |(surface, _)| surface),
             texture: id.0,
             extent,
@@ -1402,7 +1403,8 @@ mod tests {
             assert!(device.texture_image(texture).is_err());
             device.destroy_texture(texture).unwrap();
         }
-        // A texture of its own holds half floats: a pass's end holds them.
+        // A texture of its own holds half floats, which its pass renders as
+        // they are: no plane buffers, so no conversion runs.
         let mut own = surface_texture(PixelFormat::Rgb10A8_2pXr10);
         own.options = options(StorageMode::Private);
         let texture = device.new_texture(&own).unwrap();
@@ -1422,7 +1424,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(kernels, [true]);
+        assert!(kernels.is_empty(), "no planes to convert: {kernels:?}");
     }
 
     /// The conversions an empty pass of `request` runs, in order: a decode

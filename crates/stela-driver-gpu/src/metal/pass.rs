@@ -169,6 +169,11 @@ pub struct ExtendedPlanes {
     pub storage: ResourceId,
     /// `enum stela_metal_texel_encoding`.
     pub encoding: u32,
+    /// Whether `storage` is the IOSurface's full-float working image rather
+    /// than the texture's own half floats, whose backing kind the pipeline
+    /// metadata ([`StorageAttachment`](crate::metal::shader::StorageAttachment))
+    /// must match: only a tracked IOSurface has one.
+    pub working: bool,
     /// The IOSurface's ID the attachment names, zero for none.
     pub surface: u32,
     /// The IOSurface texture this attachment is of (its slab id): the

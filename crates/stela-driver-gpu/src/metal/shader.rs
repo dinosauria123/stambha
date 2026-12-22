@@ -592,7 +592,9 @@ pub const DYNAMIC_BICUBIC: u32 = (1 << MAX_SAMPLER_BINDINGS) - 1;
 /// texel in primitive order.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct StorageAttachment {
-    /// The raw `VkFormat` realizing its pixel format, and its texel bytes.
+    /// The raw `VkFormat` of its storage view - its pixel format's
+    /// realization, or the full-float working image of an IOSurface's
+    /// two-plane extended-range attachment - and its texel bytes.
     pub format: u32,
     pub bytes: u32,
     /// Whether it blends; its `MTLColorWriteMask`; its `MTLBlendOperation`s

@@ -30,7 +30,7 @@ use crate::metal::{
     },
     capabilities::MAX_BUFFER_BINDINGS,
     deferred::COMPILING,
-    error::{Error, Result, ensure},
+    error::{Error, Result, ensure, require},
     hazard::{RENDER_PASS, Use},
     pass::{AttachmentSlot, ExtendedPlanes, FollowedStencil, RenderPassPlan, RenderingAttachment},
     pipeline::{DepthStencilState, MAX_COLOR_ATTACHMENTS},
@@ -339,6 +339,29 @@ pub(super) fn blended_attachments(state: &RenderPipelineState) -> u32 {
         .fold(0, |mask, index| mask | 1 << index)
 }
 
+/// The color attachments `state`'s pipeline declares that the pass backs with
+/// an IOSurface's full-float working image, one bit each
+/// ([`RenderPipelineState::working`]): the rest of its two-plane
+/// extended-range attachments are the textures' own half floats. A slot the
+/// pass attaches nothing to keeps the base pipeline's assumption.
+fn working_attachments(
+    state: &RenderPipelineState,
+    pass: &RenderPassPlan<ImageView>,
+) -> u32 {
+    pass.inputs
+        .extended_planes
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| state.plan.color_formats[*index].is_some())
+        .fold(0, |mask, (index, planes)| {
+            let holds = match planes {
+                Some(planes) => planes.working,
+                None => state.working & 1 << index != 0,
+            };
+            mask | u32::from(holds) << index
+        })
+}
+
 /// What last accessed a color attachment in the pass instance, which a draw
 /// accessing it by the other path waits for.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -448,7 +471,8 @@ impl CommandBuffer {
                     .enumerate()
                     .any(|(index, planes)| {
                         planes.as_ref().is_some_and(|planes| {
-                            planes.extent[0] != 0
+                            (planes.color != 0 || planes.alpha != 0)
+                                && planes.extent[0] != 0
                                 && planes.extent[1] != 0
                                 && (planes.loads
                                     || (planes.stores
@@ -1393,6 +1417,12 @@ fn plane_conversion(
     area: Option<[u32; 4]>,
     stamp: u32,
 ) -> Result<Option<(TexelArguments, u32)>> {
+    // No plane buffers: the attachment is a texture's own half floats, not
+    // an IOSurface's planes (the storage-kind branch of the texel kernel
+    // would write the values it decoded back over them). Nothing to convert.
+    if planes.color == 0 && planes.alpha == 0 {
+        return Ok(None);
+    }
     let [x, y, width, height] = area.unwrap_or([0, 0, planes.extent[0], planes.extent[1]]);
     let tile = TexelArguments::DIRTY_TILE;
     let count = if stamp != 0 {
@@ -2704,8 +2734,9 @@ impl CommandBuffer {
 
     /// Binds the variant of the vertex pipeline whose stages filter the
     /// bicubic samplers the draw binds them bicubically, built for
-    /// primitives of `class` unless it is `Unspecified`, or the pipeline
-    /// itself when it does both.
+    /// primitives of `class` unless it is `Unspecified` and for the pass's
+    /// attachment backings ([`working_attachments`]), or the pipeline itself
+    /// when it does all.
     fn bind_bicubic(
         &mut self,
         resolver: &mut dyn Resolver,
@@ -2723,14 +2754,16 @@ impl CommandBuffer {
             };
             bicubic[stage] |= self.bindings.bicubic_samplers(interface.stage, interface);
         }
+        let working = working_attachments(state, &render.pass);
         let own = class == PrimitiveTopologyClass::Unspecified;
         let pipeline = if own
             && !state.outdated
+            && working == state.working
             && (0..2).all(|stage| bicubic[stage] & !state.bicubic[stage] == 0)
         {
             state.pipeline
         } else {
-            Some(resolver.bicubic_render_pipeline(state, bicubic, class)?)
+            Some(resolver.bicubic_render_pipeline(state, bicubic, class, working)?)
         };
         if let Some(pipeline) = pipeline.filter(|&pipeline| render.bound != Some(pipeline)) {
             render.bound = Some(pipeline);
@@ -2763,6 +2796,14 @@ impl CommandBuffer {
         ensure(
             !mesh_threads.contains(&0),
             "mesh threadgroups have at least one thread",
+        )?;
+        // The fragment function of a mesh pipeline compiles once, for the
+        // working image of every two-plane extended-range attachment: its
+        // variants link it as it is.
+        require(
+            working_attachments(state, &render.pass) == state.working,
+            "mesh draws with a two-plane extended-range attachment that is not an IOSurface \
+             working image",
         )?;
         let pipeline = resolver.mesh_pipeline(
             state,

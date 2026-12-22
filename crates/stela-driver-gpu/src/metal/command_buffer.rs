@@ -97,6 +97,14 @@ pub struct RenderPipelineState {
     /// samplers, which its functions may take as arguments: draws bind a
     /// variant compiled since ([`Resolver::bicubic_render_pipeline`]).
     pub outdated: bool,
+    /// The color attachments its fragment function's metadata names as the
+    /// full-float working image of an IOSurface's two-plane extended-range
+    /// texture, one bit each ([`working_attachments`]): a draw whose pass
+    /// attaches a texture of its own half floats instead binds a variant
+    /// compiled for them ([`Resolver::bicubic_render_pipeline`]).
+    ///
+    /// [`working_attachments`]: super::pipeline::working_attachments
+    pub working: u32,
 }
 
 /// A compute pipeline state object; its Vulkan pipelines are variants.
@@ -151,12 +159,14 @@ pub trait Resolver: ChunkSource {
     /// filter the samplers at `bicubic` bicubically
     /// ([`RenderPipelineState::bicubic`]), built for primitives of `class`
     /// ([`RenderPipelinePlan::topology_variants`]; `Unspecified` for the
-    /// state's own), compiled on first use.
+    /// state's own) and for the attachments at `working`
+    /// ([`RenderPipelineState::working`]), compiled on first use.
     fn bicubic_render_pipeline(
         &mut self,
         state: &RenderPipelineState,
         bicubic: [u32; 2],
         class: PrimitiveTopologyClass,
+        working: u32,
     ) -> Result<Pipeline>;
 
     /// A reset query pool of `query_type` and its query count; pipeline

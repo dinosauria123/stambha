@@ -287,9 +287,11 @@ struct RenderObject {
     /// Variants whose vertex and fragment stages filter the samplers at
     /// these indices bicubically ([`RenderPipelineState::bicubic`]), built
     /// for primitives of a topology class (`Unspecified` for the state's
-    /// own, [`RenderPipelinePlan::topology_variants`]), and whether their
-    /// process had made such samplers when they compiled.
-    bicubic: Vec<([u32; 2], PrimitiveTopologyClass, bool, Pipeline)>,
+    /// own, [`RenderPipelinePlan::topology_variants`]) and for the
+    /// attachments at their working mask
+    /// ([`RenderPipelineState::working`]), and whether their process had
+    /// made such samplers when they compiled.
+    bicubic: Vec<([u32; 2], PrimitiveTopologyClass, u32, bool, Pipeline)>,
     /// A vertex pipeline answered while a job still creates its Vulkan
     /// pipeline ([`COMPILING`]): its state has none and is outdated, so its
     /// draws ask for it ([`Device::render_variant`]), and draw nothing
@@ -440,7 +442,7 @@ impl Pipelines {
                     .state
                     .pipeline
                     .into_iter()
-                    .chain(render.bicubic.iter().map(|&(_, _, _, pipeline)| pipeline))
+                    .chain(render.bicubic.iter().map(|&(_, _, _, _, pipeline)| pipeline))
                     .chain(render.variants.iter().map(|&(_, _, pipeline)| pipeline))
                     .collect()
             }
@@ -1514,6 +1516,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             linkings,
             &sources,
             bicubic,
+            pipeline::working_attachments(&request.targets),
             indirect_bindable,
             PrimitiveTopologyClass::Unspecified,
             background,
@@ -1561,6 +1564,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 indirect,
                 bicubic,
                 outdated: pending.is_some(),
+                working: pipeline::working_attachments(&request.targets),
             },
             linked: alloc::vec![
                 (Stage::Vertex, vertex_linked),
@@ -1604,6 +1608,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         [vertex_linking, fragment_linking]: [&Linking; 2],
         sources: &Sources,
         [vertex_bicubic, fragment_bicubic]: [u32; 2],
+        working: u32,
         indirect_bindable: bool,
         class: PrimitiveTopologyClass,
         background: bool,
@@ -1620,7 +1625,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let varyings = pipeline::link_varyings(function, fragment_function)?;
         let storage_attachments = fragment_function
             .map(|fragment| {
-                pipeline::storage_attachments(&self.capabilities, fragment, &request.targets)
+                pipeline::storage_attachments(
+                    &self.capabilities,
+                    fragment,
+                    &request.targets,
+                    working,
+                )
             })
             .transpose()?
             .unwrap_or_default();
@@ -1712,7 +1722,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // A job that failed fails in the background, rather than compile
         // in the call.
         self.backend.set_background(background);
-        let created = pipeline::render_pipeline(&self.capabilities, &descriptor).map(|mut plan| {
+        let created = pipeline::render_pipeline(&self.capabilities, &descriptor, working).map(|mut plan| {
             let start = self.timing.since(Phase::PipelinePlan, start);
             plan.info.indirect_bindable = indirect_bindable;
             plan.topology_variants = fixed_class
@@ -1784,7 +1794,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         )?;
         let storage_attachments = fragment_function
             .map(|fragment| {
-                pipeline::storage_attachments(&self.capabilities, fragment, &request.targets)
+                pipeline::storage_attachments(
+                    &self.capabilities,
+                    fragment,
+                    &request.targets,
+                    pipeline::working_attachments(&request.targets),
+                )
             })
             .transpose()?
             .unwrap_or_default();
@@ -1833,7 +1848,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .cloned()
             .chain(fragment.as_ref().map(|shader| shader.interface.clone()))
             .collect();
-        let plan = match pipeline::mesh_render_pipeline(&self.capabilities, &descriptor) {
+        let plan = match pipeline::mesh_render_pipeline(
+            &self.capabilities,
+            &descriptor,
+            pipeline::working_attachments(&request.targets),
+        ) {
             Ok(plan) => plan,
             Err(error) => {
                 if let Some(fragment) = &fragment {
@@ -1854,6 +1873,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 indirect: None,
                 bicubic: [0; 2],
                 outdated: false,
+                working: pipeline::working_attachments(&request.targets),
             },
             linked,
             sources: sources.clone(),
@@ -1918,6 +1938,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         id: u64,
         bicubic: [u32; 2],
         class: PrimitiveTopologyClass,
+        working: u32,
     ) -> Result<Pipeline> {
         let index = u32::try_from(id).map_err(|_| Error::Invalid("unknown pipeline"))?;
         let render = self.pipelines.render.get(index)?;
@@ -1941,6 +1962,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         let render = self.pipelines.render.get(index)?;
         if bicubic == render.state.bicubic
+            && working == render.state.working
             && class == PrimitiveTopologyClass::Unspecified
             && !render.state.outdated
             && let Some(pipeline) = render.state.pipeline
@@ -1952,12 +1974,15 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .clone()
             .ok_or(Error::Invalid("not a vertex pipeline"))?;
         let arguments = self.admitted(request.vertex_function)?;
-        if let Some((_, _, _, pipeline)) =
+        if let Some((_, _, _, _, pipeline)) =
             render
                 .bicubic
                 .iter()
-                .find(|(known, known_class, admitted, _)| {
-                    *known == bicubic && *known_class == class && *admitted == arguments
+                .find(|(known, known_class, known_working, admitted, _)| {
+                    *known == bicubic
+                        && *known_class == class
+                        && *known_working == working
+                        && *admitted == arguments
                 })
         {
             return Ok(*pipeline);
@@ -1977,6 +2002,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             [&linkings[0], &linkings[1]],
             &Sources::default(),
             bicubic,
+            working,
             false,
             class,
             background,
@@ -2006,7 +2032,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .render
             .get_mut(index)?
             .bicubic
-            .push((bicubic, class, arguments, pipeline));
+            .push((bicubic, class, working, arguments, pipeline));
         Ok(pipeline)
     }
 
@@ -2064,6 +2090,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .ok_or(Error::Invalid("not a vertex pipeline"))?;
         let sources = render.sources.clone();
         let bicubic = render.state.bicubic;
+        let working = render.state.working;
         let linking = |stage| {
             render
                 .linked(stage)
@@ -2076,6 +2103,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             [&linkings[0], &linkings[1]],
             &sources,
             bicubic,
+            working,
             false,
             PrimitiveTopologyClass::Unspecified,
             true,
@@ -2243,7 +2271,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let bicubic = render
             .bicubic
             .into_iter()
-            .map(|(_, _, _, pipeline)| pipeline);
+            .map(|(_, _, _, _, pipeline)| pipeline);
         for pipeline in pipeline.into_iter().chain(variants).chain(bicubic) {
             self.defer(Object::Pipeline(pipeline));
         }
