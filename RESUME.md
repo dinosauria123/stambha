@@ -34,11 +34,23 @@ branches carry the changes; this only names them.
   `RC_OP_FLUSH_ENABLE` in the rmw's value as well as its mask
   (`third_party/patches/linux/0246-gen7-ctx-wa-masked.patch`), where the
   lower half kept the bit the hardware then set.
+- The default-context record is skipped only on Gen7, whose context
+  workarounds 0246 writes itself (`third_party/patches/linux/0247-gen7-ctx-wa-only.patch`):
+  other generations record their defaults and context workarounds as usual.
 
 ## Open
 
 - #9 is judged addressed: the Gen7 context workarounds are implemented by
   0246.
+- PR 3's drawer-ranking finding is unchanged: `GpuStack::draws()` tells that
+  the stack's Vulkan entry is linked, not that it opens the adapter (ANV
+  opens Gen9+, hasvk the older GPUs), and the ranking that picks a drawer
+  runs before the open. A wrong ranking is reported and falls back to
+  lavapipe where it is linked, so it wants a per-adapter selection carried
+  into startup and recovery, not a one-line change.
+- Its unverified findings were not changed: the 0235 PPS wait's breadth,
+  the 0146 pool failure recheck, and the air_texture sampled fetch after a
+  fence each need the pinned Mesa or the hardware's behavior checked first.
 - The macOS UI still does not appear: the guest draws almost no UI content
   (the display, varying and overwrite paths are ruled out), and WindowServer
   restarts. The last evidence: `SCANOUT GRID` empty but for the cursor.
