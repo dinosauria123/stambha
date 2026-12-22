@@ -215,8 +215,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             Err(_) => {
                 // A completion query that cannot be trusted must fail every
                 // waiter consistently, rather than merely waking it once.
-                self.device.mark_lost();
-                self.loss_event = true;
+                self.note_loss();
                 u64::MAX
             }
         };

@@ -36,6 +36,7 @@ use alloc::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec}
 use core::{
     num::{NonZeroU32, NonZeroU64},
     ops::Range,
+    sync::atomic::{AtomicBool, Ordering},
 };
 use identity::{DeviceEpoch, ObjectHandle, ObjectTable, TableError};
 use libraries::LibraryNames;
@@ -464,6 +465,10 @@ pub struct Service<B: Backend, C: Compiler> {
     /// served call, for the platform's trusted crash-stop signal
     /// (`Served::lost`).
     loss_event: bool,
+    /// Whether that loss was already announced: a lost device answers every
+    /// query with the loss, and the platform is told once. Cleared when a
+    /// live device is seen, the next one's loss being its own.
+    loss_announced: AtomicBool,
     /// The boot's faults left to dump when a loss is described
     /// ([`crate::metal::fault_dump`]).
     faults: &'static crate::metal::fault_dump::Limiter,
@@ -543,6 +548,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             served: (0, Status::Ok),
             loss_described: false,
             loss_event: false,
+        loss_announced: AtomicBool::new(false),
             faults: crate::metal::fault_dump::Limiter::boot(),
             pins_reported: false,
             staged_library: None,
@@ -1044,12 +1050,24 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             .dispatch(connection, operation, request, response, memory)
             .into();
         if outcome.status == Status::DeviceLost && !self.stale(connection) {
-            self.device.mark_lost();
-            // A loss of the device served now: the platform's crash-stop
-            // signal. A stale connection's refusal above is not one.
-            self.loss_event = true;
+            self.note_loss();
         }
         outcome
+    }
+
+    /// Marks the device lost and raises the platform's crash-stop signal
+    /// once for that loss: a device already lost keeps answering with it,
+    /// and a live one (a reopened device) starts a new loss's count.
+    pub(super) fn note_loss(&mut self) {
+        if !self.device.is_lost() {
+            self.loss_announced.store(false, Ordering::Release);
+        }
+        self.device.mark_lost();
+        if !self.loss_announced.swap(true, Ordering::AcqRel) {
+            // A loss of the device served now: the platform's crash-stop
+            // signal. A stale connection's refusal is not one.
+            self.loss_event = true;
+        }
     }
 
     /// Whether `connection` belongs to a lost device's epoch: its refusals
