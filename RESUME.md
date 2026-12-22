@@ -27,16 +27,12 @@ branches carry the changes; this only names them.
   room fails instead of faulting the host.
 - CodeRabbit findings on PR 3 fixed: #1 version aliases, #2 half rounding,
   #3 descriptor-null retry, #4 withdrawn allocation record, #5 import
-  DEVICE_ADDRESS flag, #6 address probe binding, #8 device loss announced
-  once, and the compile stack kept until its job is stored again.
+  DEVICE_ADDRESS flag, #6 address probe binding, #7 extended-range backing
+  layouts, #8 device loss announced once, and the compile stack kept until
+  its job is stored again.
 
 ## Open
 
-- #7 `pipeline.rs:809`: an ordinary XR10 texture is half-float backed, but
-  the storage metadata and planar kernels assume the full-float
-  `extended_working` image that only tracked IOSurfaces have. Needs the
-  backing kind carried into the pipeline metadata and the planar conversion
-  skipped when both plane buffers are zero.
 - #10: the detail at `third_party/patches/mesa/0246-gen7-ctx-wa-masked.patch`
   line 52.
 - #9 is judged addressed: the Gen7 context workarounds are implemented by
