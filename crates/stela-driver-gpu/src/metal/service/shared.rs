@@ -1545,25 +1545,39 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                 Pick::Start => None,
                 Pick::Nothing => return None,
             };
-            // The stack is this slice's from here to its end.
-            if let Some((active, _)) = &taken {
+            // The stack is this slice's from here to its end, and its lane
+            // counts as running from this selection: another runner picking
+            // meanwhile sees it busy.
+            if let Some((active, lane)) = &taken {
                 jobs.stacks_running.push(active.stack);
+                match lane {
+                    Lane::Aside(_) => jobs.aside_running += 1,
+                    Lane::Foreground => jobs.foreground_running += 1,
+                }
             }
             Some((taken, lanes.aside == Some(true)))
         })?;
         let (mut active, lane, started) = match resumed {
             Some((active, lane)) => (active, lane, false),
             None => match self.start_job(stack, slicer, now, older_than) {
-                Some(active) => (active, Lane::Foreground, true),
+                Some(active) => {
+                    // The job lock handed this job to this runner alone.
+                    self.jobs.with(|jobs| jobs.foreground_running += 1);
+                    (active, Lane::Foreground, true)
+                }
                 // The compile lock is another's, as one destroying what jobs
                 // use holds it while it waits for the job set aside.
                 None if aside_due => {
                     let aside = self.jobs.with(|jobs| {
+                        if jobs.aside_running != 0 {
+                            return None;
+                        }
                         let at = jobs.aside.iter().position(|aside| {
                             !jobs.stacks_running.contains(&aside.stack)
                         })?;
                         let aside = jobs.aside.remove(at)?;
                         jobs.stacks_running.push(aside.stack);
+                        jobs.aside_running += 1;
                         Some(aside)
                     })?;
                     let lane = Lane::Aside(aside.key);
@@ -1576,11 +1590,6 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         self.jobs.with(|jobs| {
             jobs.executing
                 .push((active.key, active.ticks, active.slices));
-            if aside_now {
-                jobs.aside_running += 1;
-            } else {
-                jobs.foreground_running += 1;
-            }
         });
         let began = (self.host.ticks)();
         let finished = active.sliced.resume();

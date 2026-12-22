@@ -58,6 +58,11 @@ struct argument_walk {
     * two: unused, three: read. */
    unsigned state[64];
    unsigned count;
+   /* Steps left before the walk gives up: a memo this small cannot hold
+    * every parameter of a huge lazy module, and rescanning without a bound
+    * is exponential in the chain of repeated calls. Running out answers
+    * read (argument_inconclusive), so validation never rejects on it. */
+   unsigned budget;
 };
 
 static unsigned
@@ -95,6 +100,11 @@ argument_remember(struct argument_walk *walk, LLVMValueRef value, unsigned depth
 static bool
 argument_read(LLVMValueRef param, unsigned depth, struct argument_walk *walk)
 {
+   if (walk->budget == 0) {
+      argument_inconclusive = true;
+      return true;
+   }
+   walk->budget--;
    switch (argument_memo(walk, param, depth)) {
    case 1:
    case 3:
@@ -153,6 +163,7 @@ argument_used(LLVMValueRef param)
       return LLVMGetFirstUse(param) != NULL;
    argument_inconclusive = false;
    struct argument_walk walk = {0};
+   walk.budget = 1u << 14;
    return argument_read(param, 0, &walk);
 }
 

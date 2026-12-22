@@ -699,15 +699,6 @@ impl Bindings {
         stages: &[Stage],
     ) -> Result<()> {
         for &stage in stages {
-            // A kernel's table is read through a buffer device address.
-            // Without one, a dispatch that binds anything would load its
-            // descriptors from address zero or a bare offset: refuse it.
-            // A kernel that binds nothing still runs.
-            if !self.buffer_addresses && stage == Stage::Kernel && self.kernel_table_bound() {
-                return Err(Error::Unsupported(
-                    "a kernel stage table needs a buffer device address",
-                ));
-            }
             let address = self.upload_table(recorder, resolver, stage.into())?;
             self.constants.tables[stage.table().raw() as usize] = address;
         }

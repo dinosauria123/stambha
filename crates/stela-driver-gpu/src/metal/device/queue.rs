@@ -2798,7 +2798,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // their views or frees their slots for reuse: recorded work that
         // may still read them has finished retiring above. A failed null
         // keeps its runs queued (and out of reuse below) without blocking
-        // unrelated retirement; the error surfaces at the end. A loss an
+        // unrelated retirement, and is noted rather than answered: it is
+        // cleanup, not a completion failure. A loss an
         // earlier step (a query result's read) recorded stops the flush
         // entirely: a lost device takes no descriptor write, and the runs,
         // their views and samplers stay queued for lost-device cleanup.
@@ -2813,6 +2814,15 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // error. `poll` records it once this returns.
         if matches!(nulls, Err(Error::DeviceLost)) {
             return Err(Error::DeviceLost);
+        }
+        // A null write's other failures are cleanup, not completion: the run
+        // stays queued for a later look (a retry is scheduled below), and the
+        // error must not read as a completion failure, which the platform
+        // takes as a lost device and fails every later call on.
+        if nulls.is_err() {
+            self.unsupported(
+                "a descriptor null could not be written, its run waiting for a later look",
+            );
         }
         // Each release waits only for the command buffers that may read it
         // (`pins`), and whole memory for any that went to the GPU before it
@@ -2870,7 +2880,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             !queue.reads(release) && !pending.iter().any(|(held, ..)| held == release)
         });
         self.execution_sets.retire(self.freeable());
-        outcome.and(nulls)
+        outcome
     }
 
     /// Reads the GPU's clock against the platform's when a reading is due

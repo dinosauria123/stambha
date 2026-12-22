@@ -182,11 +182,6 @@ struct translator {
    unsigned storage_attachments;
    nir_variable *attachment_heaps[AIR_MAX_RENDER_TARGETS];
    nir_def *attachment_indices[AIR_MAX_RENDER_TARGETS];
-   /* The attachment's sampled heap image and index, through which its reads
-    * go: the storage image stays for writes, where Haswell cannot read an
-    * 8-bit format. NULL where the slot has no sampled view. */
-   nir_variable *attachment_sampled_heaps[AIR_MAX_RENDER_TARGETS];
-   nir_def *attachment_sampled_indices[AIR_MAX_RENDER_TARGETS];
    nir_variable *attachment_outputs[AIR_MAX_RENDER_TARGETS];
    /* Storage attachment 0's second blend source, color(0) index(1). */
    nir_variable *attachment_source1;
@@ -4536,22 +4531,6 @@ attachment_binding(struct translator *t, unsigned n, bool multisample)
       return fail(t, STELA_AIR_ARGUMENT, "render target %u is not a heap image", n);
    t->attachment_heaps[n] = parent->var;
    t->attachment_indices[n] = image->arr.index.ssa;
-   /* The same attachment through its sampled view, for reads. The slot may
-    * have no sampled descriptor (its low half is null), in which case reads
-    * see zero rather than a refused storage image. */
-   const struct glsl_type *sampled_type =
-      glsl_texture_type(multisample ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D, true, GLSL_TYPE_UINT);
-   nir_deref_instr *sampled =
-      t->options->bind_attachment(&t->b, n, sampled_type, t->options->binding_data);
-   if (!sampled)
-      return fail(t, STELA_AIR_ARGUMENT, "unbound render target %u sampled view", n);
-   nir_deref_instr *sampled_parent = sampled->deref_type == nir_deref_type_array ?
-      nir_deref_instr_parent(sampled) : NULL;
-   if (sampled_parent && sampled_parent->deref_type == nir_deref_type_var &&
-       glsl_type_is_texture(sampled->type)) {
-      t->attachment_sampled_heaps[n] = sampled_parent->var;
-      t->attachment_sampled_indices[n] = sampled->arr.index.ssa;
-   }
    return true;
 }
 

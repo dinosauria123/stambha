@@ -1362,21 +1362,23 @@ impl NativeBackend {
 
     /// `info` with its DRM format modifier list dropped when the device
     /// has no `VK_EXT_image_drm_format_modifier` to receive it: plain
-    /// linear tiling creation instead of an invalid modifier chain.
-    fn plain_linear(&self, info: &ImageInfo) -> ImageInfo {
+    /// linear tiling creation instead of an invalid modifier chain. An
+    /// explicit row pitch cannot survive that: the driver chooses a plain
+    /// linear image's pitch, so one asked to lie at a buffer's rows is
+    /// refused, and the device layer keeps an aligned copy of them instead
+    /// (`plane_image`).
+    fn plain_linear(&self, info: &ImageInfo) -> Result<ImageInfo> {
         let mut info = info.clone();
         if !self.snapshot.features.image_drm_format_modifier {
-            // No modifier chain to carry the explicit pitch: create plain
-            // linear instead of DRM tiling without its modifier struct.
-            // (Placed binding through this path is only taken where the
-            // device layer verified the layout fits; see the aligned-copy
-            // gate in `plane_image`.)
-            info.linear = None;
+            ensure(
+                info.linear.is_none(),
+                "a linear image at an explicit row pitch on a device without DRM format modifiers",
+            )?;
             if info.tiling == super::vulkan::ImageTiling::DrmFormatModifier {
                 info.tiling = super::vulkan::ImageTiling::Linear;
             }
         }
-        info
+        Ok(info)
     }
 
     /// The heap's set layout, pool and set with its null descriptors, the
@@ -1880,7 +1882,9 @@ impl NativeBackend {
             self.image_dedicated.remove(&raw(memory));
             self.foreign.remove(&raw(memory));
         }
-        if let memory::Allocation::Whole { memory, resource } = allocation
+        if let memory::Allocation::Whole {
+            memory, resource, ..
+        } = allocation
             && let Some((exported, token, ranges)) = self.imports.remove(&raw(memory))
         {
             if resource {
@@ -1898,7 +1902,10 @@ impl NativeBackend {
             }
             return;
         }
-        if let memory::Allocation::Whole { memory, resource } = allocation {
+        if let memory::Allocation::Whole {
+            memory, resource, ..
+        } = allocation
+        {
             if resource {
                 self.memories.blocks.release_own();
             }
@@ -3116,7 +3123,7 @@ impl Backend for NativeBackend {
     }
 
     fn image_requirements(&mut self, info: &ImageInfo) -> Result<Requirements> {
-        let info = self.plain_linear(info);
+        let info = self.plain_linear(info)?;
         objects::image(
             &info,
             |create| {
@@ -3201,7 +3208,7 @@ impl Backend for NativeBackend {
             .handle_type(DMA_BUF)
             .fd(fd);
         // As allocate_import: the flag only where bufferDeviceAddress is on.
-        let address = self.buffer_device_address.load(Ordering::Acquire);
+        let address = self.outside.buffer_device_address.load(Ordering::Acquire);
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let allocate = vk::MemoryAllocateInfo::default()
@@ -3295,7 +3302,7 @@ impl Backend for NativeBackend {
         if let Some(made) = self.premade.take(&key) {
             return self.premade_image(made, info, started);
         }
-        let info = self.plain_linear(info);
+        let info = self.plain_linear(info)?;
         let image = objects::image(
             &info,
             |create| {
@@ -3361,7 +3368,7 @@ impl Backend for NativeBackend {
         memory: Memory,
         offset: u64,
     ) -> Result<Image> {
-        let info = self.plain_linear(info);
+        let info = self.plain_linear(info)?;
         let image = objects::image(
             &info,
             |create| {
@@ -3394,7 +3401,7 @@ impl Backend for NativeBackend {
         &mut self,
         info: &ImageInfo,
     ) -> Result<(Image, SparseImageRequirements)> {
-        let info = self.plain_linear(info);
+        let info = self.plain_linear(info)?;
         let image = objects::image(
             &info,
             |create| {

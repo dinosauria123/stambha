@@ -431,6 +431,17 @@ impl CommandBuffer {
             }
         };
         self.bindings.constants.grid = grid;
+        // A kernel's table is read through a buffer device address. Without
+        // one, a dispatch whose function reads the table would load its
+        // descriptors from address zero or a bare offset: refuse it. What is
+        // bound but unread does not matter, so a function reading nothing
+        // still runs.
+        ensure(
+            self.bindings.buffer_addresses
+                || !pipeline.interface.reads_table()
+                || !self.bindings.kernel_table_bound(),
+            "a kernel stage table needs a buffer device address",
+        )?;
         self.bindings
             .flush(&mut self.recorder, resolver, &[Stage::Kernel])
     }

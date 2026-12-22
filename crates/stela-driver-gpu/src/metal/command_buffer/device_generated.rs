@@ -646,7 +646,13 @@ impl CommandBuffer {
         mut arguments: ResolveArguments,
     ) -> Result<u64> {
         let sequences = self.resolve_targets(resolver, &mut arguments)?;
-        // The commands' tables copy the encoder's, as they stand.
+        // The commands' tables copy the encoder's, as they stand. The
+        // resolve kernel reads its targets through the table, which needs a
+        // buffer device address.
+        ensure(
+            self.bindings.buffer_addresses || !self.bindings.kernel_table_bound(),
+            "a kernel stage table needs a buffer device address",
+        )?;
         self.bindings
             .flush(&mut self.recorder, resolver, &[Stage::Kernel])?;
         arguments.constants = self.bindings.constants;

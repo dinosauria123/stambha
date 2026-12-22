@@ -299,6 +299,13 @@ pub struct Interface {
 }
 
 impl Interface {
+    /// Whether the function reads its argument table: it uses a buffer, a
+    /// texture or a sampler. A function that uses none loads nothing from
+    /// the table, whatever the encoder bound to it.
+    pub fn reads_table(&self) -> bool {
+        !self.buffers.is_empty() || !self.textures.is_empty() || !self.samplers.is_empty()
+    }
+
     /// Checks that every slot fits the argument table and appears once.
     pub fn validate(&self) -> Result<()> {
         fn unique(indices: impl Iterator<Item = u32> + Clone, limit: u32) -> bool {
