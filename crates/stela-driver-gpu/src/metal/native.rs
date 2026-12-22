@@ -1500,6 +1500,7 @@ impl NativeBackend {
                     let memory = self.memories.insert(memory::Allocation::Whole {
                         memory: device_memory,
                         resource: false,
+                        addressable: source.device_address,
                     });
                     if let Err(error) = self.zero_range(device_memory, 0, size) {
                         self.free_memory(memory);
@@ -1617,6 +1618,9 @@ impl NativeBackend {
         let memory = self.memories.insert(memory::Allocation::Whole {
             memory: made.memory,
             resource: true,
+            // The premade job does not say whether it took the flag: the
+            // probe is skipped rather than made invalid.
+            addressable: false,
         });
         let adopted = (self.ticks)();
         let result = self.adopt_image(image, info);
@@ -1754,6 +1758,7 @@ impl NativeBackend {
                 let memory = self.memories.insert(memory::Allocation::Whole {
                     memory: own,
                     resource: true,
+                    addressable: request.device_address,
                 });
                 Ok((memory, own, 0, requirements.size))
             }
@@ -1811,6 +1816,8 @@ impl NativeBackend {
         self.memories.insert(memory::Allocation::Whole {
             memory,
             resource: false,
+            // An import's flag is not recorded here: skip the probe.
+            addressable: false,
         })
     }
 
@@ -1843,6 +1850,7 @@ impl NativeBackend {
             return Ok(self.memories.insert(memory::Allocation::Whole {
                 memory: kept.memory,
                 resource: false,
+                addressable: false,
             }));
         }
         let exported = self.exporter.export(ranges)?;
@@ -3212,6 +3220,7 @@ impl Backend for NativeBackend {
         Ok(self.memories.insert(memory::Allocation::Whole {
             memory,
             resource: false,
+            addressable: address,
         }))
     }
 
@@ -4194,6 +4203,13 @@ impl Backend for NativeBackend {
         }
         let resolved = self.memories.resolve(memory)?;
         if resolved.size.is_some() || self.image_dedicated.contains(&raw(resolved.memory)) {
+            return None;
+        }
+        // Binding an address-requiring buffer needs memory allocated with
+        // DEVICE_ADDRESS (VUID-vkBindBufferMemory-bufferDeviceAddress-03339):
+        // without the record of it, keep no address rather than make an
+        // invalid bind for a diagnostic.
+        if !self.memories.addressable(memory) {
             return None;
         }
         let info = BufferInfo {

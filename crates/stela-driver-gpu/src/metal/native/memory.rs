@@ -21,6 +21,10 @@ pub(super) enum Allocation {
     Whole {
         memory: vk::DeviceMemory,
         resource: bool,
+        /// Whether it was allocated with `DEVICE_ADDRESS`: binding an
+        /// address-requiring buffer to it requires that, so the address
+        /// probe is skipped when this is false.
+        addressable: bool,
     },
     Placed(Place),
 }
@@ -60,6 +64,17 @@ impl Memories {
 
     pub(super) fn remove(&mut self, memory: Memory) -> Option<Allocation> {
         self.entries.remove(&memory.0)
+    }
+
+    /// Whether `memory` is a whole allocation made with `DEVICE_ADDRESS`.
+    pub(super) fn addressable(&self, memory: Memory) -> bool {
+        matches!(
+            self.entries.get(&memory.0),
+            Some(Allocation::Whole {
+                addressable: true,
+                ..
+            })
+        )
     }
 
     pub(super) fn resolve(&self, memory: Memory) -> Option<Resolved> {
