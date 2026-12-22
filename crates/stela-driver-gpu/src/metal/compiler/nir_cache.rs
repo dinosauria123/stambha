@@ -95,6 +95,10 @@ pub(super) struct NirCache {
     pub(super) hits: u64,
     pub(super) misses: u64,
     pub(super) evictions: u64,
+    /// Temporary diagnostic: the largest shader offered and how many were
+    /// too large for the quarter-budget cap.
+    pub(super) largest: usize,
+    pub(super) rejected: u64,
 }
 
 /// What [`NirCache::release`] leaves to the caller.
@@ -119,6 +123,8 @@ impl NirCache {
             hits: 0,
             misses: 0,
             evictions: 0,
+            largest: 0,
+            rejected: 0,
         }
     }
 
@@ -147,7 +153,13 @@ impl NirCache {
         bytes: usize,
         lent: bool,
     ) -> Returned {
+        if bytes > self.largest {
+            self.largest = bytes;
+        }
         if self.held.contains_key(&key) || bytes > self.budget / 4 {
+            if bytes > self.budget / 4 {
+                self.rejected += 1;
+            }
             return Returned::Release;
         }
         self.evict(bytes);

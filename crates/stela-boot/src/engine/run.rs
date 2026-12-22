@@ -1139,7 +1139,7 @@ pub(super) fn run<H: Host>(
             // when this PE's guest is busy, or a job no processor picked
             // up leaves the guest stopped.
             #[cfg(feature = "nvk")]
-            if idle || super::gpu::gate::job_parked() {
+            if idle || super::gpu::gate::job_parked() || super::gpu::gate::jobs_waiting() {
                 super::gpu::gate::run_job(super::gpu::gate::Taker::Boot);
             }
             service.parts.lap(ServiceParts::SERVICE, host::rdtsc());

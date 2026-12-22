@@ -774,7 +774,7 @@ impl GopScanout {
     pub fn new(screen: Framebuffer, mirror: bool, trace: bool, tsc_hz: u64) -> Self {
         let (width, height) = screen.resolution();
         #[cfg(feature = "nvk")]
-        let probe_every = tsc_hz;
+        let probe_every = tsc_hz / 4;
         #[cfg(not(feature = "nvk"))]
         let _ = tsc_hz;
         let scanout = Self {
@@ -982,6 +982,16 @@ impl Scanout for GopScanout {
                 // it.
                 #[cfg(feature = "nvk")]
                 {
+                    if self.read_back {
+                        static CLEARS: AtomicU64 = AtomicU64::new(0);
+                        let c = CLEARS.fetch_add(1, Ordering::Relaxed) + 1;
+                        if c <= 40 {
+                            crate::output::arguments(format_args!(
+                                "SCANOUT READ CLEAR why=cpu_present bytes={}\n",
+                                rows.len()
+                            ));
+                        }
+                    }
                     self.read_back = false;
                     if let Some(gpu) = self.gpu.as_mut() {
                         gpu.supersede_offer();
@@ -1116,6 +1126,160 @@ impl Scanout for GopScanout {
                     let codes = read.codes;
                     let srgb = read.srgb && !codes;
                     gpu.note_completed(read.generation);
+                    let diag = {
+                        static COMPLETED: AtomicU64 = AtomicU64::new(0);
+                        let completed = COMPLETED.fetch_add(1, Ordering::Relaxed) + 1;
+                        if completed <= 160 || completed % 20 == 0 {
+                            struct Stats {
+                                sampled: u64,
+                                rgb_nz: u64,
+                                ch_nz: [u64; 4],
+                                alpha_pos: u64,
+                                decoded_rgb_nz: u64,
+                                decoded_a_zero: u64,
+                                max: [f32; 4],
+                                first: Option<(usize, usize, [f32; 4], [u8; 4])>,
+                                /// Decoded luminance summed per cell of a
+                                /// 32 by 18 grid, and how many samples each
+                                /// took: where on the surface content is.
+                                grid: [[u32; 32]; 18],
+                                grid_n: [[u32; 32]; 18],
+                            }
+                            let scanned = gpu.with_generation(read.generation, || {
+                                let mut stats = Stats {
+                                    sampled: 0,
+                                    rgb_nz: 0,
+                                    ch_nz: [0; 4],
+                                    alpha_pos: 0,
+                                    decoded_rgb_nz: 0,
+                                    decoded_a_zero: 0,
+                                    max: [0.0; 4],
+                                    first: None,
+                                    grid: [[0; 32]; 18],
+                                    grid_n: [[0; 32]; 18],
+                                };
+                                read.read_back
+                                    .write_out(|offset, run| -> Result<()> {
+                                        if codes || texel != 16 {
+                                            return Ok(());
+                                        }
+                                        for y in (0..rows).step_by(2) {
+                                            let start = offset as usize + y * bpr;
+                                            let Some(source) = run.get(start..start + bpr) else {
+                                                return Ok(());
+                                            };
+                                            for x in (0..width).step_by(16) {
+                                                let at = x * texel;
+                                                if at + texel > source.len() {
+                                                    break;
+                                                }
+                                                let mut raw = [0.0f32; 4];
+                                                let mut bits = [0u32; 4];
+                                                for c in 0..4 {
+                                                    bits[c] = u32::from_le_bytes(
+                                                        source[at + c * 4..at + c * 4 + 4]
+                                                            .try_into()
+                                                            .unwrap(),
+                                                    );
+                                                    raw[c] = f32::from_bits(bits[c]);
+                                                    if raw[c].is_finite() && raw[c] > 0.0 {
+                                                        stats.max[c] = stats.max[c].max(raw[c]);
+                                                    }
+                                                    if bits[c] != 0 {
+                                                        stats.ch_nz[c] += 1;
+                                                    }
+                                                }
+                                                stats.sampled += 1;
+                                                if bits[0] != 0 || bits[1] != 0 || bits[2] != 0 {
+                                                    stats.rgb_nz += 1;
+                                                }
+                                                if raw[3] > 0.0 {
+                                                    stats.alpha_pos += 1;
+                                                }
+                                                let decoded = [
+                                                    texel_channel(16, source, at, 2, srgb),
+                                                    texel_channel(16, source, at, 1, srgb),
+                                                    texel_channel(16, source, at, 0, srgb),
+                                                    texel_channel(16, source, at, 3, srgb),
+                                                ];
+                                                if decoded[0] | decoded[1] | decoded[2] != 0 {
+                                                    stats.decoded_rgb_nz += 1;
+                                                }
+                                                if width != 0 && rows != 0 {
+                                                    let cx = x * 32 / width;
+                                                    let cy = y * 18 / rows;
+                                                    if cx < 32 && cy < 18 {
+                                                        let luma = u32::from(
+                                                            decoded[0]
+                                                                .max(decoded[1])
+                                                                .max(decoded[2]),
+                                                        );
+                                                        stats.grid[cy][cx] += luma;
+                                                        stats.grid_n[cy][cx] += 1;
+                                                    }
+                                                }
+                                                if decoded[3] == 0 {
+                                                    stats.decoded_a_zero += 1;
+                                                }
+                                                if stats.first.is_none()
+                                                    && (bits[0] | bits[1] | bits[2]) != 0
+                                                {
+                                                    stats.first = Some((x, y, raw, decoded));
+                                                }
+                                            }
+                                        }
+                                        Ok(())
+                                    })
+                                    .ok()?;
+                                Some(stats)
+                            });
+                            scanned.flatten().map(|stats| {
+                                crate::output::arguments(format_args!(
+                                    "SCANOUT READ n={n} serial={serial} surface={surface} texture={texture} \
+                                     present={present} completed={completed} rows={rows} bpr={bpr} \
+                                     sampled={} rawrgb={} raw_ch={:?} alpha_pos={} dec_rgb={} dec_a0={} \
+                                     max={:.4?} first={:?}\n",
+                                    stats.sampled,
+                                    stats.rgb_nz,
+                                    stats.ch_nz,
+                                    stats.alpha_pos,
+                                    stats.decoded_rgb_nz,
+                                    stats.decoded_a_zero,
+                                    stats.max,
+                                    stats.first,
+                                ));
+                                if stats.grid_n.iter().flatten().any(|&n| n != 0) {
+                                    for row in 0..18 {
+                                        let mut line = [b' '; 32];
+                                        for cell in 0..32 {
+                                            let n = stats.grid_n[row][cell];
+                                            if n == 0 {
+                                                continue;
+                                            }
+                                            let average = stats.grid[row][cell] / n;
+                                            line[cell] = match average {
+                                                0 => b' ',
+                                                1..=7 => b'.',
+                                                8..=31 => b':',
+                                                32..=95 => b'+',
+                                                _ => b'#',
+                                            };
+                                        }
+                                        crate::output::arguments(format_args!(
+                                            "SCANOUT GRID y{:02} {}\n",
+                                            row,
+                                            core::str::from_utf8(&line)
+                                                .unwrap_or("?")
+                                        ));
+                                    }
+                                }
+                                stats
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    let _ = diag;
                     if !codes && bpr < width * texel {
                         gpu.release(read);
                         return Err(refuse!(
@@ -1201,24 +1365,36 @@ impl Scanout for GopScanout {
                     // content under the same surface id: its rows are no
                     // longer the frame as-is, so release it unstaged (the CPU
                     // composition already staged stands).
-                    if !gpu.offers(surface)
-                    || !gpu.simple_offer()
-                    || read.offer != gpu.current_offer()
-                    // The read must cover the screen. Fewer rows, or a
-                    // color-only row narrower than the screen, would replace
-                    // only part of the frame while marking all of it as the
-                    // GPU's read-back.
-                    || rows < height
-                    || (codes && (bpr < row_bytes || (writer_width as usize) < width))
-                    // A working image's row must hold one screen row of
-                    // texels: a narrower current writer would index past it.
-                    || (!codes && bpr < width.saturating_mul(read.texel as usize))
-                    // A color-only packed read carries no alpha: it may
-                    // stand for a premultiplied layer alone. A straight
-                    // layer keeps the CPU composition, which weights color
-                    // by alpha.
-                    || (codes && !gpu.simple_premultiplied())
-                    {
+                    let (cur_offer, offer_simple, offer_premult, offer_surfaces) = gpu.diag_offer();
+                    let offers = gpu.offers(surface);
+                    let reject = if !offers {
+                        Some("offers")
+                    } else if !offer_simple {
+                        Some("simple_offer")
+                    } else if rows < height {
+                        Some("rows")
+                    } else if codes && (bpr < row_bytes || (writer_width as usize) < width) {
+                        Some("codes_bpr")
+                    } else if !codes && bpr < width.saturating_mul(read.texel as usize) {
+                        Some("bpr")
+                    } else if codes && !offer_premult {
+                        Some("not_premultiplied")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reject {
+                        static DROPS: AtomicU64 = AtomicU64::new(0);
+                        let drop = DROPS.fetch_add(1, Ordering::Relaxed) + 1;
+                        if drop <= 60 || drop % 20 == 0 {
+                            crate::output::arguments(format_args!(
+                                "SCANOUT READ DROP n={n} serial={serial} surface={surface} texture={texture} \
+                                 reason={reason} offers={offers} read_offer={} cur_offer={cur_offer} \
+                                 simple={offer_simple} premult={offer_premult} surfaces={offer_surfaces} \
+                                 rows={rows}/{height} bpr={bpr} width={width} texel={texel} codes={codes} \
+                                 writer_width={writer_width}\n",
+                                read.offer
+                            ));
+                        }
                         gpu.release(read);
                         return Ok(());
                     }
@@ -1315,6 +1491,16 @@ impl Scanout for GopScanout {
                     // partial composition keeps them under its layers instead of
                     // rebuilding the desktop from the guest's older planes.
                     self.read_back = true;
+                    {
+                        static STAGES: AtomicU64 = AtomicU64::new(0);
+                        let stage = STAGES.fetch_add(1, Ordering::Relaxed) + 1;
+                        if stage <= 80 || stage % 20 == 0 {
+                            crate::output::arguments(format_args!(
+                                "SCANOUT READ STAGE n={n} serial={serial} surface={surface} texture={texture} \
+                                 stage={stage} sampled={sampled} nonblack={nonblack} first={first:?}\n"
+                            ));
+                        }
+                    }
                     if log {
                         if trace {
                             crate::output::arguments(format_args!(
@@ -1423,6 +1609,12 @@ impl Scanout for GopScanout {
         // the old GPU offer must not overwrite it.
         #[cfg(feature = "nvk")]
         let offered = core::mem::replace(&mut self.offered, false);
+        #[cfg(feature = "nvk")]
+        let read_back_before = self.read_back;
+        #[cfg(feature = "nvk")]
+        let gpu_simple = self.gpu.as_ref().is_some_and(|gpu| gpu.simple_offer());
+        #[cfg(feature = "nvk")]
+        let keeps_read_back = read_back_before && offered && gpu_simple;
         let result = with_staged(|staged| match staged {
             Some(staged) => {
                 PRESENTS.fetch_add(1, Ordering::Relaxed);
@@ -1434,14 +1626,35 @@ impl Scanout for GopScanout {
                     if let Some(gpu) = self.gpu.as_mut() {
                         gpu.supersede_offer();
                     }
+                    if read_back_before {
+                        static CLEARS: AtomicU64 = AtomicU64::new(0);
+                        let c = CLEARS.fetch_add(1, Ordering::Relaxed) + 1;
+                        if c <= 40 {
+                            crate::output::arguments(format_args!(
+                                "SCANOUT READ CLEAR n={n} why=no_offer full={full} \
+                                 keeps={keeps_read_back}\n"
+                            ));
+                        }
+                    }
                     self.read_back = false;
                 }
                 #[cfg(feature = "nvk")]
-                if filled.is_ok() && offered && full {
-                    // Every row came from the planes again: the kept frame is
-                    // the CPU's composition, not a GPU read-back. The offer
-                    // stays: these rows are the same frame's fallback, and a
-                    // pending read may still replace them.
+                if filled.is_ok() && offered && read_back_before && !keeps_read_back {
+                    // The offer no longer keeps the read-back's bottom layer
+                    // (or never was the simple full-frame offer): the kept
+                    // frame is the CPU's composition, not a GPU read-back.
+                    static CLEARS: AtomicU64 = AtomicU64::new(0);
+                    let c = CLEARS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if c <= 40 {
+                        crate::output::arguments(format_args!(
+                            "SCANOUT READ CLEAR n={n} why={} full={full}\n",
+                            if gpu_simple {
+                                "full_planes"
+                            } else {
+                                "not_simple"
+                            }
+                        ));
+                    }
                     self.read_back = false;
                 }
                 if log {
@@ -1489,6 +1702,8 @@ impl Scanout for GopScanout {
         #[cfg(feature = "nvk")]
         {
             self.read_back
+                && self.offered
+                && self.gpu.as_ref().is_some_and(|gpu| gpu.simple_offer())
         }
         #[cfg(not(feature = "nvk"))]
         {

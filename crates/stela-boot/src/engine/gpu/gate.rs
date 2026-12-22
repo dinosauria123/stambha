@@ -9,9 +9,10 @@
 //! stack takes the compilations the calls defer, one at a time under the
 //! compiler's own lock ([`run_job`]): a call that needs one is answered
 //! not ready, and its guest thread sleeps and calls again. A third takes
-//! the queue while a long pipeline compile is set aside on the second, and
-//! a render pipeline's call whose process waited 15 s for compiles goes on
-//! without its own (`stela_drivers::gpu::metal::deferred`).
+//! the queue while a long pipeline compile is set aside on the second. A
+//! render pipeline's call waits for its compile rather than going on
+//! without its pipeline, whose draws of static content would be left out
+//! (`stela_drivers::gpu::metal::deferred`).
 use super::{
     BOOT_CPU, Bound, Installed, PAGE, client, installed, look_again, pump_waiting, slice,
     stack::{self, Stack},
@@ -351,7 +352,11 @@ pub(in crate::engine) fn run_job(taker: Taker) -> bool {
                 let now = host::rdtsc();
                 let waited = shared()
                     .iter()
-                    .map(|service| service.longest_parked_wait(now))
+                    .map(|service| {
+                        service
+                            .longest_parked_wait(now)
+                            .max(service.longest_job_wait(now))
+                    })
                     .max()
                     .unwrap_or(0);
                 busy_pause_after_slice(step.ticks, millis, waited)
@@ -379,6 +384,11 @@ fn note_long_step(ticks: u64, millis: u64, taker: Taker) {
 /// A guest's call waits for a job now.
 pub(in crate::engine) fn job_parked() -> bool {
     shared().iter().any(|service| service.job_parked())
+}
+
+/// A background job waits or runs.
+pub(in crate::engine) fn jobs_waiting() -> bool {
+    shared().iter().any(|service| service.jobs_waiting())
 }
 
 /// Resumes a job that waits between slices, for a wait outside every job
@@ -1876,14 +1886,20 @@ fn open_gpu(gpu: &Installed, index: usize, bound: &Bound) -> Result<Arc<Shared>,
                             .find(|compile| compile.load(Ordering::Relaxed) == 0)
                     {
                         free.store(aside.top(), Ordering::Relaxed);
-                        let after = gpu.tsc_hz / 1000 * ASIDE_AFTER_MILLIS;
-                        service.set_aside_stack(aside.top(), after);
+                        // Stela: a long render-pipeline compile is set
+                        // aside once another job waits, so short pipelines
+                        // do not queue behind it; the call waits for the
+                        // compile only up to its background limit.
+                        service
+                            .set_aside_stack(aside.top(), gpu.tsc_hz / 1000 * ASIDE_AFTER_MILLIS);
                         core::mem::forget(aside);
                     }
                 }
-                // A render pipeline's call waits for its compile, and goes
-                // on and draws without it once its process waited well under
-                // what WindowServer's watchdog gives it.
+                // A render pipeline's call waits for its compile up to the
+                // background limit: past it the call goes on without the
+                // pipeline (COMPILING) instead of holding the process past
+                // its watchdog, and draws that need it draw nothing until
+                // the job is adopted.
                 service.set_background_after(gpu.tsc_hz / 1000 * BACKGROUND_AFTER_MILLIS);
                 // Imports' exports and driver imports run after their turn
                 // on a stack of their own; without one they stay in it. So

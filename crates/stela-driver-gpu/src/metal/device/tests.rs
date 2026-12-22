@@ -1432,6 +1432,33 @@ fn a_variant_draw_finds_the_pipeline_its_job_made_in_the_background() {
     );
 }
 
+/// A pipeline whose job was adopted in the background is made without a
+/// draw asking for it: macOS may stop drawing its layer for minutes, and
+/// its own draws would otherwise be the only ones to look for it.
+#[test]
+fn adopted_jobs_make_pending_pipelines_without_a_draw() {
+    let (mut device, lock) = background_device();
+    let vertex = device.new_function(LIBRARY, "vertex", Some(&[])).unwrap();
+    let fragment = device.new_function(LIBRARY, "fragment", Some(&[])).unwrap();
+    let first = device
+        .new_render_pipeline(&bicubic_request(vertex, fragment))
+        .unwrap();
+    let second = device
+        .new_render_pipeline(&bicubic_request(vertex, fragment))
+        .unwrap();
+    device.set_background(false);
+    assert!(device.render_pipeline_pending(first));
+    assert!(device.render_pipeline_pending(second));
+    for job in device.take_background_jobs() {
+        let done = job.run(&lock.lock.hold(lock.relax));
+        device.backend.adopt_job(done);
+        device.note_adopted(1);
+    }
+    device.drain_pending();
+    assert!(!device.render_pipeline_pending(first));
+    assert!(!device.render_pipeline_pending(second));
+}
+
 /// A compile that failed in the background, as when memory ran short, is
 /// tried again, and the pipeline draws; a call about to create in its turn
 /// looks for it first.

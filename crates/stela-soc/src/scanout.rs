@@ -254,9 +254,10 @@ pub trait Scanout {
 
     /// Whether the rows [`Self::try_present_rows`] fills sit beneath a frame
     /// the sink took from a GPU read-back, not from the guest's planes: the
-    /// damaged-row composer then keeps the sink's pixels for the bottom
-    /// layer instead of replacing them with the (by then stale) planes, so a
-    /// cursor-only update blends onto the desktop already on screen.
+    /// composer then keeps the sink's pixels for the bottom layer instead of
+    /// replacing them with the (by then stale) planes, whether it fills a
+    /// cursor's rows or the whole frame, so a cursor-only update blends onto
+    /// the desktop already on screen.
     fn keeps_read_back(&self) -> bool {
         false
     }
@@ -1180,9 +1181,9 @@ fn present_rows(
 ) -> Result<()> {
     let mode = sink.mode();
     let height = mode.height as usize;
-    // Only a partial composition can keep the sink's rows: a whole frame
-    // (`None`) is composed from the planes again.
-    let over_kept = damage.is_some() && sink.keeps_read_back();
+    // A sink whose kept frame came from a GPU read-back keeps its pixels for
+    // the bottom layer under every update, a whole frame included.
+    let over_kept = sink.keeps_read_back();
     if sink.try_present_rows(damage.clone(), &mut |y, row| {
         if over_kept {
             rows.compose_kept(y, row, &mut read)
@@ -1371,13 +1372,15 @@ impl<'a> Rows<'a> {
                 / (2 * u64::from(destination.height));
             let out = &mut out[xs[0] * 4..xs[1] * 4];
             let read = &mut |iova: u64, bytes: &mut [u8]| read(index, iova, bytes);
+            if index == 0 && kept {
+                // The kept pixels are this layer's, rendered on the GPU
+                // and already opaque: reading the plane here would replace
+                // the desktop with older guest pixels. A straight-alpha
+                // bottom layer needs the same treatment as a premultiplied
+                // one; its read-back pixels already had alpha applied.
+                continue;
+            }
             if index == 0 && self.direct_base {
-                if kept {
-                    // The kept pixels are this layer's, rendered on the GPU
-                    // and already opaque: reading the plane here would
-                    // replace the desktop with older guest pixels.
-                    continue;
-                }
                 // The bottom layer covers the screen: its alpha plane says
                 // nothing about the pixels shown over black. Take its color
                 // plane as opaque; a GPU that did not write a two-plane

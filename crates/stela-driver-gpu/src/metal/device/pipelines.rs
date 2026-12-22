@@ -306,6 +306,9 @@ struct PendingCreation {
     /// How often its creation failed after it was answered: it is tried
     /// again, each time after twice as many jobs, up to 256.
     failed: u32,
+    /// Draws that bound it and drew nothing, as it was still made: whether
+    /// they keep coming says whether its maker still waits for it.
+    skipped: u32,
 }
 
 /// What the device does of render pipelines whose creation goes on in the
@@ -1543,6 +1546,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let pending = vulkan.is_none().then_some(PendingCreation {
             looked: self.background.adopted,
             failed: 0,
+            skipped: 0,
         });
         if pending.is_some() {
             self.background.report.pipelines += 1;
@@ -1879,6 +1883,29 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         Ok(id)
     }
 
+    /// Temporary diagnostic: render pipelines still answered while their
+    /// creation runs, by id and entry points (at most eight).
+    pub fn pending_render_pipelines(&self) -> Vec<String> {
+        let mut pending = Vec::new();
+        for render in self.pipelines.render.iter() {
+            if render.pending.is_none() {
+                continue;
+            }
+            let id = render.state.id;
+            let entries = self
+                .pipelines
+                .entries(BoundPipeline::Render(id))
+                .unwrap_or_default();
+            let skipped = render.pending.map_or(0, |pending| pending.skipped);
+            pending.push(format!("{id}:{} skips={skipped}",
+                                 super::gpu_times::names(entries)));
+            if pending.len() == 8 {
+                break;
+            }
+        }
+        pending
+    }
+
     pub fn render_pipeline_state(&self, id: RenderPipelineId) -> Result<&RenderPipelineState> {
         Ok(&self.pipelines.render.get(id.0)?.state)
     }
@@ -1903,7 +1930,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // A variant waits for the pipeline, then compiles as any does:
             // a pipeline drawn with only as variants has no other draw that
             // looks for what its job made.
-            self.made_in_background(index)?;
+            if let Err(error) = self.made_in_background(index) {
+                if let Ok(render) = self.pipelines.render.get_mut(index)
+                    && let Some(pending) = render.pending.as_mut()
+                {
+                    pending.skipped = pending.skipped.saturating_add(1);
+                }
+                return Err(error);
+            }
         }
         let render = self.pipelines.render.get(index)?;
         if bicubic == render.state.bicubic
@@ -1976,6 +2010,33 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         Ok(pipeline)
     }
 
+    /// Looks for the render pipelines answered while a job made them, once
+    /// another job was adopted since a draw last looked: macOS may stop
+    /// drawing a layer for minutes, and a pipeline whose own draws stopped
+    /// before its job did would otherwise wait for an adoption that only
+    /// its own draws used to bring. Each look happens in a turn that may
+    /// defer, so a creation still compiling leaves a job and returns.
+    pub fn drain_pending(&mut self) {
+        if !self.backend.may_defer() || self.deferred() {
+            return;
+        }
+        let adopted = self.background.adopted;
+        let mut due = Vec::new();
+        for (index, render) in self.pipelines.render.iter().enumerate() {
+            let Some(pending) = render.pending else {
+                continue;
+            };
+            if adopted - pending.looked >= 1 << pending.failed.min(8)
+                && let Ok(index) = u32::try_from(index)
+            {
+                due.push(index);
+            }
+        }
+        for index in due {
+            let _ = self.made_in_background(index);
+        }
+    }
+
     /// The Vulkan pipeline of the render pipeline at `index`, answered while
     /// its creation went on in the background: once a job was adopted since
     /// a draw last looked, the creation runs again, as its own call would,
@@ -1988,6 +2049,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let pending = render.pending.unwrap_or(PendingCreation {
             looked: adopted,
             failed: 0,
+            skipped: 0,
         });
         if adopted - pending.looked < 1 << pending.failed.min(8)
             || !self.backend.may_defer()
@@ -2038,11 +2100,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 Ok(pipeline)
             }
             // Still made, or memory ran short for now: looked for again
-            // once another job is adopted.
+            // once another job is adopted, or a draw finds it still pending.
             Ok(None) | Err(Error::OutOfMemory) => {
                 render.pending = Some(PendingCreation {
                     looked: adopted,
                     failed: pending.failed,
+                    skipped: pending.skipped,
                 });
                 self.background.report.skipped_draws += 1;
                 Err(COMPILING)
@@ -2051,6 +2114,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 render.pending = Some(PendingCreation {
                     looked: adopted,
                     failed: pending.failed.saturating_add(1),
+                    skipped: pending.skipped,
                 });
                 self.background.report.skipped_draws += 1;
                 self.unsupported(

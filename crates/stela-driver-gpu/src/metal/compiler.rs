@@ -391,8 +391,14 @@ const STITCHED: usize = 16;
 /// again for the rest. Each holds its library until it ran.
 const LEFT_PER_CALL: usize = 8;
 
-/// The NIR budget of a device's compiled shaders.
-pub const NIR_BUDGET: usize = 96 << 20;
+/// The NIR budget of a device's compiled shaders. Core Animation's generic
+/// Vfx shader is larger than a quarter of the old 96 MiB budget, so its NIR
+/// was not kept and every pipeline state using it compiled it again.
+/// The most NIR the boot keeps for its device: the shaders the guest makes
+/// again, within it. A quarter of it is the most one shader may take, so a
+/// huge fixed-fragment shader is not kept, which would hold the boot's memory
+/// as its compiles already need it most.
+pub const NIR_BUDGET: usize = 64 << 20;
 
 // SAFETY: the target's NIR options are the driver's, read from any thread.
 unsafe impl Send for AirCompiler {}
@@ -806,6 +812,15 @@ impl AirCompiler {
         );
         if let Some((_, entry)) = &self.deferred_entry {
             line.push_str(&alloc::format!(" entry={entry:?}"));
+        }
+        if let Some(nir) = &self.nir
+            && (nir.rejected != 0 || nir.largest > (8 << 20))
+        {
+            line.push_str(&alloc::format!(
+                " diag_nir_largest={}M diag_nir_rejected={}",
+                nir.largest >> 20,
+                nir.rejected
+            ));
         }
         line
     }

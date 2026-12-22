@@ -4252,7 +4252,12 @@ fn flush(
     // call; the queue is used only by this backend.
     let submitted = unsafe { device.queue_submit2(queue, pending, vk::Fence::null()) };
     pending.clear();
-    submitted.map_err(failure)
+    submitted.map_err(|result| match result {
+        // A command buffer of the call before the one i915 never saw may
+        // run, and submitting them all again would run it twice.
+        vk::Result::NOT_READY => Error::DeviceLost,
+        result => failure(result),
+    })
 }
 
 /// Keep the Vulkan packet for a single ordinary segment on the stack.
@@ -4277,7 +4282,13 @@ fn submit_single_segment(
         .signal_semaphore_infos(signal.as_slice())];
     // SAFETY: the backend owns the queue and recorded buffer. All packet
     // arrays stay alive for the call, which consumes their contents.
-    Some(unsafe { device.queue_submit2(queue, &submits, vk::Fence::null()) }.map_err(failure))
+    let submitted = unsafe { device.queue_submit2(queue, &submits, vk::Fence::null()) };
+    Some(submitted.map_err(|result| match result {
+        // The driver never took it: nothing of the submission changed, so
+        // it runs again rather than failing its command buffer.
+        vk::Result::NOT_READY => Error::NotTaken,
+        result => failure(result),
+    }))
 }
 
 impl NativeBackend {

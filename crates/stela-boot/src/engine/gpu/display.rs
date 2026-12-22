@@ -62,6 +62,13 @@ pub(in crate::engine) struct GpuScanout {
     /// known surface is probed in rotation.
     next_surface: usize,
     next_textures: Vec<(u32, usize)>,
+    /// Surfaces offered recently, including those no longer in the latest
+    /// frame: WindowServer triple-buffers its layers and rotates their
+    /// surfaces every frame, so a read started under one offer completes
+    /// after the offer has moved to the next buffer. Keeping a bounded
+    /// history lets that completed frame still stage instead of being
+    /// dropped every time.
+    recent_surfaces: Vec<u32>,
     /// The last composition was one untransformed full-frame layer: only
     /// then may a read-back's rows replace the composed frame as-is.
     simple_offer: bool,
@@ -217,10 +224,24 @@ impl GpuScanout {
         self.pending.is_none() && !self.surfaces.is_empty()
     }
 
-    /// Whether `surface` is among those the last composition offered: a
-    /// read of a surface no longer offered must not be staged.
+    /// Whether `surface` is among those the last composition offered, or a
+    /// recent one from the same triple-buffered rotation: a read of a
+    /// surface no longer offered must not be staged.
     pub(in crate::engine) fn offers(&self, surface: u32) -> bool {
-        self.surfaces.contains(&surface)
+        self.surfaces.contains(&surface) || self.recent_surfaces.contains(&surface)
+    }
+
+    /// Notes the surfaces of a composition in the bounded recent history.
+    fn remember_surfaces(&mut self) {
+        for index in 0..self.surfaces.len() {
+            let surface = self.surfaces[index];
+            if !self.recent_surfaces.contains(&surface) {
+                self.recent_surfaces.push(surface);
+                if self.recent_surfaces.len() > 16 {
+                    self.recent_surfaces.remove(0);
+                }
+            }
+        }
     }
 
     /// Whether the last composition was a single untransformed layer, so
@@ -241,6 +262,7 @@ impl GpuScanout {
     /// unstaged; the staged CPU rows stay.
     pub(in crate::engine) fn supersede_offer(&mut self) {
         self.surfaces.clear();
+        self.recent_surfaces.clear();
         self.simple_offer = false;
         self.simple_premultiplied = false;
         self.start_wanted = false;
@@ -258,6 +280,16 @@ impl GpuScanout {
     /// The current offer counter, stamped onto reads at their start.
     pub(in crate::engine) fn current_offer(&self) -> u64 {
         self.offer_counter
+    }
+
+    /// Temporary diagnostic: current offer state for logging.
+    pub(in crate::engine) fn diag_offer(&self) -> (u64, bool, bool, usize) {
+        (
+            self.offer_counter,
+            self.simple_offer,
+            self.simple_premultiplied,
+            self.surfaces.len(),
+        )
     }
 
     /// Starts a read of the known surface's working image; `present` decodes
@@ -301,6 +333,14 @@ impl GpuScanout {
         // multi-layer composition rather than copying rows `flush` discards.
         // A diagnostic read (present=false) still inspects any offer.
         if present && !self.simple_offer {
+            static SKIP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            let skip = SKIP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+            if skip <= 20 {
+                output::arguments(format_args!(
+                    "GPU READ SKIP n={skip} present=true simple_offer=false surfaces={:?}\n",
+                    self.surfaces
+                ));
+            }
             return Ok(());
         }
         if self.surfaces.is_empty() {
@@ -355,6 +395,21 @@ impl GpuScanout {
             };
             match started {
                 Ok((generation, (read_back, bytes_per_row, height, texel, texture, srgb))) => {
+                    if self.pending.is_some() {
+                        static STALL: core::sync::atomic::AtomicU64 =
+                            core::sync::atomic::AtomicU64::new(0);
+                        let n = STALL.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+                        if n <= 20 {
+                            output::arguments(format_args!(
+                                "GPU READ STALL n={n} age={} release={} generation={} surface={} texture={}\n",
+                                self.pending_age,
+                                self.stalled.1,
+                                self.stalled.0,
+                                self.pending.as_ref().map_or(0, |read| read.surface),
+                                self.pending.as_ref().map_or(0, |read| read.texture),
+                            ));
+                        }
+                    }
                     self.pending = Some(DisplayRead {
                         read_back,
                         bytes_per_row,
@@ -371,6 +426,18 @@ impl GpuScanout {
                         generation,
                         offer: self.offer_counter,
                     });
+                    {
+                        static STARTED: core::sync::atomic::AtomicU64 =
+                            core::sync::atomic::AtomicU64::new(0);
+                        let n = STARTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+                        if n <= 80 || n % 20 == 0 {
+                            output::arguments(format_args!(
+                                "GPU READ START n={n} surface={surface} texture={texture} present={present} \
+                                 offer={} bpr={bytes_per_row} height={height} texel={texel}\n",
+                                self.offer_counter
+                            ));
+                        }
+                    }
                     // This turn drained the spent read-backs it freed:
                     // their staging capacity is returned.
                     self.pending_age = 0;
@@ -462,6 +529,7 @@ pub(in crate::engine) fn compose_framebuffer(
         // cleanup.
         if let Some(gpu) = state.as_mut() {
             gpu.surfaces.clear();
+            gpu.recent_surfaces.clear();
             gpu.simple_offer = false;
             gpu.simple_premultiplied = false;
             let key = (
@@ -509,6 +577,7 @@ pub(in crate::engine) fn compose_framebuffer(
             surfaces: surfaces.clone(),
             next_surface: 0,
             next_textures: Vec::new(),
+            recent_surfaces: Vec::new(),
             simple_offer: false,
             simple_premultiplied: false,
             offer_counter: 0,
@@ -521,18 +590,26 @@ pub(in crate::engine) fn compose_framebuffer(
     }
     let gpu = state.as_mut().ok_or("the read buffer is not shared")?;
     gpu.surfaces = surfaces;
-    // A read-back's rows replace the composed frame as-is only when one
-    // untransformed layer covers the scanout: a crop or a smaller source
-    // rectangle would write the working image outside it.
+    gpu.remember_surfaces();
+    // A read-back's rows replace the composed frame as-is when the bottom
+    // layer is one untransformed two-plane layer covering the scanout: a crop
+    // or a smaller source rectangle would write the working image outside
+    // it. Overlays above it, such as the cursor, are composed over the kept
+    // read-back rows by the CPU fallback.
     let [screen_width, screen_height] = screen;
     let was_simple = gpu.simple_offer;
-    gpu.simple_offer = layers.len() == 1
-        && layers[0].source == layers[0].destination
-        && layers[0].source[0] == 0
-        && layers[0].source[1] == 0
-        && layers[0].source[2] >= screen_width
-        && layers[0].source[3] >= screen_height;
-    gpu.simple_premultiplied = layers.len() == 1 && layers[0].premultiplied;
+    let main = layers.first();
+    let main_full = main.is_some_and(|layer| {
+        matches!(layer.format, ComposeFormat::Xr10A8)
+            && layer.surface != 0
+            && layer.source == layer.destination
+            && layer.source[0] == 0
+            && layer.source[1] == 0
+            && layer.source[2] >= screen_width
+            && layer.source[3] >= screen_height
+    });
+    gpu.simple_offer = main_full;
+    gpu.simple_premultiplied = main_full && main.is_some_and(|layer| layer.premultiplied);
     let key = (
         gpu.surfaces.clone(),
         gpu.simple_offer,
@@ -541,6 +618,20 @@ pub(in crate::engine) fn compose_framebuffer(
     if gpu.offer_key != key {
         gpu.offer_key = key;
         gpu.offer_counter = gpu.offer_counter.wrapping_add(1);
+        static OFFERS: AtomicU64 = AtomicU64::new(0);
+        let n = OFFERS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 80 || n % 20 == 0 {
+            output::arguments(format_args!(
+                "GPU OFFER n={n} surfaces={:?} simple={} premult={} counter={} was_simple={} start={} pending={}\n",
+                gpu.surfaces,
+                gpu.simple_offer,
+                gpu.simple_premultiplied,
+                gpu.offer_counter,
+                was_simple,
+                start,
+                gpu.pending.is_some(),
+            ));
+        }
     }
     // Only the transition into an offer a presenting read can use starts
     // at once; later offers of the same eligibility leave the interval to

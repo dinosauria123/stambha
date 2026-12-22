@@ -1,0 +1,263 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dino <dino@localhost>
+Date: Sat, 19 Dec 2026 03:53:13 +0900
+Subject: [PATCH] hasvk/elk/stela: compile fixed-fragment variants quickly
+
+---
+ src/intel/compiler/elk/elk_fs.cpp             | 142 ++++++++++++------
+ .../compiler/elk/elk_fs_reg_allocate.cpp      |   5 +
+ 2 files changed, 97 insertions(+), 50 deletions(-)
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index d235641242101567b9dfcae9c826e008dfff1472..d9207d19d9c9b808a05dc42373b43f47dfb5050f 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -5567,7 +5567,12 @@ elk_fs_visitor::optimize()
+ 
+ #define OPT(pass, args...) ({                                           \
+       pass_num++;                                                       \
++      const int64_t stela_pass_start = os_time_get_nano();              \
+       bool this_progress = pass(args);                                  \
++      const int64_t stela_pass_taken = os_time_get_nano() - stela_pass_start; \
++      if (is_fixed_frag && stela_pass_taken > 500000000LL)              \
++         STELA_LOG("ELK FS fixed pass %s took %lld ms", #pass,          \
++                   (long long)(stela_pass_taken / 1000000));            \
+                                                                         \
+       if (this_progress)                                                \
+          debug_optimizer(nir, #pass, iteration, pass_num);              \
+@@ -5611,18 +5616,20 @@ elk_fs_visitor::optimize()
+       OPT(opt_peephole_sel);
+       OPT(elk_dead_control_flow_eliminate, this);
+       OPT(opt_saturate_propagation);
+-      OPT(register_coalesce);
++      if (!is_fixed_frag)
++         OPT(register_coalesce);
+       OPT(compute_to_mrf);
+       OPT(eliminate_find_live_channel);
+ 
+       OPT(compact_virtual_grfs);
+-   } while (progress && iteration < (is_fixed_frag ? 2 : 8));
++   } while (progress && iteration < (is_fixed_frag ? 1 : 8));
+ 
+    progress = false;
+    pass_num = 0;
+ 
+    if (OPT(lower_pack)) {
+-      OPT(register_coalesce);
++      if (!is_fixed_frag)
++         OPT(register_coalesce);
+       OPT(dead_code_eliminate);
+    }
+ 
+@@ -5653,7 +5660,8 @@ elk_fs_visitor::optimize()
+        * whole logical instruction.
+        */
+       OPT(opt_cse);
+-      OPT(register_coalesce);
++      if (!is_fixed_frag)
++         OPT(register_coalesce);
+       OPT(compute_to_mrf);
+       OPT(dead_code_eliminate);
+       OPT(remove_duplicate_mrf_writes);
+@@ -5669,7 +5677,8 @@ elk_fs_visitor::optimize()
+       if (!devinfo->has_64bit_float || !devinfo->has_64bit_int)
+          OPT(opt_algebraic);
+ 
+-      OPT(register_coalesce);
++      if (!is_fixed_frag)
++         OPT(register_coalesce);
+       OPT(lower_simd_width);
+       OPT(compute_to_mrf);
+       OPT(dead_code_eliminate);
+@@ -5847,55 +5856,65 @@ elk_fs_visitor::allocate_registers(bool allow_spilling)
+          logged = true;
+       }
+    }
+-   const unsigned first_mode =
+-      is_fixed_frag ? (trivial_fits ? 2 : 0) : 0;
+-   const unsigned mode_count = is_fixed_frag && trivial_fits
+-                                  ? 1
+-                                  : (unsigned)ARRAY_SIZE(pre_modes);
+-   for (unsigned i = first_mode; i < first_mode + mode_count; i++) {
+-      enum instruction_scheduler_mode sched_mode = pre_modes[i];
++   const bool direct_spill = is_fixed_frag && !trivial_fits;
++   if (direct_spill) {
++      /* Stela: the generic Vfx fixed-fragment shader needs spills and
++       * allocates with the lifo order: allocate one scheduled order with
++       * spilling from the start instead of trying four non-spilling orders
++       * first, each rebuilding its graph. */
++      schedule_instructions_pre_ra(sched, SCHEDULE_PRE_LIFO);
++      this->shader_stats.scheduler_mode = scheduler_mode_name[SCHEDULE_PRE_LIFO];
++      debug_optimizer(nir, shader_stats.scheduler_mode, 95, 3);
++      allocated = assign_regs(true, spill_all);
++   } else {
++      const unsigned first_mode = is_fixed_frag ? 2 : 0;
++      const unsigned mode_count =
++         is_fixed_frag ? 1 : (unsigned)ARRAY_SIZE(pre_modes);
++      for (unsigned i = first_mode; i < first_mode + mode_count; i++) {
++         enum instruction_scheduler_mode sched_mode = pre_modes[i];
+ 
+-      schedule_instructions_pre_ra(sched, sched_mode);
+-      this->shader_stats.scheduler_mode = scheduler_mode_name[sched_mode];
++         schedule_instructions_pre_ra(sched, sched_mode);
++         this->shader_stats.scheduler_mode = scheduler_mode_name[sched_mode];
+ 
+-      debug_optimizer(nir, shader_stats.scheduler_mode, 95, i);
++         debug_optimizer(nir, shader_stats.scheduler_mode, 95, i);
+ 
+-      if (trivial_fits) {
+-         assign_regs_trivial();
+-         allocated = !this->failed;
+-         break;
+-      }
++         if (trivial_fits) {
++            assign_regs_trivial();
++            allocated = !this->failed;
++            break;
++         }
+ 
+-      /* We should only spill registers on the last scheduling. */
+-      assert(!spilled_any_registers);
++         /* We should only spill registers on the last scheduling. */
++         assert(!spilled_any_registers);
+ 
+-      allocated = assign_regs(false, spill_all);
+-      if (allocated)
+-         break;
++         allocated = assign_regs(false, spill_all);
++         if (allocated)
++            break;
+ 
+-      /* Save the maximum register pressure */
+-      uint32_t this_pressure = compute_max_register_pressure();
++         /* Save the maximum register pressure */
++         uint32_t this_pressure = compute_max_register_pressure();
+ 
+-      if (0) {
+-         fprintf(stderr, "Scheduler mode \"%s\" spilled, max pressure = %u\n",
+-                 scheduler_mode_name[sched_mode], this_pressure);
+-      }
++         if (0) {
++            fprintf(stderr, "Scheduler mode \"%s\" spilled, max pressure = %u\n",
++                    scheduler_mode_name[sched_mode], this_pressure);
++         }
+ 
+-      if (this_pressure < best_register_pressure) {
+-         best_register_pressure = this_pressure;
+-         best_sched = sched_mode;
+-         delete[] best_pressure_order;
+-         best_pressure_order = save_instruction_order(cfg);
+-      }
++         if (this_pressure < best_register_pressure) {
++            best_register_pressure = this_pressure;
++            best_sched = sched_mode;
++            delete[] best_pressure_order;
++            best_pressure_order = save_instruction_order(cfg);
++         }
+ 
+-      /* Reset back to the original order before trying the next mode */
+-      restore_instruction_order(cfg, orig_order);
+-      invalidate_analysis(DEPENDENCY_INSTRUCTIONS);
++         /* Reset back to the original order before trying the next mode */
++         restore_instruction_order(cfg, orig_order);
++         invalidate_analysis(DEPENDENCY_INSTRUCTIONS);
++      }
+    }
+ 
+    ralloc_free(scheduler_ctx);
+ 
+-   if (!allocated) {
++   if (!allocated && !direct_spill) {
+       if (0) {
+          fprintf(stderr, "Spilling - using lowest-pressure mode \"%s\"\n",
+                  scheduler_mode_name[best_sched]);
+@@ -6652,6 +6671,26 @@ elk_compile_fs(const struct elk_compiler *compiler,
+     * (boot 226). The real shaders are back on; the fallbacks stay for the
+     * stable baseline and for a future present-path test. */
+    const bool gradient_all = false;
++   /* Stela: Core Animation's generic fixed-fragment shader is 75k
++    * instructions, far past Gen7's signed 16-bit (262 KiB) branch range;
++    * the release build truncates its JIP/UIP targets, making the GPU hang.
++    * Keep the real shaders for every variant that fits and draw a
++    * gradient for the oversized one so WindowServer can go on. */
++   bool huge_fixed_frag = false;
++   if (fixed_frag) {
++      unsigned fixed_instrs = 0, fixed_blocks = 0;
++      nir_foreach_function_impl(impl, nir) {
++         nir_foreach_block(block, impl) {
++            fixed_blocks++;
++            nir_foreach_instr(_, block)
++               fixed_instrs++;
++         }
++      }
++      huge_fixed_frag = fixed_instrs > 4096;
++      STELA_LOG("STELA fixed_frag NIR %u instructions in %u blocks%s",
++                fixed_instrs, fixed_blocks,
++                huge_fixed_frag ? " (gradient fallback)" : "");
++   }
+    /* Stela diagnostic: dump sends of the texture-reading shaders (the
+     * assembly printer is filtered to sends in elk_disasm_info.c) to
+     * compare their message descriptors with the binding table hasvk
+@@ -6758,27 +6797,30 @@ elk_compile_fs(const struct elk_compiler *compiler,
+       }
+    }
+ 
+-   /* Stela: Core Animation's generic Vfx fragment shader is ~42k
+-    * instructions and ELK takes ~37 s to compile it on Haswell, which trips
+-    * the guest's watchdog. A solid magenta fill keeps that pipeline and the
+-    * display path alive; every other fragment shader compiles as it is. */
+-   if (magenta_all || gradient_all) {
++   /* Stela: Core Animation's generic Vfx fragment shader is ~75k ELK
++    * instructions, past Gen7's 262 KiB branch range, and takes ~37 s to
++    * compile before that; replacing just the oversized fixed_frag above
++    * keeps the display path alive while every other shader compiles as it
++    * is. */
++   if (magenta_all || gradient_all || huge_fixed_frag) {
+       static bool logged = false;
++      const bool use_gradient = gradient_all || huge_fixed_frag;
+       if (!logged) {
+-         mesa_logw(gradient_all ? "ELK FS gradient fallback active"
+-                                : "ELK FS magenta fallback active");
++         mesa_logw(huge_fixed_frag ? "ELK FS huge fixed_frag gradient fallback active"
++                  : use_gradient ? "ELK FS gradient fallback active"
++                                 : "ELK FS magenta fallback active");
+          logged = true;
+       }
+       nir_builder b = nir_builder_init_simple_shader(
+          MESA_SHADER_FRAGMENT, nir->options,
+-         gradient_all ? "fixed_frag_lph_cpf_gradient"
++         use_gradient ? "fixed_frag_lph_cpf_gradient"
+                       : "fixed_frag_lph_cpf_fallback");
+       const struct glsl_type *out_type = glsl_vector_type(GLSL_TYPE_FLOAT, 4);
+       nir_variable *out_var =
+          nir_variable_create(b.shader, nir_var_shader_out, out_type, "out");
+       out_var->data.location = FRAG_RESULT_DATA0;
+       nir_def *color;
+-      if (gradient_all) {
++      if (use_gradient) {
+          nir_def *xy = nir_build_frag_coord(&b, 2);
+          nir_def *r = nir_fmul(&b, nir_channel(&b, xy, 0),
+                                nir_imm_float(&b, 1.0f / 1366.0f));
+diff --git a/src/intel/compiler/elk/elk_fs_reg_allocate.cpp b/src/intel/compiler/elk/elk_fs_reg_allocate.cpp
+index 7f1ea3cd5af57befa87039429b683534b622a115..c6a10937cb05c30d356d81db36f402e1d48b8efb 100644
+--- a/src/intel/compiler/elk/elk_fs_reg_allocate.cpp
++++ b/src/intel/compiler/elk/elk_fs_reg_allocate.cpp
+@@ -1173,6 +1173,8 @@ elk_fs_reg_alloc::assign_regs(bool allow_spilling, bool spill_all)
+       unsigned nr_spills = 1;
+       if (compiler->spilling_rate)
+          nr_spills = MAX2(1, spilled / compiler->spilling_rate);
++      if (fs->is_fixed_frag)
++         nr_spills = MAX2(nr_spills, spilled / 8);
+ 
+       for (unsigned j = 0; j < nr_spills; j++) {
+          int reg = choose_spill_reg();
+@@ -1196,6 +1198,9 @@ elk_fs_reg_alloc::assign_regs(bool allow_spilling, bool spill_all)
+       }
+    }
+ 
++   if (fs->is_fixed_frag && spilled)
++      STELA_LOG("ELK FS fixed_frag spilled %u registers", spilled);
++
+    if (spilled)
+       fs->invalidate_analysis(DEPENDENCY_INSTRUCTIONS | DEPENDENCY_VARIABLES);
+ 
