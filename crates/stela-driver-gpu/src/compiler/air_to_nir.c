@@ -9987,8 +9987,11 @@ stela_air_lower_fp16_alu(nir_shader *shader, bool round_toward_zero)
                nir_builder_alu_instr_finish_and_insert(&b, lowered);
 
             if (out_half) {
-               result = round_toward_zero ? nir_f2f16_rtz(&b, result) :
-                                            nir_f2f16_rtne(&b, result);
+               /* The result of arithmetic, not a narrowing conversion the
+                * conversion-rounding option governs: half arithmetic rounds
+                * to nearest even, as RTE_FP16 declares (air_to_nir.h says
+                * round_toward_zero is the conversions'). */
+               result = nir_f2f16_rtne(&b, result);
             }
             nir_def_rewrite_uses(&alu->def, result);
             nir_instr_remove(&alu->instr);

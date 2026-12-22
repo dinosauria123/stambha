@@ -2750,13 +2750,21 @@ impl NativeOutside {
         let mut from_fd = vk::ImportMemoryFdInfoKHR::default()
             .handle_type(DMA_BUF)
             .fd(exported.fd);
+        // The flag is only allowed with bufferDeviceAddress, and nothing
+        // here consumes the address when the device lacks it: ask for one
+        // only where the feature is on.
+        let address = self.buffer_device_address.load(Ordering::Acquire);
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let allocate = vk::MemoryAllocateInfo::default()
             .allocation_size(exported.bytes)
-            .memory_type_index(index)
-            .push_next(&mut flags)
-            .push_next(&mut from_fd);
+            .memory_type_index(index);
+        let allocate = if address {
+            allocate.push_next(&mut flags)
+        } else {
+            allocate
+        }
+        .push_next(&mut from_fd);
         // SAFETY: the allocate info and its chain outlive the call.
         match unsafe { self.device.allocate_memory(&allocate, None) } {
             Ok(memory) => {
@@ -3184,13 +3192,19 @@ impl Backend for NativeBackend {
         let mut from_fd = vk::ImportMemoryFdInfoKHR::default()
             .handle_type(DMA_BUF)
             .fd(fd);
+        // As allocate_import: the flag only where bufferDeviceAddress is on.
+        let address = self.buffer_device_address.load(Ordering::Acquire);
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let allocate = vk::MemoryAllocateInfo::default()
             .allocation_size(bytes)
-            .memory_type_index(index)
-            .push_next(&mut flags)
-            .push_next(&mut from_fd);
+            .memory_type_index(index);
+        let allocate = if address {
+            allocate.push_next(&mut flags)
+        } else {
+            allocate
+        }
+        .push_next(&mut from_fd);
         // SAFETY: the allocate info and its chain outlive the call; the
         // driver owns `fd` once the import succeeds.
         let memory = unsafe { self.device.allocate_memory(&allocate, None) }.map_err(failure)?;

@@ -100,12 +100,22 @@ CrashRecoveryContext *CrashRecoveryContext::GetCurrent()
 void ModuleSymbolTable::CollectAsmSymvers(const Module &module,
 					  function_ref<void(StringRef, StringRef)> callback)
 {
-	for (const GlobalVariable &global : module.globals())
-		if (global.hasName())
-			callback(global.getName(), StringRef());
-	for (const Function &function : module)
-		if (function.hasName())
-			callback(function.getName(), StringRef());
+	// LLVM's record streamer reports the aliases of ".symver" directives in
+	// the module's inline asm, and nothing for an ordinary symbol: a
+	// callback with an empty alias has IRMover write ".symver f, ".
+	StringRef asm_text = module.getModuleInlineAsm();
+	while (!asm_text.empty()) {
+		auto [line, rest] = asm_text.split('\n');
+		asm_text = rest;
+		line = line.trim();
+		if (!line.consume_front(".symver"))
+			continue;
+		auto [alias, target] = line.trim().split(',');
+		alias = alias.trim();
+		target = target.trim();
+		if (!alias.empty() && !target.empty())
+			callback(alias, target);
+	}
 }
 
 Error irsymtab::build(ArrayRef<Module *>, SmallVector<char, 0> &, StringTableBuilder &,

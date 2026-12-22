@@ -203,6 +203,16 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             make(&mut self.backend)
         };
         if !matches!(first, Err(Error::OutOfMemory)) || self.host_call_withdrawn() {
+            if matches!(first, Err(Error::OutOfMemory)) {
+                // The call was withdrawn and is answered at once, but the
+                // refusal keeps what is known: the backend is asked nothing
+                // more, as driver_heaps() would ask it.
+                let what = what();
+                self.shortage.refused_allocation = Some(format!(
+                    "{what}: asked={bytes} bytes ({}M), over_cap={over}, share_refuses={share}",
+                    bytes >> 20
+                ));
+            }
             return first;
         }
         let mut reclaimed = self.reclaim()?;
