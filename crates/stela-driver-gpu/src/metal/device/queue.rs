@@ -2820,6 +2820,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // A bounded retirement (the boot processor's look, whose guest
         // waits meanwhile) stops destroying once its budget is spent and
         // leaves the rest, in order, for the next.
+        // A queued null write can land now unless the queue is blocked for it:
+        // then one more look retries it, and a blocked one waits for the
+        // completion that unblocks it, which raises a look of its own.
+        let nulls_waiting = !self.pending_nulls.is_empty()
+            && !matches!(self.backend.descriptor_write_blocked(), Ok(true));
         let (budget, began) = (self.destruction_budget, self.timing.now());
         let mut pinned = 0;
         self.destruction_left = false;
@@ -2838,6 +2843,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             }
             if frees && !null_pending {
                 self.destruction_left = true;
+            } else if frees && nulls_waiting {
+                // Its descriptor's null can land: another look retires it.
+                self.destruction_left = true;
+                if release.serial <= self.completed {
+                    pinned += allocated;
+                }
             } else if release.serial <= self.completed {
                 // Everything running at its release is done: held work
                 // keeps it.
