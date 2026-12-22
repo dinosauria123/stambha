@@ -1594,13 +1594,6 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             {
                 jobs.executing.remove(at);
             }
-            if let Some(at) = jobs
-                .stacks_running
-                .iter()
-                .position(|&stack| stack == active.stack)
-            {
-                jobs.stacks_running.remove(at);
-            }
             if aside_now {
                 jobs.aside_running = jobs.aside_running.saturating_sub(1);
             } else {
@@ -1621,11 +1614,22 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             }
         });
         let mut set_aside = false;
+        // The stack stays this job's until it is stored again, or ended:
+        // another job must not take it while this one still resumes on it.
+        let release_stack = |stack: u64| {
+            self.jobs.with(|jobs| {
+                if let Some(at) = jobs.stacks_running.iter().position(|&s| s == stack) {
+                    jobs.stacks_running.remove(at);
+                }
+            });
+        };
         if finished {
+            let stack = active.stack;
             let done = active.made.with(Option::take);
             self.publish_done(done, active.ticks, active.slices, active.waited, lane);
             // The compile lock goes with it, after the publication.
             drop(active);
+            release_stack(stack);
             if lane != Lane::Foreground {
                 self.job_lock.lock.leave_aside();
             }
@@ -1639,6 +1643,13 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             self.jobs.with(|jobs| {
                 // The `Active` is back under the jobs lock below, in this
                 // same closure on every path.
+                if let Some(at) = jobs
+                    .stacks_running
+                    .iter()
+                    .position(|&s| s == active.stack)
+                {
+                    jobs.stacks_running.remove(at);
+                }
                 if lane != Lane::Foreground {
                     // Those set aside take turns.
                     jobs.aside.push_back(active);
