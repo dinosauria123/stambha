@@ -37,11 +37,25 @@ branches carry the changes; this only names them.
 - The default-context record is skipped only on Gen7, whose context
   workarounds 0246 writes itself (`third_party/patches/linux/0247-gen7-ctx-wa-only.patch`):
   other generations record their defaults and context workarounds as usual.
+- The second review of PR 3: a kernel's table address is required only
+  when its function reads the table; mesh shaders are not claimed without
+  the extension, though the family shim still admits the family; the
+  argument-use walk has a work budget; a null-write failure is noted, not
+  answered as a completion failure the platform marks as a device loss;
+  air_to_nir's unused sampled attachment binding is gone; an explicit
+  linear pitch is refused without DRM format modifiers, the plane falling
+  back to its aligned copy; lanes are reserved under the jobs lock that
+  selects them; and the metal-vulkan build (xtask) compiles.
 
 ## Open
 
 - #9 is judged addressed: the Gen7 context workarounds are implemented by
   0246.
+- The Mesa patch series does not replay from its pin: 0141..0149 are
+  incremental diffs over versions the submodule history already applied, so
+  a clean `git am` fails at 0141 (replayed in a temp worktree; the series
+  state after 0140 matches the history exactly). Regenerating the tail from
+  the working tree would fix it.
 - PR 3's drawer-ranking finding is unchanged: `GpuStack::draws()` tells that
   the stack's Vulkan entry is linked, not that it opens the adapter (ANV
   opens Gen9+, hasvk the older GPUs), and the ranking that picks a drawer
