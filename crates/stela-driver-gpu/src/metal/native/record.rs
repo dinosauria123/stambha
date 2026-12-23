@@ -61,7 +61,11 @@ pub(super) fn segment(
     } else {
         (None, None)
     };
-    let recorder = Recorder { backend, buffer, ext };
+    let recorder = Recorder {
+        backend,
+        buffer,
+        ext,
+    };
     let device = &backend.device;
     let begin =
         vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
@@ -543,8 +547,7 @@ impl Recorder<'_> {
         // Below Vulkan 1.3 the dynamic-state commands exist only under
         // their EXT names: a device admitted through those features (a
         // 1.2 hasvk) has no core entry points to call.
-        let core_dynamic =
-            self.backend.snapshot.identity.api_version >= vk::API_VERSION_1_3;
+        let core_dynamic = self.backend.snapshot.identity.api_version >= vk::API_VERSION_1_3;
         // SAFETY: for every call below, the Metal layer records commands valid
         // for the device's features over live objects, and each dynamic
         // state it sets is dynamic in the bound pipeline.
@@ -652,20 +655,16 @@ impl Recorder<'_> {
                     if core_dynamic {
                         device.cmd_set_cull_mode(buffer, vk::CullModeFlags::from_raw(mode.bits()));
                     } else if let Some(state) = self.ext.0.as_ref() {
-                        state.cmd_set_cull_mode(
-                            buffer,
-                            vk::CullModeFlags::from_raw(mode.bits()),
-                        );
+                        state.cmd_set_cull_mode(buffer, vk::CullModeFlags::from_raw(mode.bits()));
                     }
                 }
                 Command::SetFrontFace(face) => {
                     if core_dynamic {
-                        device.cmd_set_front_face(buffer, vk::FrontFace::from_raw(face.raw() as i32));
+                        device
+                            .cmd_set_front_face(buffer, vk::FrontFace::from_raw(face.raw() as i32));
                     } else if let Some(state) = self.ext.0.as_ref() {
-                        state.cmd_set_front_face(
-                            buffer,
-                            vk::FrontFace::from_raw(face.raw() as i32),
-                        );
+                        state
+                            .cmd_set_front_face(buffer, vk::FrontFace::from_raw(face.raw() as i32));
                     }
                 }
                 Command::SetPrimitiveTopology(topology) => {

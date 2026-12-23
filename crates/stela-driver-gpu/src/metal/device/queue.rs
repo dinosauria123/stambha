@@ -699,10 +699,16 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// `commandBuffer` of any queue.
     pub fn new_command_buffer(&self) -> CommandBuffer {
         let mut commands = CommandBuffer::new(DynamicFeatures::new(&self.capabilities));
-        commands.unused_attachments =
-            self.backend.physical_device().features.dynamic_rendering_unused_attachments;
+        commands.unused_attachments = self
+            .backend
+            .physical_device()
+            .features
+            .dynamic_rendering_unused_attachments;
         commands.set_buffer_addresses(
-            self.backend.physical_device().features.buffer_device_address,
+            self.backend
+                .physical_device()
+                .features
+                .buffer_device_address,
         );
         commands.set_require_bound(self.capabilities.architecture == "HASWELL");
         commands
@@ -2689,11 +2695,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         while let Some(flight) = flights.pop_front() {
             // Before deferred destruction, which may free the memory.
             for range in flight.invalidations {
-                let result = self.backend.invalidate_memory(
-                    range.memory,
-                    range.offset,
-                    range.length,
-                );
+                let result =
+                    self.backend
+                        .invalidate_memory(range.memory, range.offset, range.length);
                 // A loss supersedes an earlier ordinary error, so the guard
                 // before the null flush sees it.
                 outcome = match (outcome, result) {
@@ -2811,9 +2815,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             let ran: Vec<(u32, u32, u64)> = flight
                 .encoded
                 .iter()
-                .filter(|&&(_, _, segment)| {
-                    (segment as u64) + flight.synthetic < flight.segments
-                })
+                .filter(|&&(_, _, segment)| (segment as u64) + flight.synthetic < flight.segments)
                 .map(|&(surface, texture, segment)| {
                     let submitted = segment + flight.synthetic as usize;
                     (
@@ -3432,7 +3434,8 @@ impl<B: Backend, C: Compiler> Resolver for DeviceResolver<'_, B, C> {
         class: PrimitiveTopologyClass,
         working: u32,
     ) -> Result<Pipeline> {
-        self.device.render_variant(state.id, bicubic, class, working)
+        self.device
+            .render_variant(state.id, bicubic, class, working)
     }
 
     fn mesh_pipeline(

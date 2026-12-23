@@ -748,7 +748,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// refuses at commit.
     fn ensure_decodable(&self, descriptor: &TextureDescriptor) -> Result<()> {
         if descriptor.pixel_format.describe().decoder().is_some()
-            && !self.backend.physical_device().features.buffer_device_address
+            && !self
+                .backend
+                .physical_device()
+                .features
+                .buffer_device_address
         {
             return Err(Error::Unsupported(
                 "decoded block textures need buffer device addresses",
@@ -1013,9 +1017,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             }
         };
         for (written, (index, view)) in (sampled..).zip(sampled_views).enumerate() {
-            if let Err(error) =
-                self.backend
-                    .write_descriptor(index, Descriptor::SampledImage(*view))
+            if let Err(error) = self
+                .backend
+                .write_descriptor(index, Descriptor::SampledImage(*view))
             {
                 self.fail_run(
                     HeapArray::SampledImages,
@@ -1052,7 +1056,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 self.fail_run(HeapArray::SampledImages, sampled, sampled_run, sampled_run);
                 return Err(self.rollback_error(error));
             }
-            first = self.descriptors.allocate_run(HeapArray::StorageImages, levels);
+            first = self
+                .descriptors
+                .allocate_run(HeapArray::StorageImages, levels);
         }
         let first = match first {
             Ok(first) => first,
@@ -1071,9 +1077,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             }
         };
         for (written, (level, view)) in (first..).zip(storage).enumerate() {
-            if let Err(error) =
-                self.backend
-                    .write_descriptor(level, Descriptor::StorageImage(*view))
+            if let Err(error) = self
+                .backend
+                .write_descriptor(level, Descriptor::StorageImage(*view))
             {
                 self.fail_run(HeapArray::StorageImages, first, written as u32, levels);
                 if !self.is_lost() {
@@ -1239,12 +1245,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     Err(error) => {
                         // Null the written read slot before its view goes.
                         if read != super::super::binding::NULL_DESCRIPTOR {
-                            self.fail_run(
-                                HeapArray::UniformTexelBuffers,
-                                read,
-                                1,
-                                1,
-                            );
+                            self.fail_run(HeapArray::UniformTexelBuffers, read, 1, 1);
                         }
                         self.backend.destroy(Object::BufferView(view));
                         return Err(self.rollback_error(error));
@@ -1464,9 +1465,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             }
             let first = self.descriptors.allocate_run(HeapArray::SampledImages, 2)?;
             for (written, (index, view)) in (first..).zip(&views).enumerate() {
-                if let Err(error) =
-                    self.backend
-                        .write_descriptor(index, Descriptor::SampledImage(*view))
+                if let Err(error) = self
+                    .backend
+                    .write_descriptor(index, Descriptor::SampledImage(*view))
                 {
                     self.fail_run(HeapArray::SampledImages, first, written as u32, 2);
                     return Err(self.rollback_error(error));
@@ -1638,22 +1639,24 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             return Ok(AttachmentStorage::DescriptorsExhausted);
         }
         if let Some(second) = texture.second_plane {
-            return Ok(AttachmentStorage::Bound(self.two_plane_storage(
-                id,
-                view,
-                [image, second],
-                [
-                    &info(format),
-                    &info(
-                        texture
-                            .descriptor
-                            .pixel_format
-                            .plane_formats()
-                            .and_then(|[_, second]| resource::raw_texel_format(second))
-                            .ok_or(Error::Invalid("a second plane has raw texels"))?,
-                    ),
-                ],
-            )?));
+            return Ok(AttachmentStorage::Bound(
+                self.two_plane_storage(
+                    id,
+                    view,
+                    [image, second],
+                    [
+                        &info(format),
+                        &info(
+                            texture
+                                .descriptor
+                                .pixel_format
+                                .plane_formats()
+                                .and_then(|[_, second]| resource::raw_texel_format(second))
+                                .ok_or(Error::Invalid("a second plane has raw texels"))?,
+                        ),
+                    ],
+                )?,
+            ));
         }
         let created = self.backend.create_image_view(image, &info(format))?;
         let descriptor = match self.descriptor(Descriptor::StorageImage(created)) {
@@ -1723,9 +1726,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // failed write must not leave an unwritten descriptor cached for
         // the next pass to take as this view's storage.
         for (written, (index, view_handle)) in (first..).zip(created.iter()).enumerate() {
-            if let Err(error) =
-                self.backend
-                    .write_descriptor(index, Descriptor::StorageImage(*view_handle))
+            if let Err(error) = self
+                .backend
+                .write_descriptor(index, Descriptor::StorageImage(*view_handle))
             {
                 self.fail_run(HeapArray::StorageImages, first, written as u32, 2);
                 for view in created {
@@ -2742,8 +2745,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                         // failed restore leaves the slot naming it: keep it
                         // for the deferred release that destroys it after
                         // the null lands.
-                        let restored =
-                            self.null_descriptor(HeapArray::Samplers, float_index);
+                        let restored = self.null_descriptor(HeapArray::Samplers, float_index);
                         self.release_descriptor(HeapArray::Samplers, float_index);
                         if matches!(&restored, Err(Error::DeviceLost)) {
                             // The restoring null met a real loss: keep the
@@ -2884,7 +2886,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         if !sampler.samplers.is_empty() {
             let release = self.release_now();
             if self.lost || self.pending_nulls.iter().any(|(held, ..)| held == &release) {
-                self.deferred_samplers.push_back((release, sampler.samplers));
+                self.deferred_samplers
+                    .push_back((release, sampler.samplers));
             } else {
                 for sampler in sampler.samplers {
                     self.destroy_now(Object::Sampler(sampler));

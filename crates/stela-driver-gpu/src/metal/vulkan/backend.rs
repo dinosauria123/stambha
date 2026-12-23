@@ -650,12 +650,8 @@ pub fn requirements(features: &Features, emulations: Emulations) -> [Requirement
     // A feature the layer substitutes counts as present, so a driver that
     // does not offer it can still open a device. The substitute itself is
     // declared by the stack's Metal admission.
-    let substituted = |name, present, emulation| {
-        requirement(
-            name,
-            present || emulations.contains(emulation),
-        )
-    };
+    let substituted =
+        |name, present, emulation| requirement(name, present || emulations.contains(emulation));
     [
         substituted(
             "bufferDeviceAddress",

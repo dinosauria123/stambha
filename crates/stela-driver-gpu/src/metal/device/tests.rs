@@ -1564,7 +1564,12 @@ fn bicubic_render_variants_compile_once_per_sampler_mask() {
 
     let compiled = device.compiler.compiled.len();
     let variant = device
-        .render_variant(state_id, [0, 1 << 2], PrimitiveTopologyClass::Unspecified, 0)
+        .render_variant(
+            state_id,
+            [0, 1 << 2],
+            PrimitiveTopologyClass::Unspecified,
+            0,
+        )
         .unwrap();
     assert_ne!(variant, base);
     let stages: Vec<_> = device.compiler.compiled[compiled..]
@@ -1575,13 +1580,23 @@ fn bicubic_render_variants_compile_once_per_sampler_mask() {
     // The variant compiles once; another mask is another variant.
     assert_eq!(
         device
-            .render_variant(state_id, [0, 1 << 2], PrimitiveTopologyClass::Unspecified, 0)
+            .render_variant(
+                state_id,
+                [0, 1 << 2],
+                PrimitiveTopologyClass::Unspecified,
+                0
+            )
             .unwrap(),
         variant
     );
     assert_eq!(device.compiler.compiled.len(), compiled + 2);
     let other = device
-        .render_variant(state_id, [1, 1 << 2], PrimitiveTopologyClass::Unspecified, 0)
+        .render_variant(
+            state_id,
+            [1, 1 << 2],
+            PrimitiveTopologyClass::Unspecified,
+            0,
+        )
         .unwrap();
     assert!(other != variant && other != base);
     assert_eq!(device.compiler.compiled.len(), compiled + 4);

@@ -5,6 +5,7 @@
 //! shader code generation stay with the kernel driver, ANV and BRW; this
 //! module only admits a device and supplies the facts Vulkan does not
 //! report, as the Intel stacks' part of [`open`](super::open).
+use super::vulkan::backend::Emulations;
 use super::{
     abi::DeviceLocation,
     capabilities::Platform,
@@ -14,7 +15,6 @@ use super::{
         physical::{HeapLayout, Identity},
     },
 };
-use super::vulkan::backend::Emulations;
 use alloc::string::String;
 
 pub const VENDOR_ID: u32 = 0x8086;
@@ -152,10 +152,7 @@ fn admit_known(
 /// The xe stack's admission: the Vulkan device must be ANV's for the
 /// device xe bound, which xe's table holds.
 #[cfg(feature = "xe-port")]
-pub const ADMISSION: Admission = Admission {
-    admit,
-    emulations,
-};
+pub const ADMISSION: Admission = Admission { admit, emulations };
 
 #[cfg(feature = "xe-port")]
 fn admit(

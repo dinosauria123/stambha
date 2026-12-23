@@ -110,13 +110,22 @@ fn growth_names_what_a_placement_would_allocate_and_an_adopted_block_spares_it()
     );
     // More than half a block, or the driver's preference: memory of its own.
     let large = needs(9 * MIB, 256, Tiling::Optimal);
-    assert_eq!(blocks.growth(large, false, false, &candidates), Growth::Own(0));
+    assert_eq!(
+        blocks.growth(large, false, false, &candidates),
+        Growth::Own(0)
+    );
     let own = Needs { own: true, ..small };
-    assert_eq!(blocks.growth(own, false, false, &candidates), Growth::Own(0));
+    assert_eq!(
+        blocks.growth(own, false, false, &candidates),
+        Growth::Own(0)
+    );
     assert_eq!(blocks.growth(small, false, false, &[]), Growth::None);
     // A block allocated elsewhere takes the place with no allocation here.
     blocks.adopt_block(0, false, false, 1000, 16 * MIB);
-    assert_eq!(blocks.growth(small, false, false, &candidates), Growth::None);
+    assert_eq!(
+        blocks.growth(small, false, false, &candidates),
+        Growth::None
+    );
     assert_eq!(
         blocks.growth(small, true, false, &candidates),
         Growth::Block(candidates[0]),
@@ -372,8 +381,13 @@ fn exhausted_memory_frees_empty_blocks_before_refusing() {
     let mut heaps = Heaps::new(&[40 * MIB]);
     let mut blocks = Blocks::new(1);
     let types = [candidate(0, 16 * MIB)];
-    let mapped =
-        placed(blocks.allocate(&mut heaps, needs(MIB, 4096, Tiling::Linear), true, false, &types));
+    let mapped = placed(blocks.allocate(
+        &mut heaps,
+        needs(MIB, 4096, Tiling::Linear),
+        true,
+        false,
+        &types,
+    ));
     let first = place(&mut blocks, &mut heaps, needs(MIB, 4096, Tiling::Optimal));
     assert!(blocks.release(&mut heaps, mapped));
     assert!(
@@ -420,7 +434,15 @@ fn non_coherent_places_hold_whole_atoms() {
         ..candidate(0, 16 * MIB)
     }];
     let places: Vec<_> = (0..3)
-        .map(|_| placed(blocks.allocate(&mut heaps, needs(10, 4, Tiling::Linear), true, false, &types)))
+        .map(|_| {
+            placed(blocks.allocate(
+                &mut heaps,
+                needs(10, 4, Tiling::Linear),
+                true,
+                false,
+                &types,
+            ))
+        })
         .collect();
     for place in &places {
         assert_eq!((place.offset % 64, place.size), (0, 64));

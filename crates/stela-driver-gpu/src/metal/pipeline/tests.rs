@@ -385,7 +385,10 @@ fn extended_range_attachments_name_their_backing_layout() {
     let working = working_attachments(&descriptor.targets);
     assert_eq!(working, 1);
     let formats = |working| {
-        render_pipeline(&capabilities, &descriptor, working).unwrap().info.color_formats
+        render_pipeline(&capabilities, &descriptor, working)
+            .unwrap()
+            .info
+            .color_formats
     };
     assert_eq!(formats(working)[0], Some(Format::R32G32B32A32Sfloat));
     assert_eq!(formats(0)[0], Some(Format::R16G16B16A16Sfloat));
@@ -398,9 +401,15 @@ fn extended_range_attachments_name_their_backing_layout() {
             .unwrap()
     };
     let full = storage(working);
-    assert_eq!((full.format, full.bytes), (Format::R32G32B32A32Sfloat.raw(), 16));
+    assert_eq!(
+        (full.format, full.bytes),
+        (Format::R32G32B32A32Sfloat.raw(), 16)
+    );
     let half = storage(0);
-    assert_eq!((half.format, half.bytes), (Format::R16G16B16A16Sfloat.raw(), 8));
+    assert_eq!(
+        (half.format, half.bytes),
+        (Format::R16G16B16A16Sfloat.raw(), 8)
+    );
 }
 
 #[test]

@@ -159,8 +159,7 @@ impl Sysroot {
                 if !path.is_file() {
                     return false;
                 }
-                let Ok(libdir) = std::process::Command::new(path).arg("--libdir").output()
-                else {
+                let Ok(libdir) = std::process::Command::new(path).arg("--libdir").output() else {
                     return false;
                 };
                 if !libdir.status.success() {

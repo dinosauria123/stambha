@@ -503,7 +503,12 @@ pub static INTEL_I915: GpuStack = GpuStack {
 /// kernel driver drives the panel. It has no kernel driver of its own, so it
 /// is never selected by [`GpuStack::select`]; the boot names it for a GPU
 /// whose Vulkan driver cannot serve Metal when the image links `swrast`.
-#[cfg(all(stela_vulkan_swrast, feature = "metal-linked", not(test), target_os = "uefi"))]
+#[cfg(all(
+    stela_vulkan_swrast,
+    feature = "metal-linked",
+    not(test),
+    target_os = "uefi"
+))]
 pub static SOFTWARE: GpuStack = GpuStack {
     vendor: Vendor::Intel,
     kernel: Kernel {

@@ -206,10 +206,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .ok_or(Error::Invalid("the rows lie past the memory"))?;
         let fits = resource::linear_layout_fits(&self.capabilities, place, layout.bytes_per_row);
         if fits && !sampled {
-            match self
-                .backend
-                .create_placed_image(&plan.image, memory, place)
-            {
+            match self.backend.create_placed_image(&plan.image, memory, place) {
                 Ok(image) => return Ok((image, None)),
                 // A device that cannot carry the rows' own pitch places the
                 // aligned copy below instead.

@@ -484,8 +484,7 @@ pub static IOKIT_DEBUG_PATCHED: core::sync::atomic::AtomicBool =
 pub static IOKIT_SYMBOL_FOUND: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 /// The eight bytes read at the symbol, for the boot log.
-pub static IOKIT_DEBUG_VALUE: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
+pub static IOKIT_DEBUG_VALUE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 struct LoadedImage {
     name: &'static str,
@@ -577,7 +576,10 @@ impl LoadedImage {
         // Only BootKC looked for the symbol; SPTM and TXM construct later
         // and must not report its absence.
         if name == "BootKC" {
-            IOKIT_SYMBOL_FOUND.store(iokit_symbol.is_some(), core::sync::atomic::Ordering::Relaxed);
+            IOKIT_SYMBOL_FOUND.store(
+                iokit_symbol.is_some(),
+                core::sync::atomic::Ordering::Relaxed,
+            );
         }
         let patched = iokit_debug
             .filter(|&at| {

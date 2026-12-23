@@ -257,7 +257,9 @@ impl KernelCollection {
             return Ok(None);
         };
         while let Some(command) = commands.next()? {
-            let Some(symtab) = command.symtab()? else { continue };
+            let Some(symtab) = command.symtab()? else {
+                continue;
+            };
             let table = symtab.symbols::<macho::MachHeader64<LE>, _>(LE, bytes)?;
             for nlist in table.iter() {
                 if nlist.name(LE, table.strings())? == name.as_bytes() {

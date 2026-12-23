@@ -548,7 +548,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             served: (0, Status::Ok),
             loss_described: false,
             loss_event: false,
-        loss_announced: AtomicBool::new(false),
+            loss_announced: AtomicBool::new(false),
             faults: crate::metal::fault_dump::Limiter::boot(),
             pins_reported: false,
             staged_library: None,

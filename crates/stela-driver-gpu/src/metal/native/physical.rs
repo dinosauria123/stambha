@@ -398,10 +398,8 @@ impl FeatureChain {
             // the chain reads. Reading the API version alone refused a
             // Vulkan 1.2 device that advertises both extensions, such as
             // Haswell's hasvk.
-            extended_dynamic_state: vulkan_1_3
-                || on(self.dynamic_state.extended_dynamic_state),
-            extended_dynamic_state2: vulkan_1_3
-                || on(self.dynamic_state2.extended_dynamic_state2),
+            extended_dynamic_state: vulkan_1_3 || on(self.dynamic_state.extended_dynamic_state),
+            extended_dynamic_state2: vulkan_1_3 || on(self.dynamic_state2.extended_dynamic_state2),
             extended_dynamic_state3_polygon_mode: on(
                 dynamic_state3.extended_dynamic_state3_polygon_mode
             ),

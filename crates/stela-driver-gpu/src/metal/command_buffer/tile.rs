@@ -152,8 +152,7 @@ impl CommandBuffer {
             // attachment: a texture's own half floats cannot bind it.
             require(
                 attachment.is_none()
-                    || pass.inputs.extended_planes[index]
-                        .is_none_or(|planes| planes.working),
+                    || pass.inputs.extended_planes[index].is_none_or(|planes| planes.working),
                 "tile functions of a two-plane extended-range attachment that is not an \
                  IOSurface working image",
             )?;

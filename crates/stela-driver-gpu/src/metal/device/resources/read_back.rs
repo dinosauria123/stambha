@@ -210,9 +210,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let mut commands = self.new_command_buffer();
         let recorded = commands
             .begin_blit()
-            .and_then(|()| {
-                commands.copy_buffer(source, source_offset, destination, 0, length)
-            })
+            .and_then(|()| commands.copy_buffer(source, source_offset, destination, 0, length))
             .and_then(|()| {
                 // The copy's writing must be visible to the host read the
                 // completion publishes, even without a completion marker

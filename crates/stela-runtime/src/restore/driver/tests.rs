@@ -570,6 +570,8 @@ fn a_stale_mux_stream_is_recognised_however_it_is_wrapped() {
     );
     assert!(super::stale_stream(&refused), "{refused:?}");
     // Any other failure stays terminal.
-    assert!(!super::stale_stream(&Error::Transport("injected write failure".into())));
+    assert!(!super::stale_stream(&Error::Transport(
+        "injected write failure".into()
+    )));
     assert!(!super::stale_stream(&Error::Invalid("duplicate open")));
 }

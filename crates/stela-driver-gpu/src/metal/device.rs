@@ -652,7 +652,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// of the statically used sampler binding must stay valid, so a freed
     /// sampler restores the backend's null sampler at retirement.
     fn defer_nulls(&mut self, release: pins::Release, array: HeapArray, first: u32, length: u32) {
-        self.pending_nulls.push_back((release, array, first, length));
+        self.pending_nulls
+            .push_back((release, array, first, length));
     }
 
     /// Nulls every freed run whose readers have finished, in release
@@ -745,12 +746,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let descriptor = match array {
             HeapArray::SampledImages => Descriptor::SampledImage(ImageView(0)),
             HeapArray::StorageImages => Descriptor::StorageImage(ImageView(0)),
-            HeapArray::UniformTexelBuffers => {
-                Descriptor::UniformTexelBuffer(BufferView(0))
-            }
-            HeapArray::StorageTexelBuffers => {
-                Descriptor::StorageTexelBuffer(BufferView(0))
-            }
+            HeapArray::UniformTexelBuffers => Descriptor::UniformTexelBuffer(BufferView(0)),
+            HeapArray::StorageTexelBuffers => Descriptor::StorageTexelBuffer(BufferView(0)),
             HeapArray::Samplers => Descriptor::Sampler(self.backend.null_sampler()),
         };
         self.backend.write_descriptor(index, descriptor)

@@ -663,8 +663,8 @@ fn attachment_storage(
     } else {
         1
     };
-    let attachment = capabilities.framebuffer_reads_at(samples)
-        && usage.contains(TextureUsage::RENDER_TARGET);
+    let attachment =
+        capabilities.framebuffer_reads_at(samples) && usage.contains(TextureUsage::RENDER_TARGET);
     // Stela: a single-sample render target took no raw view here (boot 235:
     // every viewed attachment's raw view creation then failed on the
     // immutable image and the pass bound the null descriptor, discarding

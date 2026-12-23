@@ -182,7 +182,12 @@ fn device<B: Backend, C: Compiler>(
     ))?;
     let platform =
         (admission.admit)(identity, gpu.chip, gpu.attachment).map_err(OpenError::Refused)?;
-    Ok(Device::new(backend, compiler, &platform, (admission.emulations)(gpu.chip))?)
+    Ok(Device::new(
+        backend,
+        compiler,
+        &platform,
+        (admission.emulations)(gpu.chip),
+    )?)
 }
 
 /// What the Vulkan driver reports of `physical`, for the boot log:
@@ -378,7 +383,9 @@ pub unsafe fn open(
         .stack
         .metal
         .as_ref()
-        .map_or(Emulations::EMPTY, |admission| (admission.emulations)(gpu.chip));
+        .map_or(Emulations::EMPTY, |admission| {
+            (admission.emulations)(gpu.chip)
+        });
     let (mut backend, mut compiler) =
         unsafe { stack(loader, gpu.pci, exporter(), &service, emulations) }?;
     (loader.log)(&describe(backend.physical_device()));
@@ -422,8 +429,7 @@ pub unsafe fn open(
         // SAFETY: the driver's own placement, before its next instance.
         unsafe { system_memory() };
         // SAFETY: the caller's guarantees.
-        (backend, compiler) =
-            unsafe { stack(loader, gpu.pci, exporter(), &service, emulations) }?;
+        (backend, compiler) = unsafe { stack(loader, gpu.pci, exporter(), &service, emulations) }?;
         let checked = mapped_memory::check(&mut backend);
         (loader.log)(&format!("in system memory, {}", checked.line()));
     }
@@ -447,7 +453,9 @@ pub unsafe fn reopen(
         .stack
         .metal
         .as_ref()
-        .map_or(Emulations::EMPTY, |admission| (admission.emulations)(gpu.chip));
+        .map_or(Emulations::EMPTY, |admission| {
+            (admission.emulations)(gpu.chip)
+        });
     // SAFETY: the caller's guarantees.
     let (backend, compiler) = unsafe { stack(loader, gpu.pci, exporter, compiler, emulations) }?;
     device(backend, compiler, gpu).map_err(|error| match error {

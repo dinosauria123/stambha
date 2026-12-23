@@ -1532,8 +1532,7 @@ pub fn build(jobs: u16) -> Result<()> {
         let _ = fs::remove_file(linked);
     };
     for name in ["libstela-vulkan.a", "libstela-nvk.a"] {
-        if let Err(error) =
-            fs::rename(directory.join(format!("{name}.tmp")), directory.join(name))
+        if let Err(error) = fs::rename(directory.join(format!("{name}.tmp")), directory.join(name))
         {
             // A mixed pair (one new archive, one old) must not survive: the
             // archive-existence check would accept it.

@@ -8,9 +8,7 @@
 //! published completion, holding no turn, and copies the band to its caller
 //! outside every lock; a band after it starts in the call's next turn. No
 //! other process's call waits for the copy or for the CPU's.
-use super::{
-    SharedService, Spin, answer, answer_fault, answer_pending, read_call, read_record,
-};
+use super::{SharedService, Spin, answer, answer_fault, answer_pending, read_call, read_record};
 use crate::metal::{
     device::resources::ReadBack,
     service::{
@@ -173,8 +171,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                 // A refused copy never wrote its staging: answer the call
                 // with the refusal, taken once, instead of copying bytes the
                 // GPU never wrote.
-                match self.read_back_refusal(epoch, connection.get(), started.read_back.serial())
-                {
+                match self.read_back_refusal(epoch, connection.get(), started.read_back.serial()) {
                     Refusal::Refused(fault) => {
                         let status = fault.status;
                         // The answer goes first: a record write that fails

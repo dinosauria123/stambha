@@ -518,9 +518,7 @@ fn the_laptop_path_calls_acpica_only_in_its_continuation() {
         assert!(
             call.starts_with("acpi.attach_brightness_keys()")
                 || call.starts_with("acpi.hardware_active()")
-                || call.starts_with(
-                    "acpi.is_some_and(super::aml::HostAcpi::hardware_active)"
-                ),
+                || call.starts_with("acpi.is_some_and(super::aml::HostAcpi::hardware_active)"),
             "take_laptop_features reaches the AML host unchecked: {}",
             &call[..call.find('\n').unwrap_or(call.len())]
         );

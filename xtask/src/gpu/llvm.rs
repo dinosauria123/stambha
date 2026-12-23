@@ -48,7 +48,13 @@ const TOOL_SOURCES: [&str; 9] = [
 /// Of `utils/TableGen`, only the small tool's own unit.
 const TOOL_MAIN: &str = "llvm-min-tblgen.cpp";
 /// The `include/llvm` directories whose `CMakeLists.txt` names generated files.
-const GENERATED: [&str; 5] = ["IR", "Analysis", "CodeGen", "TargetParser", "Frontend/OpenMP"];
+const GENERATED: [&str; 5] = [
+    "IR",
+    "Analysis",
+    "CodeGen",
+    "TargetParser",
+    "Frontend/OpenMP",
+];
 /// Every source file of these libraries, under `llvm/lib`.
 const AIR_LIBRARIES: [&str; 45] = [
     "Support",
@@ -206,7 +212,6 @@ const SKIPPED: [&str; 25] = [
     "Support/Signals.cpp",
     "Support/raw_os_ostream.cpp",
     "Support/raw_socket_stream.cpp",
-
 ];
 /// Stela's own, under `compat/llvm`.
 const STELA: [&str; 3] = ["passes", "runtime", "support"];

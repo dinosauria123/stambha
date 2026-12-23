@@ -215,15 +215,9 @@ pub(super) fn block_job(
         let made = (!gone.load(Ordering::Acquire))
             .then(|| {
                 let bytes = memory::allocation_bytes(size, memory::filled(mapped, false));
-                let (memory, pointer) = memory::allocate_raw(
-                    &device,
-                    memory_type,
-                    bytes,
-                    None,
-                    mapped,
-                    device_address,
-                )
-                .ok()?;
+                let (memory, pointer) =
+                    memory::allocate_raw(&device, memory_type, bytes, None, mapped, device_address)
+                        .ok()?;
                 Some(Kind::Block(Block {
                     memory_type,
                     mapped,

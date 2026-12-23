@@ -799,7 +799,10 @@ pub fn note_render(extent: [u32; 2], clear: [f32; 4], clears: bool, stores: bool
             (u64::from(extent[0]) << 32) | u64::from(extent[1]),
             Ordering::Relaxed,
         );
-        PROBE_FLAGS.store(u64::from(clears) | (u64::from(stores) << 1), Ordering::Relaxed);
+        PROBE_FLAGS.store(
+            u64::from(clears) | (u64::from(stores) << 1),
+            Ordering::Relaxed,
+        );
         PROBE_CLEAR_LO.store(
             u64::from(clear[0].to_bits()) | (u64::from(clear[1].to_bits()) << 32),
             Ordering::Relaxed,

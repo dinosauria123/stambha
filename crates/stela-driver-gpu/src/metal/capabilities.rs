@@ -17,8 +17,8 @@ use super::{
         ArgumentBuffersTier, CounterSamplingPoint, DeviceLocation, GpuFamily, ReadWriteTextureTier,
         SparsePageSize, TextureType,
     },
-    pixel_format::{Compression, Description, Encoding, Kind, PixelFormat, Planes, Realization},
     binding::{HeapArray, HeapLayout as DescriptorHeapLayout},
+    pixel_format::{Compression, Description, Encoding, Kind, PixelFormat, Planes, Realization},
     resource::{raw_rendered, raw_texel_format},
     vertex::VertexFormat,
     vulkan::{

@@ -235,9 +235,10 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                     plane(request.second_offset, request.second_bytes_per_row),
                 ],
             )?;
-            if let (Some(imported), Ok(buffer)) =
-                (self.device.buffer_imported(buffer), self.device.buffer(buffer))
-            {
+            if let (Some(imported), Ok(buffer)) = (
+                self.device.buffer_imported(buffer),
+                self.device.buffer(buffer),
+            ) {
                 crate::metal::device::pass_times::note_buffer(imported, buffer.length);
             }
             texture

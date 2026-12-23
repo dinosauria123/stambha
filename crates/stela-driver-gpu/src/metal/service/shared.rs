@@ -1523,7 +1523,11 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                 .iter()
                 .position(|aside| due(aside) && free(aside.stack));
             let lanes = Lanes {
-                foreground: jobs.active.as_ref().filter(|active| free(active.stack)).map(due),
+                foreground: jobs
+                    .active
+                    .as_ref()
+                    .filter(|active| free(active.stack))
+                    .map(due),
                 queued: jobs
                     .startable()
                     .is_some_and(|at| now.wrapping_sub(jobs.queued[at].1) >= older_than),
@@ -1533,16 +1537,11 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                 aside_busy: jobs.aside_running != 0,
             };
             let taken = match deferred::pick(lanes) {
-                Pick::Foreground => jobs
-                    .active
-                    .take()
-                    .map(|active| (active, Lane::Foreground)),
-                Pick::Aside => aside_at
-                    .and_then(|at| jobs.aside.remove(at))
-                    .map(|aside| {
-                        let lane = Lane::Aside(aside.key);
-                        (aside, lane)
-                    }),
+                Pick::Foreground => jobs.active.take().map(|active| (active, Lane::Foreground)),
+                Pick::Aside => aside_at.and_then(|at| jobs.aside.remove(at)).map(|aside| {
+                    let lane = Lane::Aside(aside.key);
+                    (aside, lane)
+                }),
                 Pick::Start => None,
                 Pick::Nothing => return None,
             };
@@ -1573,9 +1572,10 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                         if jobs.aside_running != 0 {
                             return None;
                         }
-                        let at = jobs.aside.iter().position(|aside| {
-                            !jobs.stacks_running.contains(&aside.stack)
-                        })?;
+                        let at = jobs
+                            .aside
+                            .iter()
+                            .position(|aside| !jobs.stacks_running.contains(&aside.stack))?;
                         let aside = jobs.aside.remove(at)?;
                         jobs.stacks_running.push(aside.stack);
                         jobs.aside_running += 1;
@@ -1653,11 +1653,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             self.jobs.with(|jobs| {
                 // The `Active` is back under the jobs lock below, in this
                 // same closure on every path.
-                if let Some(at) = jobs
-                    .stacks_running
-                    .iter()
-                    .position(|&s| s == active.stack)
-                {
+                if let Some(at) = jobs.stacks_running.iter().position(|&s| s == active.stack) {
                     jobs.stacks_running.remove(at);
                 }
                 if lane != Lane::Foreground {
@@ -1971,8 +1967,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             // without its job.
             let cumulative =
                 background_after != 0 && jobs.waited(connection.get()).again(now, background_after);
-            let own = background_after != 0
-                && now.wrapping_sub(first) >= background_after * 2 / 3;
+            let own = background_after != 0 && now.wrapping_sub(first) >= background_after * 2 / 3;
             let long = cumulative && own;
             if jobs.waits(key) {
                 if long
@@ -2646,9 +2641,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
         };
         let connection_id = connection.get();
         if traced {
-            (self.host.trace)(&format!(
-                "CALL IN op={operation:#x} c={connection_id}"
-            ));
+            (self.host.trace)(&format!("CALL IN op={operation:#x} c={connection_id}"));
         }
         let mut trace = CallTrace {
             trace: self.host.trace,
@@ -2948,9 +2941,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             lost,
         });
         if traced {
-            trace.line = format!(
-                "CALL OUT op={operation:#x} c={connection_id} status={status:?}"
-            );
+            trace.line = format!("CALL OUT op={operation:#x} c={connection_id} status={status:?}");
         }
         for reason in &refused {
             (self.host.report)(reason);

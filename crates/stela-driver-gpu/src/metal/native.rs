@@ -729,11 +729,9 @@ impl Executables {
                 .pipeline(pipeline)
                 .executable_index(index as u32);
             match self.representations(&info) {
-                Some(list) => {
-                    !list
-                        .iter()
-                        .any(|(name, bytes)| name == "NAK binary" && !bytes.is_empty())
-                }
+                Some(list) => !list
+                    .iter()
+                    .any(|(name, bytes)| name == "NAK binary" && !bytes.is_empty()),
                 None => false,
             }
         })
@@ -1062,16 +1060,11 @@ impl NativeBackend {
         // SAFETY: `physical` came from this instance.
         let exportable = fns.external_semaphore_fd.is_some()
             && unsafe { exportable_timelines(&instance, physical) };
-        let outside = NativeOutside::new(
-            device.clone(),
-            exporter.clone(),
-            exportable,
-            loader.relax,
-        );
-        outside.buffer_device_address.store(
-            snapshot.features.buffer_device_address,
-            Ordering::Release,
-        );
+        let outside =
+            NativeOutside::new(device.clone(), exporter.clone(), exportable, loader.relax);
+        outside
+            .buffer_device_address
+            .store(snapshot.features.buffer_device_address, Ordering::Release);
         let outside = Arc::new(outside);
         let mut backend = Self {
             _entry: ManuallyDrop::new(entry),
@@ -1221,9 +1214,9 @@ impl NativeBackend {
         let (_entry, instance, messenger) = unsafe { Self::instance(&loader) }?;
         let surveyed =
             Self::select(&instance, pci, loader.log, loader.software).map(|(_, _, snapshot, _)| {
-            let missing = unmet(&snapshot, emulations);
-            (snapshot, missing)
-        });
+                let missing = unmet(&snapshot, emulations);
+                (snapshot, missing)
+            });
         // SAFETY: nothing else uses the instance.
         unsafe {
             if let Some(messenger) = &messenger {
@@ -1552,10 +1545,10 @@ impl NativeBackend {
         // block this branch would add (a small image on an empty pool can
         // need a 64 MiB block).
         let gone = self.deferral.gone();
-        let growth = self
-            .memories
-            .blocks
-            .growth(needs, request.mapped, request.device_address, &candidates);
+        let growth =
+            self.memories
+                .blocks
+                .growth(needs, request.mapped, request.device_address, &candidates);
         let bytes = match &growth {
             blocks::Growth::None => return false,
             blocks::Growth::Own(_) => needs.size,
@@ -1582,14 +1575,11 @@ impl NativeBackend {
                 request.device_address,
             ),
             blocks::Growth::Block(candidate) => {
-                if self
-                    .premade
-                    .failed(&premade::block_key(
-                        candidate.memory_type,
-                        request.mapped,
-                        request.device_address,
-                    ))
-                {
+                if self.premade.failed(&premade::block_key(
+                    candidate.memory_type,
+                    request.mapped,
+                    request.device_address,
+                )) {
                     return false;
                 }
                 premade::block_job(
@@ -1677,15 +1667,13 @@ impl NativeBackend {
                 memory::allocation_bytes(block.size, true),
             ),
         }
-        self.memories
-            .blocks
-            .adopt_block(
-                block.memory_type,
-                block.mapped,
-                block.device_address,
-                block.memory,
-                block.size,
-            );
+        self.memories.blocks.adopt_block(
+            block.memory_type,
+            block.mapped,
+            block.device_address,
+            block.memory,
+            block.size,
+        );
     }
 
     /// The memory types a resource of `requirements` may take for
@@ -2810,10 +2798,9 @@ impl NativeOutside {
                     // A fresh chain: `from_fd`'s p_next already links the
                     // DEVICE_ADDRESS flags struct from the first attempt,
                     // and push_next preserves an existing chain.
-                    let mut retry_from_fd =
-                        vk::ImportMemoryFdInfoKHR::default()
-                            .handle_type(DMA_BUF)
-                            .fd(exported.fd);
+                    let mut retry_from_fd = vk::ImportMemoryFdInfoKHR::default()
+                        .handle_type(DMA_BUF)
+                        .fd(exported.fd);
                     let retry = vk::MemoryAllocateInfo::default()
                         .allocation_size(exported.bytes)
                         .memory_type_index(index)
@@ -3138,9 +3125,7 @@ impl Backend for NativeBackend {
 
     fn image_requirements(&mut self, info: &ImageInfo) -> Result<Requirements> {
         let info = self.plain_linear(info)?;
-        objects::image(
-            &info,
-            |create| {
+        objects::image(&info, |create| {
             let info = vk::DeviceImageMemoryRequirements::default().create_info(create);
             let mut requirements = vk::MemoryRequirements2::default();
             // SAFETY: the create info outlives the call.
@@ -3317,9 +3302,7 @@ impl Backend for NativeBackend {
             return self.premade_image(made, info, started);
         }
         let info = self.plain_linear(info)?;
-        let image = objects::image(
-            &info,
-            |create| {
+        let image = objects::image(&info, |create| {
             // SAFETY: the create info and its chain outlive the call.
             unsafe { self.device.create_image(create, None) }.map_err(failure)
         })?;
@@ -3383,9 +3366,7 @@ impl Backend for NativeBackend {
         offset: u64,
     ) -> Result<Image> {
         let info = self.plain_linear(info)?;
-        let image = objects::image(
-            &info,
-            |create| {
+        let image = objects::image(&info, |create| {
             // SAFETY: the create info and its chain outlive the call.
             unsafe { self.device.create_image(create, None) }.map_err(failure)
         })?;
@@ -3416,9 +3397,7 @@ impl Backend for NativeBackend {
         info: &ImageInfo,
     ) -> Result<(Image, SparseImageRequirements)> {
         let info = self.plain_linear(info)?;
-        let image = objects::image(
-            &info,
-            |create| {
+        let image = objects::image(&info, |create| {
             // SAFETY: the create info and its chain outlive the call.
             unsafe { self.device.create_image(create, None) }.map_err(failure)
         })?;

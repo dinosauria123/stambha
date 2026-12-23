@@ -52,8 +52,7 @@ use crate::metal::{
         backend::BufferAllocation,
         backend::{Backend, Descriptor, Object},
         object::{
-            BufferInfo, Image, ImageInfo, ImageView, ImageViewInfo, MemoryRequest,
-            SubresourceRange,
+            BufferInfo, Image, ImageInfo, ImageView, ImageViewInfo, MemoryRequest, SubresourceRange,
         },
     },
 };
@@ -393,9 +392,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             }
             let first = self.descriptors.allocate_run(HeapArray::SampledImages, 2)?;
             for (written, (index, view)) in (first..).zip(&views).enumerate() {
-                if let Err(error) =
-                    self.backend
-                        .write_descriptor(index, Descriptor::SampledImage(*view))
+                if let Err(error) = self
+                    .backend
+                    .write_descriptor(index, Descriptor::SampledImage(*view))
                 {
                     self.fail_run(HeapArray::SampledImages, first, written as u32, 2);
                     return Err(self.rollback_error(error));
@@ -562,7 +561,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             self.resources.extended_generations.remove(&surface);
             // No texture follows the surface any longer: its writer
             // entry goes with the generation, not for the device's life.
-            self.encoded_writers.retain(|(known, _, _)| *known != surface);
+            self.encoded_writers
+                .retain(|(known, _, _)| *known != surface);
         }
     }
 
@@ -607,11 +607,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 .resources
                 .extended_planes
                 .get(&texture)
-                .is_some_and(|state| {
-                    state
-                        .surface
-                        .is_some_and(|(known, _)| known == surface)
-                })
+                .is_some_and(|state| state.surface.is_some_and(|(known, _)| known == surface))
             {
                 continue;
             }
@@ -696,8 +692,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 let height = texture.descriptor.height;
                 let color_offset = copy.color.checked_sub(allocation.address)?;
                 let alpha_offset = copy.alpha.checked_sub(allocation.address)?;
-                let color_end = color_offset + u64::from(copy.color_bytes_per_row) * u64::from(height);
-                let alpha_end = alpha_offset + u64::from(copy.alpha_bytes_per_row) * u64::from(height);
+                let color_end =
+                    color_offset + u64::from(copy.color_bytes_per_row) * u64::from(height);
+                let alpha_end =
+                    alpha_offset + u64::from(copy.alpha_bytes_per_row) * u64::from(height);
                 let size = color_end.max(alpha_end).max(1);
                 let buffer = BufferRef {
                     buffer: allocation.buffer,
@@ -1138,7 +1136,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     .is_some_and(|(followed, _)| followed == *surface)
             })
         });
-        let live: Vec<u32> = self.resources.extended_generations.keys().copied().collect();
+        let live: Vec<u32> = self
+            .resources
+            .extended_generations
+            .keys()
+            .copied()
+            .collect();
         self.encoded_writers
             .retain(|(surface, _, _)| live.contains(surface));
         // A surface nothing follows keeps no completed generation either: a
@@ -1477,7 +1480,12 @@ mod tests {
                 // drew anything (its `narrows` is false): a loading pass
                 // decodes all of it and encodes all of it back.
                 let expected: &[_] = if kernels == 2 {
-                    &[("decode", texels), ("begin", 0), ("end", 0), ("encode", texels)]
+                    &[
+                        ("decode", texels),
+                        ("begin", 0),
+                        ("end", 0),
+                        ("encode", texels),
+                    ]
                 } else {
                     &[("begin", 0), ("end", 0), ("encode", texels)]
                 };
@@ -1560,10 +1568,16 @@ mod tests {
         // Its first pass decodes all of the planes and encodes all of them
         // back (a storing pass does not narrow); the next, which draws
         // nothing, decodes nothing but still encodes the whole plane.
-        assert_eq!(conversions(&mut device, &load(first, 1)), ["decode", "encode"]);
+        assert_eq!(
+            conversions(&mut device, &load(first, 1)),
+            ["decode", "encode"]
+        );
         assert_eq!(conversions(&mut device, &load(first, 1)), ["encode"]);
         // The CPU wrote the surface.
-        assert_eq!(conversions(&mut device, &load(first, 2)), ["decode", "encode"]);
+        assert_eq!(
+            conversions(&mut device, &load(first, 2)),
+            ["decode", "encode"]
+        );
         assert_eq!(conversions(&mut device, &load(first, 2)), ["encode"]);
         // A pass that clears all of it encodes all of it, which its image
         // then holds.
@@ -1575,15 +1589,24 @@ mod tests {
         let second = device
             .new_extended_plane_texture(buffer, &surface_texture(format), PLANES)
             .unwrap();
-        assert_eq!(conversions(&mut device, &load(second, 2)), ["decode", "encode"]);
+        assert_eq!(
+            conversions(&mut device, &load(second, 2)),
+            ["decode", "encode"]
+        );
         assert_eq!(conversions(&mut device, &load(second, 2)), ["encode"]);
-        assert_eq!(conversions(&mut device, &load(first, 2)), ["decode", "encode"]);
+        assert_eq!(
+            conversions(&mut device, &load(first, 2)),
+            ["decode", "encode"]
+        );
         assert_eq!(conversions(&mut device, &load(first, 2)), ["encode"]);
         // A pass that does not store leaves its image apart from the planes.
         let mut kept = load(first, 2);
         kept.color_attachments[0].as_mut().unwrap().store_action = StoreAction::DontCare;
         assert!(conversions(&mut device, &kept).is_empty());
-        assert_eq!(conversions(&mut device, &load(first, 2)), ["decode", "encode"]);
+        assert_eq!(
+            conversions(&mut device, &load(first, 2)),
+            ["decode", "encode"]
+        );
         // Without a report, every loading pass decodes all of the planes
         // (a storing pass does not narrow its decode), and writes the
         // planes under every image.
@@ -1591,7 +1614,10 @@ mod tests {
             conversions(&mut device, &pass(second, LoadAction::Load)),
             ["decode", "encode"]
         );
-        assert_eq!(conversions(&mut device, &load(first, 2)), ["decode", "encode"]);
+        assert_eq!(
+            conversions(&mut device, &load(first, 2)),
+            ["decode", "encode"]
+        );
         device.destroy_texture(second).unwrap();
         device.destroy_texture(first).unwrap();
         assert!(device.resources.extended_generations.is_empty());

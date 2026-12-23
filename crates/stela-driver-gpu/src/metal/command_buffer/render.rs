@@ -344,10 +344,7 @@ pub(super) fn blended_attachments(state: &RenderPipelineState) -> u32 {
 /// ([`RenderPipelineState::working`]): the rest of its two-plane
 /// extended-range attachments are the textures' own half floats. A slot the
 /// pass attaches nothing to keeps the base pipeline's assumption.
-fn working_attachments(
-    state: &RenderPipelineState,
-    pass: &RenderPassPlan<ImageView>,
-) -> u32 {
+fn working_attachments(state: &RenderPipelineState, pass: &RenderPassPlan<ImageView>) -> u32 {
     pass.inputs
         .extended_planes
         .iter()

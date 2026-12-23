@@ -331,8 +331,7 @@ impl Compose {
                     let sample = (|| {
                         let row = gy.checked_mul(height)? / 16;
                         let column = gx.checked_mul(width)? / 16;
-                        iova
-                            .checked_add(row.checked_mul(stride)?)?
+                        iova.checked_add(row.checked_mul(stride)?)?
                             .checked_add(column.checked_mul(4)?)
                     })();
                     let Some(at) = sample else {

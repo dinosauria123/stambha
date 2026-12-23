@@ -267,13 +267,7 @@ pub fn run(library: &Path, linux: &Path, corpus: &[PathBuf]) -> Result<()> {
     };
     // Every requirement RADV lacks, where the boot names only the first.
     // SAFETY: as for the open below.
-    let surveyed = unsafe {
-        NativeBackend::survey(
-            loader,
-            PCI,
-            Emulations::EMPTY,
-        )
-    }
+    let surveyed = unsafe { NativeBackend::survey(loader, PCI, Emulations::EMPTY) }
         .map_err(|error| anyhow::anyhow!("RADV's instance did not start: {error:?}"))?;
     let (_, missing) = surveyed.context("RADV offers no device at the shim's PCI function")?;
     if !missing.is_empty() {

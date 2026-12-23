@@ -175,9 +175,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // hand it back to a caller that closes it.
         let info = BufferInfo {
             size: bytes,
-            usage: ADDRESSED
-                | BufferUsage::TRANSFER_SRC
-                | BufferUsage::TRANSFER_DST,
+            usage: ADDRESSED | BufferUsage::TRANSFER_SRC | BufferUsage::TRANSFER_DST,
             flags: BufferCreate::EMPTY,
         };
         let request = MemoryRequest {
@@ -350,7 +348,16 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// rendered ones mirrors the encoded planes.
     pub fn display_image_info(&self, surface: u32) -> Option<DisplayImageInfo> {
         self.display_image(surface).map(
-            |(texture, attachment_views, working_format, _, descriptor, base_layer, layers, extent)| {
+            |(
+                texture,
+                attachment_views,
+                working_format,
+                _,
+                descriptor,
+                base_layer,
+                layers,
+                extent,
+            )| {
                 DisplayImageInfo {
                     texture,
                     attachment_views,

@@ -442,7 +442,12 @@ impl Pipelines {
                     .state
                     .pipeline
                     .into_iter()
-                    .chain(render.bicubic.iter().map(|&(_, _, _, _, pipeline)| pipeline))
+                    .chain(
+                        render
+                            .bicubic
+                            .iter()
+                            .map(|&(_, _, _, _, pipeline)| pipeline),
+                    )
                     .chain(render.variants.iter().map(|&(_, _, pipeline)| pipeline))
                     .collect()
             }
@@ -1722,19 +1727,20 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // A job that failed fails in the background, rather than compile
         // in the call.
         self.backend.set_background(background);
-        let created = pipeline::render_pipeline(&self.capabilities, &descriptor, working).map(|mut plan| {
-            let start = self.timing.since(Phase::PipelinePlan, start);
-            plan.info.indirect_bindable = indirect_bindable;
-            plan.topology_variants = fixed_class
-                && plan.tessellation.is_none()
-                && descriptor.input_primitive_topology == PrimitiveTopologyClass::Unspecified;
-            let pipeline = self.create_from(sources, |backend, source| {
-                plan.info.source = source;
-                backend.create_graphics_pipeline(&plan.info)
+        let created =
+            pipeline::render_pipeline(&self.capabilities, &descriptor, working).map(|mut plan| {
+                let start = self.timing.since(Phase::PipelinePlan, start);
+                plan.info.indirect_bindable = indirect_bindable;
+                plan.topology_variants = fixed_class
+                    && plan.tessellation.is_none()
+                    && descriptor.input_primitive_topology == PrimitiveTopologyClass::Unspecified;
+                let pipeline = self.create_from(sources, |backend, source| {
+                    plan.info.source = source;
+                    backend.create_graphics_pipeline(&plan.info)
+                });
+                self.timing.since(Phase::PipelineCreate, start);
+                (pipeline, plan)
             });
-            self.timing.since(Phase::PipelineCreate, start);
-            (pipeline, plan)
-        });
         self.backend.set_background(false);
         codes.iter().for_each(|code| self.compiler.release(*code));
         let (vulkan, plan) = created?;
@@ -1917,8 +1923,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 .entries(BoundPipeline::Render(id))
                 .unwrap_or_default();
             let skipped = render.pending.map_or(0, |pending| pending.skipped);
-            pending.push(format!("{id}:{} skips={skipped}",
-                                 super::gpu_times::names(entries)));
+            pending.push(format!(
+                "{id}:{} skips={skipped}",
+                super::gpu_times::names(entries)
+            ));
             if pending.len() == 8 {
                 break;
             }

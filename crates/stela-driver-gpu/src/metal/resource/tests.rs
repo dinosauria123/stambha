@@ -587,7 +587,11 @@ fn storage_views_keep_every_level_of_default_usage_textures() {
     ] {
         textured.usage = usage;
         let plan = texture(&capabilities, &textured).unwrap();
-        assert_eq!(plan.views.storage.unwrap().range.level_count, 4, "{usage:?}");
+        assert_eq!(
+            plan.views.storage.unwrap().range.level_count,
+            4,
+            "{usage:?}"
+        );
         // A view of it keeps its levels above the base (relative mips).
         let view = TextureViewDescriptor {
             pixel_format: PixelFormat::Rgba8Unorm,

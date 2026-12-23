@@ -117,7 +117,11 @@ fn the_steps_create_the_directories_the_manual_remedy_does() {
             "/sbin/mount -P 2"
         ]
     );
-    assert!(commands[..9].iter().all(|command| !required.contains(command)));
+    assert!(
+        commands[..9]
+            .iter()
+            .all(|command| !required.contains(command))
+    );
     let all = "/System/Volumes/Data/Library/GPUBundles/StelaGPU.bundle \
                /System/Volumes/Data/Library/GPUBundles/StelaGPU.bundle/Contents \
                /System/Volumes/Data/Library/GPUBundles/StelaGPU.bundle/Contents/MacOS";
@@ -290,7 +294,10 @@ fn a_failing_required_step_syncs_and_restarts_without_the_rest() {
         .position(|step| step.command == "/sbin/mount -P 2")
         .unwrap();
     assert_eq!(console.lines.len(), mount2 + 2);
-    assert_eq!(console.lines.last().map(String::as_str), Some(SYNC_AND_REBOOT));
+    assert_eq!(
+        console.lines.last().map(String::as_str),
+        Some(SYNC_AND_REBOOT)
+    );
     let events = driver.take_events();
     assert!(events.contains(&Event::Failed(Failure::Exit {
         index: mount2,
@@ -509,14 +516,18 @@ fn an_optional_step_that_outruns_its_deadline_is_interrupted_then_skipped() {
     // the shell's prompt: typed into a running command, it would not run.
     assert_eq!(driver.next_byte(), Some(super::INTERRUPT));
     assert!(
-        !events.iter().any(|event| matches!(event, Event::Sent { .. })),
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Sent { .. })),
         "{events:?}"
     );
     print(&mut driver, b"\r\n", now);
     print(&mut driver, PROMPT_TEXT, now);
     let events = driver.take_events();
     assert!(
-        events.iter().any(|event| matches!(event, Event::Sent { index: 1, .. })),
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Sent { index: 1, .. })),
         "{events:?}"
     );
     assert!(!events.iter().any(|event| matches!(event, Event::Failed(_))));
@@ -875,7 +886,10 @@ fn the_driver_keeps_the_first_failure_or_the_end_for_the_stop() {
     assert_eq!(driver.outcome(), Some(&exit));
     assert_eq!(
         exit.text(&steps()),
-        format!("step {} (/sbin/mount -P 2) exited with status 66", mount2 + 1)
+        format!(
+            "step {} (/sbin/mount -P 2) exited with status 66",
+            mount2 + 1
+        )
     );
     // A required step that never answers.
     let mut driver = Driver::new(steps(), 0);

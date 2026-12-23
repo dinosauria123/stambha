@@ -587,7 +587,9 @@ mod tests {
         // declaration order.
         let metal = {
             let text = read("crates/stela-driver-gpu/src/metal/vulkan/backend.rs");
-            let body = &text[text.find("pub fn requirements(").expect("pub fn requirements(")
+            let body = &text[text
+                .find("pub fn requirements(")
+                .expect("pub fn requirements(")
                 + "pub fn requirements(".len()..];
             let body = &body[..body.find("\n    ]\n}").expect("\n    ]\n}")];
             let body = &body[body.find("    [\n").expect("array")..];
