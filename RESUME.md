@@ -59,9 +59,10 @@ branches carry the changes; this only names them.
   answer, and the block pool rechecks its growth failure after reserving
   (0146 regenerated); its other findings were already fixed here.
 - The fifth review: a refused display read-back is answered as refused
-  (and dropped by the boot), not as complete; its other three findings were
-  not reproducible or need a second count the ResourceId has no field for
-  (replied on the PR).
+  (and dropped by the boot), not as complete; the display takes a working
+  image only from a completed generation (`dd3c030c0`); its other findings
+  were not reproducible or need a second count the ResourceId has no field
+  for (replied on the PR).
 
 ## Open
 
