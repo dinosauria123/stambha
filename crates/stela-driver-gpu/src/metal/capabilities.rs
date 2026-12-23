@@ -1137,8 +1137,11 @@ impl Derivation<'_> {
         // The family shim may admit mesh shaders so macOS opens a Metal
         // device, but whether the device supports them is its own answer:
         // without the extension the native recorder rejects every mesh
-        // command, so the flag must not claim them.
-        let mesh = features.mesh_shader && features.task_shader && limits.mesh.is_some();
+        // command, and without the compiler feature none can be built.
+        let mesh = features.mesh_shader
+            && features.task_shader
+            && limits.mesh.is_some()
+            && self.shaders.contains(ShaderFeatures::MESH);
         self.check(shader("mesh shaders", mesh, ShaderFeatures::MESH));
         let tessellation = self.check(tessellation(features));
         // Placement sparse resources map only through `MTL4CommandQueue`.

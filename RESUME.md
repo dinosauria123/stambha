@@ -90,9 +90,28 @@ branches carry the changes; this only names them.
   regenerated). The Linux series was replayed from its pin and reproduces
   the working tree exactly. The split PRs are stacked slices of one
   branch, so a finding naming an API of a sibling PR is answered as such.
+- The local CodeRabbit CLI review of haswell-wip (17 findings): the mesh
+  support flag keeps the compiler check; a kernel that reads its table is
+  refused without a buffer device address whether or not it is bound; the
+  JIT protection validity is tracked per page; exported RAM faults take the
+  vma's own (write-back) protection; the software JIT resolves
+  memset/memcpy/memmove; each submission's segments carry their own order,
+  so a held suffix's encode is not rejected as older; the native pitch
+  refusal is `Unsupported`, so the aligned-copy fallback runs; and Mesa
+  0146 wakes waiters on the post-reservation failure while 0150 checks
+  uniform load offsets, counts the else body, and refuses a lowering under
+  divergent control flow. Its 14 unverified notes were read, not acted on.
+  The boot check of these changes was still running when the session
+  paused; the GPU crate's tests pass (848 and the 3 known `aligned_copies`
+  failures).
 
 ## Open
 
+- The local review's remaining findings: an asynchronously refused
+  submission still publishes encodes of its whole flight (per-submission
+  attribution is needed), `bundle_repair` advances past a timed-out optional
+  command without ending it, a presenting read can stage an overlay surface
+  over the full frame, and LLVM's X86 pass registration has no once-guard.
 - `large_blocks`' fatal report can mix a reused allocation's byte count
   with a new site: a generation stamp around the record would fix it.
 - `boot_bundle`'s fixed-offset `gIOKitDebug` fallback is guarded by the

@@ -14,15 +14,15 @@ shader binary's offsets. The emit-batch trace's format string gains the
 argument it was missing.
 
 ---
- src/intel/compiler/elk/elk_fs.h             |   5 ++
- src/intel/compiler/elk/elk_fs_generator.cpp |  85 ++++++++++++++++++----
- src/intel/compiler/elk/elk_fs_nir.cpp       | 113 +++++++++++++++++++++++++++++-
+ src/intel/compiler/elk/elk_fs.h             |   5 +
+ src/intel/compiler/elk/elk_fs_generator.cpp |  85 ++++++++++++++---
+ src/intel/compiler/elk/elk_fs_nir.cpp       | 139 +++++++++++++++++++++++++++-
  src/intel/compiler/elk/elk_ir.h             |   1 +
- src/intel/compiler/elk/elk_nir.c            |  15 +++-
+ src/intel/compiler/elk/elk_nir.c            |  15 ++-
  src/intel/vulkan_hasvk/anv_batch_chain.c    |   2 +-
- src/intel/vulkan_hasvk/anv_pipeline.c       |  10 +++
- src/intel/vulkan_hasvk/genX_cmd_buffer.c    |  85 ++++++++++++++++++++++
- 8 files changed, 297 insertions(+), 19 deletions(-)
+ src/intel/vulkan_hasvk/anv_pipeline.c       |  10 ++
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c    |  85 +++++++++++++++++
+ 8 files changed, 323 insertions(+), 19 deletions(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.h b/src/intel/compiler/elk/elk_fs.h
 index 3f6675ac..204a6923 100644
@@ -160,7 +160,7 @@ index 289ac70a..16ae7dd0 100644
  
     bool dump_shader_bin = elk_should_dump_shader_bin();
 diff --git a/src/intel/compiler/elk/elk_fs_nir.cpp b/src/intel/compiler/elk/elk_fs_nir.cpp
-index 989f7763..efed511f 100644
+index 989f7763..4b3c7bd6 100644
 --- a/src/intel/compiler/elk/elk_fs_nir.cpp
 +++ b/src/intel/compiler/elk/elk_fs_nir.cpp
 @@ -13,6 +13,7 @@
@@ -171,7 +171,7 @@ index 989f7763..efed511f 100644
  
  #include <vector>
  
-@@ -365,6 +366,104 @@ fs_nir_emit_cf_list(nir_to_elk_state &ntb, exec_list *list)
+@@ -365,6 +366,130 @@ fs_nir_emit_cf_list(nir_to_elk_state &ntb, exec_list *list)
     }
  }
  
@@ -198,7 +198,7 @@ index 989f7763..efed511f 100644
 +   case nir_instr_type_intrinsic: {
 +      nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
 +      if (in->intrinsic == nir_intrinsic_load_uniform)
-+         return true;
++         return stela_nir_def_uniform(in->src[0].ssa, depth + 1);
 +      if (in->intrinsic == nir_intrinsic_load_ssbo ||
 +          in->intrinsic == nir_intrinsic_load_ubo ||
 +          in->intrinsic == nir_intrinsic_load_global ||
@@ -247,6 +247,27 @@ index 989f7763..efed511f 100644
 +   return total;
 +}
 +
++/* Whether the control flow around `node` decides for every lane alike: a
++ * non-uniform IF, or any LOOP, can leave channel 0 disabled, and a masked
++ * compare does not write its flag bit. */
++static bool
++stela_nir_cf_uniform(nir_cf_node *node)
++{
++   for (nir_cf_node *parent = node->parent; parent; parent = parent->parent) {
++      switch (parent->type) {
++      case nir_cf_node_if:
++         if (!stela_nir_def_uniform(nir_cf_node_as_if(parent)->condition.ssa, 0))
++            return false;
++         break;
++      case nir_cf_node_loop:
++         return false;
++      default:
++         break;
++      }
++   }
++   return true;
++}
++
 +static bool
 +stela_use_long_if(nir_to_elk_state &ntb, nir_if *if_stmt, bool *invert_out)
 +{
@@ -260,11 +281,16 @@ index 989f7763..efed511f 100644
 +   if (size > 4096)
 +      fprintf(stderr, "STELA fsif size=%u esize=%u uniform=%d ver=%d\n",
 +              size, esize, uniform ? 1 : 0, ntb.devinfo->ver);
-+   if (size <= 8192)
++   /* The IF spans both bodies: a large else overflows like a large then. */
++   if (size.saturating_add(esize) <= 8192)
 +      return false;
 +   /* The JMPI lowering is a uniform branch: a condition varying per lane
 +    * keeps the structured IF/ELSE/ENDIF, which runs each lane's own. */
 +   if (!uniform)
++      return false;
++   /* Nor does it run under divergent control flow: the JMPI reads channel
++    * 0's flag bit, which a compare skips when that channel is disabled. */
++   if (!stela_nir_cf_uniform(&if_stmt->cf_node))
 +      return false;
 +   if (debug_get_bool_option("STELA_TRACE", false))
 +      mesa_logw("STELA long if: size=%u esize=%u uniform=%d",
@@ -276,7 +302,7 @@ index 989f7763..efed511f 100644
  static void
  fs_nir_emit_if(nir_to_elk_state &ntb, nir_if *if_stmt)
  {
-@@ -403,16 +498,24 @@ fs_nir_emit_if(nir_to_elk_state &ntb, nir_if *if_stmt)
+@@ -403,16 +528,24 @@ fs_nir_emit_if(nir_to_elk_state &ntb, nir_if *if_stmt)
                             retype(cond_reg, ELK_REGISTER_TYPE_D));
     inst->conditional_mod = ELK_CONDITIONAL_NZ;
  

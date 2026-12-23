@@ -11,9 +11,9 @@ waking them: one that read the old value could sleep after the wake,
 with nothing left to wake it.
 
 ---
- src/intel/vulkan_hasvk/anv_allocator.c | 35 +++++++++++++++++++++++++---------
+ src/intel/vulkan_hasvk/anv_allocator.c | 38 +++++++++++++++++++++++++++----------
  src/intel/vulkan_hasvk/anv_private.h   |  9 +++++----
- 2 files changed, 31 insertions(+), 13 deletions(-)
+ 2 files changed, 34 insertions(+), 13 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_allocator.c b/src/intel/vulkan_hasvk/anv_allocator.c
 index 206f2ebd..279cb1e0 100644
@@ -78,7 +78,7 @@ index 206f2ebd..279cb1e0 100644
                 return (uint32_t)-1;
              }
              /* A zero from a recoverable backing-allocation failure is
-@@ -927,23 +939,28 @@ anv_fixed_size_state_pool_alloc_new(struct anv_fixed_size_state_pool *pool,
+@@ -927,23 +939,31 @@ anv_fixed_size_state_pool_alloc_new(struct anv_fixed_size_state_pool *pool,
     if (state_size >= block_size) {
        offset = anv_block_pool_alloc(block_pool, state_size, padding);
        if ((int32_t)offset < 0)
@@ -97,9 +97,12 @@ index 206f2ebd..279cb1e0 100644
     block.u64 = __sync_fetch_and_add(&pool->block.u64, state_size);
 +   /* A terminal failure between the check above and this reservation set
 +    * end to UINT32_MAX, which every next fits under: drop the reservation,
-+    * harmless since the pool never hands out another block. */
-+   if (p_atomic_read(&block_pool->grow_failed))
++    * harmless since the pool never hands out another block. Waiters on the
++    * word must wake too: no later refill comes. */
++   if (p_atomic_read(&block_pool->grow_failed)) {
++      end_waiters(&pool->block.end);
 +      return (uint32_t)-1;
++   }
  
     if (block.next < block.end) {
        return block.next;

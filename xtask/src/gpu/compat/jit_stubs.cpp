@@ -44,6 +44,7 @@ extern "C" void stela_libc_log(const char *text, size_t size);
 #include "llvm/TargetParser/RISCVISAInfo.h"
 #include "llvm/TargetParser/Triple.h"
 #include <memory>
+#include <cstring>
 #include <vector>
 
 using namespace llvm;
@@ -73,9 +74,21 @@ void *sys::DynamicLibrary::getAddressOfSymbol(const char *name) {
     stela_libc_log(name, n);
     stela_libc_log("\n", 1);
   }
+  /* The libcalls a lowered shader can emit for bulk memory moves: the image
+   * defines them, and an unresolved call fails finalization. */
+  if (!name)
+    return nullptr;
+  if (!strcmp(name, "memset"))
+    return reinterpret_cast<void *>(&memset);
+  if (!strcmp(name, "memcpy"))
+    return reinterpret_cast<void *>(&memcpy);
+  if (!strcmp(name, "memmove"))
+    return reinterpret_cast<void *>(&memmove);
   return nullptr;
 }
-void *sys::DynamicLibrary::SearchForAddressOfSymbol(const char *) { return nullptr; }
+void *sys::DynamicLibrary::SearchForAddressOfSymbol(const char *name) {
+  return getAddressOfSymbol(name);
+}
 
 JITEventListener *JITEventListener::createGDBRegistrationListener() { return nullptr; }
 

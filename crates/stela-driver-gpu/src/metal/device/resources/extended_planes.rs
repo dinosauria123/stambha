@@ -581,18 +581,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             })
     }
 
-    /// Publishes committed encoded writers at device submission order
-    /// `order`: each surface's last writer becomes the texture that encoded
-    /// it, unless work that reached the device later already published.
-    /// The order is the queue's submission order — a later commit held for
-    /// an event runs behind an earlier one — not the commit serial and not
-    /// the retirement poll order.
-    pub(in crate::metal::device) fn publish_encoded(
-        &mut self,
-        encoded: Vec<(u32, u32)>,
-        order: u64,
-    ) {
-        for (surface, texture) in encoded {
+    /// Publishes completed encodes at device submission order: each
+    /// surface's writer becomes the texture that encoded it at the newest
+    /// order, unless work that reached the device later already published.
+    /// Orders are the queue's per-submission ones, not the commit serial and
+    /// not the retirement poll order.
+    pub(in crate::metal::device) fn publish_encoded(&mut self, encoded: Vec<(u32, u32, u64)>) {
+        for (surface, texture, order) in encoded {
             // A later commit may have moved the texture to another surface
             // and pruned this one: do not reinsert an entry for a surface
             // no live state follows.
@@ -1091,9 +1086,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.publish_encoded(
             encoded
                 .into_iter()
-                .map(|(surface, texture, _)| (surface, texture))
+                .map(|(surface, texture, _)| (surface, texture, u64::MAX))
                 .collect(),
-            u64::MAX,
         );
         if states.is_empty() && surfaces.is_empty() && unreported == 0 {
             return;
@@ -1903,7 +1897,7 @@ mod tests {
         // The first store's writer and generation publish when the
         // submission completes; the display takes the image only then.
         let generation = device.resources.extended_generations[&7];
-        device.publish_encoded(alloc::vec![(7, texture.0)], 1);
+        device.publish_encoded(alloc::vec![(7, texture.0, 1)]);
         device.publish_stored(alloc::vec![(7, generation)]);
         let image = device
             .resources

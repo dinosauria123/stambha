@@ -101,8 +101,12 @@ static vm_fault_t mmap_fault(struct vm_fault *vmf)
 		pr_warn("exported mmap fault at %#lx past %zu runs\n", vmf->address, memory->count);
 		return VM_FAULT_SIGBUS;
 	}
+	/* The host maps these RAM runs write-back for the export's lifetime
+	 * (gpu client `map_runs`): x86 leaves aliases of one page with
+	 * different cache attributes undefined, so the fault takes the vma's
+	 * own protection rather than forcing write-combining. */
 	return vmf_insert_pfn_prot(vma, vmf->address & PAGE_MASK, physical >> PAGE_SHIFT,
-				   pgprot_writecombine(vma->vm_page_prot));
+				   vma->vm_page_prot);
 }
 
 static const struct vm_operations_struct exported_vm_ops = {

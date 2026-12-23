@@ -1370,7 +1370,7 @@ impl NativeBackend {
     fn plain_linear(&self, info: &ImageInfo) -> Result<ImageInfo> {
         let mut info = info.clone();
         if !self.snapshot.features.image_drm_format_modifier {
-            ensure(
+            require(
                 info.linear.is_none(),
                 "a linear image at an explicit row pitch on a device without DRM format modifiers",
             )?;

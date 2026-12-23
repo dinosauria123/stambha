@@ -142,12 +142,11 @@ struct InFlight {
     workload: Workload,
     /// The platform's ticks when it was committed.
     committed: u64,
-    /// The device-wide order of this work's first submission: a later commit
-    /// held for an event runs behind an earlier one, so the surface's newest
-    /// writer is its last encode in this order. A held suffix inherits the
-    /// order rather than overwriting it: the encode work rode with what
-    /// already ran, and the suffix may encode nothing.
-    submitted_order: u64,
+    /// The device-wide order of each submitted segment of this work: a
+    /// submission's order for every segment it carries. A later held suffix
+    /// has a newer order than work that ran in between, so a surface's
+    /// newest writer is its last encode in this order.
+    orders: Vec<u64>,
     /// `vkQueueSubmit2` calls its work took, and the Vulkan command
     /// buffers they submitted.
     submits: u64,
@@ -523,7 +522,7 @@ pub(super) struct Queue {
     /// The newest serial submitted to signal the timeline.
     timeline_serial: u64,
     /// The device-wide order work last reached the queue, across
-    /// connections and Metal queues ([`InFlight::submitted_order`]).
+    /// connections and Metal queues ([`InFlight::orders`]).
     submission_order: u64,
     /// The highest value submitted work or the CPU signals on each
     /// semaphore: a wait on no more than it is safe to submit.
@@ -1260,7 +1259,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             pipelines: recording.pipelines,
             workload: recording.workload,
             committed: self.timing.now(),
-            submitted_order: 0,
+            orders: Vec::new(),
             submits: 0,
             segments: 0,
             carries,
@@ -2030,10 +2029,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // The order the work reaches the device, not the order command
         // buffers were committed: a later commit held for an event runs
         // behind an earlier one, and the surface's newest writer is its last
-        // encode in this order. A flight keeps its first submission's order:
-        // the encode work rides with the segment that executes it, and a
-        // later held suffix that encodes nothing must not give it a newer
-        // order than work that ran in between.
+        // encode in this order. Each submission's segments take its own
+        // order: a held suffix that encodes runs after what was submitted
+        // between, and one that encodes nothing publishes nothing.
         self.queue.submission_order += 1;
         let submitted_order = self.queue.submission_order;
         if let Some(flight) = self
@@ -2041,9 +2039,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .in_flight
             .iter_mut()
             .find(|flight| flight.serial == held.serial)
-            && flight.submitted_order == 0
         {
-            flight.submitted_order = submitted_order;
+            flight
+                .orders
+                .extend(core::iter::repeat_n(submitted_order, held.segments.len()));
         }
         Ok(held)
     }
@@ -2786,15 +2785,21 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // Its encodes are the display's writers only now that the
             // submission completed: held flights publish nothing. A refused
             // flight's suffix never ran, but the segments submitted before it
-            // did: their encodes publish, and none of the rest. Ordering is
-            // the submission order assigned as work reached the device.
-            let ran: Vec<(u32, u32)> = flight
+            // did: their encodes publish, and none of the rest. Each encode
+            // takes the order of the submission that carried its segment.
+            let ran: Vec<(u32, u32, u64)> = flight
                 .encoded
                 .iter()
                 .filter(|&&(_, _, segment)| (segment as u64) < flight.segments)
-                .map(|&(surface, texture, _)| (surface, texture))
+                .map(|&(surface, texture, segment)| {
+                    (
+                        surface,
+                        texture,
+                        flight.orders.get(segment).copied().unwrap_or(u64::MAX),
+                    )
+                })
                 .collect();
-            self.publish_encoded(ran, flight.submitted_order);
+            self.publish_encoded(ran);
             if !flight.refused {
                 self.publish_stored(flight.stored);
             }
