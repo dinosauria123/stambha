@@ -70,13 +70,11 @@ branches carry the changes; this only names them.
   hasvk's softpin buffer addresses (0133 exposes `bufferDeviceAddress` with
   softpin), so the `BUFFER_ADDRESSES` substitute only covers the
   requirement check.
+- A refused suffix no longer suppresses the submitted prefix's completed
+  encodes (`4b25330ad`): each encode names its segment, merged segments keep
+  the mapping, and publication takes those below the segments submitted.
 
 ## Open
-
-- A refused suffix suppresses the whole flight's completed encode
-  publication, so a prefix encode that ran does not become the surface's
-  writer. Publishing it needs the encode attributed to its submitted
-  segment.
 
 - #9 is judged addressed: the Gen7 context workarounds are implemented by
   0246.
