@@ -54,6 +54,10 @@ branches carry the changes; this only names them.
   where the device enables it, a lowered half ALU result keeps its original
   width, a read-write texture's read falls back to its storage image, and a
   set-aside job keeps its running status and age while it executes.
+- The fourth review: the lazy argument walk no longer counts a discarded
+  call result as a read, a read-back's taken refusal survives a failed
+  answer, and the block pool rechecks its growth failure after reserving
+  (0146 regenerated); its other findings were already fixed here.
 
 ## Open
 
