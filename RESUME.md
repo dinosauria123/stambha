@@ -120,6 +120,19 @@ branches carry the changes; this only names them.
   staged read-back's overlays. Its 14 unverified notes were read. Since,
   its heap, queue, read-back, display, Mesa (0146, 0150, 0054, 0064) and
   Linux (0235, 0238) findings were fixed in the batches above.
+  - Sample counts: the check is moot while hasvk exposes buffer addresses
+    with softpin (0133); a real fix records sample-metadata reads in the
+    reflection (a new field in metal_compiler.h, its ffi mirror, and
+    `Interface`) and refuses them in `require_table_address`.
+  - Apple8/Apple9: the device does support query texture LOD (the compiler
+    advertises QUERY_LOD), so the Apple8 answer is not reporting a missing
+    feature; the family shim stays as documented.
+  - The staged read-back's overlays: `simple_offer` admits a full-frame
+    bottom layer with a cursor above it, and the decoded bottom replaces
+    every row the CPU composed with both. A fix could keep each overlay's
+    destination rectangle with the offer and skip the read-back's rows
+    there (the CPU rows hold the overlays), or keep a separate base image
+    and recompose the layers over it.
 - `large_blocks`' fatal report can mix a reused allocation's byte count
   with a new site: a generation stamp around the record would fix it.
 - `boot_bundle`'s fixed-offset `gIOKitDebug` fallback is guarded by the
