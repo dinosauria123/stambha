@@ -116,10 +116,11 @@ pub struct PlaneChanges {
     /// whose device copies of the surface's planes the store leaves current
     /// ([`PlaneCopy`]); another texture's are refreshed before its next pass.
     writers: Vec<(u32, u32)>,
-    /// Each surface a pass encoded into its device copy, and the texture
-    /// it encoded through: the writer the display takes, published only
-    /// when this change is applied at commit, never while recording.
-    encoded: Vec<(u32, u32)>,
+    /// Each surface a pass encoded into its device copy, the texture it
+    /// encoded through, and the command buffer segment that encodes it: the
+    /// writer the display takes, published only when that segment's
+    /// submission completes, never while recording.
+    encoded: Vec<(u32, u32, usize)>,
     /// Each stored surface's generation after its stores, the newest: the
     /// display takes an image only once a generation this new has completed,
     /// so the queue publishes these when the submission they ride on does,
@@ -145,19 +146,32 @@ impl PlaneChanges {
         }
     }
 
-    /// Notes that a pass encoded `surface` through texture `texture`:
-    /// published as the surface's writer only when this change commits,
-    /// so a recording discarded on the way never displaces the committed
-    /// writer. The texture id, not a copy address: a device without
-    /// buffer device addresses has no address to publish.
-    pub(crate) fn note_encoded(&mut self, surface: u32, texture: u32) {
-        self.encoded.push((surface, texture));
+    /// Notes that a pass encoded `surface` through texture `texture`, in the
+    /// command buffer's segment `segment`: published as the surface's writer
+    /// only when that segment's submission completes, so a recording
+    /// discarded on the way never displaces the committed writer, and a
+    /// refused suffix does not hide a prefix's completed encode. The texture
+    /// id, not a copy address: a device without buffer device addresses has
+    /// no address to publish.
+    pub(crate) fn note_encoded(&mut self, surface: u32, texture: u32, segment: usize) {
+        self.encoded.push((surface, texture, segment));
     }
 
     /// Takes the encoded writers so the queue can publish them when the
     /// submission they ride on completes, not at commit.
-    pub(crate) fn take_encoded(&mut self) -> Vec<(u32, u32)> {
+    pub(crate) fn take_encoded(&mut self) -> Vec<(u32, u32, usize)> {
         core::mem::take(&mut self.encoded)
+    }
+
+    /// Maps the segments of the encodes through `segments`, which joins
+    /// segments that wait for nothing into the previous one: old index to
+    /// new ([`merge_unwaited`](crate::metal::command_buffer::merge_unwaited)).
+    pub(crate) fn remap_segments(&mut self, segments: &[usize]) {
+        for (_, _, segment) in &mut self.encoded {
+            if let Some(&mapped) = segments.get(*segment) {
+                *segment = mapped;
+            }
+        }
     }
 
     /// Takes the stored surfaces' newest generations, so the queue can
@@ -1073,8 +1087,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // The committed writers publish here, with the change that
         // committed them: a discarded recording never reaches this. (The
         // queue takes its submissions' writers out first and publishes
-        // them at flight completion instead.)
-        self.publish_encoded(encoded, u64::MAX);
+        // them at flight completion instead, segment by segment.)
+        self.publish_encoded(
+            encoded
+                .into_iter()
+                .map(|(surface, texture, _)| (surface, texture))
+                .collect(),
+            u64::MAX,
+        );
         if states.is_empty() && surfaces.is_empty() && unreported == 0 {
             return;
         }

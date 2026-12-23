@@ -758,17 +758,23 @@ fn buffer_slot(index: u32) -> Result<usize> {
 /// the GPU idle while the next is submitted. A signal then comes later, past
 /// commands only, never past a wait that could depend on it. The joined
 /// segment's opening full barrier still orders its work after the signaled
-/// work. A semaphore signaled twice keeps its higher value.
-fn merge_unwaited(segments: Vec<Segment>) -> Vec<Segment> {
+/// work. A semaphore signaled twice keeps its higher value. Answers the
+/// merged segments and each old segment's new index.
+fn merge_unwaited(segments: Vec<Segment>) -> (Vec<Segment>, Vec<usize>) {
     let mut merged: Vec<Segment> = Vec::with_capacity(segments.len());
+    let mut mapped = Vec::with_capacity(segments.len());
     for segment in segments {
-        let Some(last) = merged
-            .last_mut()
-            .filter(|_| segment.waits.is_empty() && segment.binds.is_empty())
-        else {
+        let joined = merged
+            .last()
+            .is_some_and(|_| segment.waits.is_empty() && segment.binds.is_empty());
+        if !joined {
             merged.push(segment);
+            mapped.push(merged.len() - 1);
             continue;
-        };
+        }
+        let index = merged.len() - 1;
+        mapped.push(index);
+        let last = &mut merged[index];
         last.commands.extend(segment.commands);
         for (semaphore, value) in segment.signals {
             match last
@@ -781,7 +787,7 @@ fn merge_unwaited(segments: Vec<Segment>) -> Vec<Segment> {
             }
         }
     }
-    merged
+    (merged, mapped)
 }
 
 /// The command stream of a command buffer, independent of encoder state.
@@ -1070,7 +1076,10 @@ impl CommandBuffer {
         // An empty trailing segment left by a final signal still carries the
         // completion signal; it orders after everything before it.
         if self.recorder.mappings.is_empty() {
-            self.recorder.segments = merge_unwaited(core::mem::take(&mut self.recorder.segments));
+            let (segments, mapped) = merge_unwaited(core::mem::take(&mut self.recorder.segments));
+            self.recorder.segments = segments;
+            // The encodes ride their segments: keep them naming the merged ones.
+            self.planes.remap_segments(&mapped);
         }
         Ok(())
     }

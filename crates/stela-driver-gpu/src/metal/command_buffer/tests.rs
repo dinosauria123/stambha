@@ -2603,6 +2603,29 @@ fn surface_plane_conversions_cover_what_the_pass_drew() {
     assert_eq!(none[0].0, 0);
 }
 
+/// Encode records name the segment they ride in, and merging segments that
+/// wait for nothing keeps them naming the merged one: a refused suffix
+/// publishes no encode of its own, while the submitted prefix's still do.
+#[test]
+fn encodes_follow_their_segments_when_unwaited_ones_merge() {
+    let mut resolver = MockResolver::default();
+    let mut commands = CommandBuffer::new(FEATURES);
+    commands.planes.note_encoded(7, 70, 0);
+    commands
+        .recorder
+        .start_segment(alloc::vec![(Semaphore(1), 1)]);
+    commands.planes.note_encoded(8, 80, 1);
+    // A segment waiting for nothing joins the one before it.
+    commands.recorder.start_segment(Vec::new());
+    commands.planes.note_encoded(9, 90, 2);
+    commands.finish(&mut resolver, (Semaphore(2), 1)).unwrap();
+    assert_eq!(commands.recorder.segments.len(), 2);
+    assert_eq!(
+        commands.planes.take_encoded(),
+        [(7, 70, 0), (8, 80, 1), (9, 90, 1)]
+    );
+}
+
 /// A pass whose fragments mark an IOSurface working image's dirty tiles
 /// (its attachment's raw texels are the working image) encodes, when only
 /// draws reached all of it, a workgroup per tile with its stamp; a scissor

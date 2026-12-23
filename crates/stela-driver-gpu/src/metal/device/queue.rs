@@ -170,9 +170,11 @@ struct InFlight {
     /// driver names a submission it refused by one of them.
     named: Vec<(Semaphore, u64)>,
     /// The extended-plane writers this submission's encodes publish when
-    /// it completes: taken from its plane changes at commit, so a held or
-    /// refused submission never displaces the current writer early.
-    encoded: Vec<(u32, u32)>,
+    /// it completes: each with the segment that encodes it, taken from its
+    /// plane changes at commit, so a held or refused submission never
+    /// displaces the current writer early, and a refused suffix leaves the
+    /// submitted prefix's encodes to publish.
+    encoded: Vec<(u32, u32, usize)>,
     /// The newest generation of each surface its stores reach, published
     /// completed when it does, for the same reason: the display reads only
     /// generations the GPU finished writing.
@@ -626,7 +628,7 @@ impl Queue {
     /// flight, so retirement cannot reinstall it as a surface's writer.
     pub(super) fn forget_writer(&mut self, texture: u32) {
         for flight in &mut self.in_flight {
-            flight.encoded.retain(|(_, writer)| *writer != texture);
+            flight.encoded.retain(|&(_, writer, _)| writer != texture);
         }
     }
 
@@ -2782,11 +2784,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             }
             self.queue.chunks.give(flight.chunks, self.submitted);
             // Its encodes are the display's writers only now that the
-            // submission completed: held or refused flights publish
-            // nothing (a refused flight's segments never ran). Ordering is
+            // submission completed: held flights publish nothing. A refused
+            // flight's suffix never ran, but the segments submitted before it
+            // did: their encodes publish, and none of the rest. Ordering is
             // the submission order assigned as work reached the device.
+            let ran: Vec<(u32, u32)> = flight
+                .encoded
+                .iter()
+                .filter(|&&(_, _, segment)| (segment as u64) < flight.segments)
+                .map(|&(surface, texture, _)| (surface, texture))
+                .collect();
+            self.publish_encoded(ran, flight.submitted_order);
             if !flight.refused {
-                self.publish_encoded(flight.encoded, flight.submitted_order);
                 self.publish_stored(flight.stored);
             }
             retired += 1;

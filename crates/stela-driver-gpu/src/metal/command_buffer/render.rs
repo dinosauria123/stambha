@@ -842,7 +842,11 @@ impl CommandBuffer {
                 // (with its plane changes); a discard leaves the committed
                 // writer untouched. The texture, not the copy address: a
                 // device without buffer device addresses has none to name.
-                self.planes.note_encoded(planes.surface, planes.texture);
+                // Its segment rides along: a refused suffix must not hide
+                // the encode of a prefix that ran.
+                let segment = self.recorder.segments.len() - 1;
+                self.planes
+                    .note_encoded(planes.surface, planes.texture, segment);
                 crate::metal::device::pass_times::note_encode(
                     planes.surface,
                     copy,
