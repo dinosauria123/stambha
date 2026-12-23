@@ -224,12 +224,25 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         if !done || !self.refusing() {
             return Some(Ok(done));
         }
-        match self.in_turn(|service| service.device().take_submit_failure(0, read_back.serial())) {
-            Ok(Some(error)) => Some(Err(error)),
-            Ok(None) => Some(Ok(true)),
+        // The turn can replace a lost device, which ends the generation: a
+        // read of the old one must not take the replacement's refusal.
+        let mut stale = false;
+        let mut taken = None;
+        let turned = self.in_turn(|service| {
+            stale = self.read_backs.generation.current() != epoch;
+            if !stale {
+                taken = service.device().take_submit_failure(0, read_back.serial());
+            }
+        });
+        match turned {
             // No turn to check the refusal: do not report a read that may
             // hold nothing the GPU wrote as complete.
             Err(_) => Some(Ok(false)),
+            Ok(()) if stale => None,
+            Ok(()) => match taken {
+                Some(error) => Some(Err(error)),
+                None => Some(Ok(true)),
+            },
         }
     }
 

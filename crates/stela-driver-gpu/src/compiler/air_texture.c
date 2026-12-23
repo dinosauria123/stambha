@@ -1500,7 +1500,9 @@ read_texel(struct call *call, nir_def **result)
                                                  .access = image_access(call, level));
             position = edge_clamped(call, position, size);
          }
-         nir_def *coord = image_coord(call, position, face, layer, false);
+         // Image loads take a four-component coordinate, unlike the
+         // sampled fetch above.
+         nir_def *coord = image_coord(call, position, face, layer, true);
          nir_def *index = sample ? sample : nir_undef(b, 1, 32);
          nir_alu_type type = nir_get_nir_type_for_glsl_base_type(base_type(texture));
          value = call->sparse ?

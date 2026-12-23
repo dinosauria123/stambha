@@ -2631,6 +2631,13 @@ impl CommandBuffer {
         ))?;
         self.bindings
             .require_buffers(&pipeline.interfaces, self.buffer_addresses)?;
+        // The tessellation arguments reach the synthesized control shader
+        // through a buffer device address, which a patch draw always
+        // uploads: without one it cannot run.
+        ensure(
+            self.buffer_addresses,
+            "patch draws need a buffer device address for their tessellation arguments",
+        )?;
         // Each patch draws as one point the stage fetches its control points
         // for: a function that reads none takes patches of none.
         let reads_control_points = pipeline.interfaces.first().is_some_and(|interface| {

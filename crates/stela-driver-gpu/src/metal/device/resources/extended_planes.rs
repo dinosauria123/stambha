@@ -560,9 +560,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         {
             self.resources.extended_generations.remove(&surface);
             // No texture follows the surface any longer: its writer
-            // entry goes with the generation, not for the device's life.
+            // entry goes with the generation, not for the device's life,
+            // and no completed generation survives the reset for a later
+            // texture over the same ID.
             self.encoded_writers
                 .retain(|(known, _, _)| *known != surface);
+            self.resources.completed_generations.remove(&surface);
         }
     }
 
@@ -687,6 +690,23 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     return None;
                 }
                 if !self.device_copy_holds_rows(TextureId(id)) {
+                    return None;
+                }
+                // The newest store through it must have completed too: a
+                // held suffix may still write the copy the engine reads.
+                let generation = self
+                    .resources
+                    .extended_generations
+                    .get(&surface)
+                    .copied()
+                    .unwrap_or_default();
+                let completed = self
+                    .resources
+                    .completed_generations
+                    .get(&surface)
+                    .copied()
+                    .unwrap_or_default();
+                if generation > completed {
                     return None;
                 }
                 let height = texture.descriptor.height;

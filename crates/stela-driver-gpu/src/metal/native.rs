@@ -4095,6 +4095,16 @@ impl Backend for NativeBackend {
         }
         let submitted = self.queue_segments(segments, handles);
         if let Err(error) = submitted {
+            if error == Error::NotTaken {
+                // The driver never took these buffers: nothing ran, and the
+                // retry records new ones, so they are free now rather than
+                // kept as unsignaled.
+                // SAFETY: nothing submitted these buffers.
+                unsafe { self.device.free_command_buffers(self.command_pool, handles) };
+                self.new_images = new_images;
+                self.zeroing.pending = pending;
+                return Err(error);
+            }
             // Some segments may have reached the queue: their buffers go with
             // the next submission that signals, whose signal follows them, or
             // with the pool. Waiting here for the queue to idle would wait
