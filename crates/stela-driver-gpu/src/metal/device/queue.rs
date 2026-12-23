@@ -173,6 +173,10 @@ struct InFlight {
     /// it completes: taken from its plane changes at commit, so a held or
     /// refused submission never displaces the current writer early.
     encoded: Vec<(u32, u32)>,
+    /// The newest generation of each surface its stores reach, published
+    /// completed when it does, for the same reason: the display reads only
+    /// generations the GPU finished writing.
+    stored: Vec<(u32, u64)>,
 }
 
 /// Where a committed command buffer's completion shows.
@@ -1241,6 +1245,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.submitted = serial;
         let mut planes = planes;
         let encoded = planes.take_encoded();
+        let stored = planes.take_stored();
         self.apply_plane_changes(planes);
         self.queue.in_flight.push_back(InFlight {
             serial,
@@ -1262,6 +1267,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             named: Vec::new(),
             refused: false,
             encoded,
+            stored,
         });
         if held.as_mut_slice().iter().any(|held| {
             held.segments
@@ -2781,6 +2787,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // the submission order assigned as work reached the device.
             if !flight.refused {
                 self.publish_encoded(flight.encoded, flight.submitted_order);
+                self.publish_stored(flight.stored);
             }
             retired += 1;
             for (query_type, pool) in flight.pools {

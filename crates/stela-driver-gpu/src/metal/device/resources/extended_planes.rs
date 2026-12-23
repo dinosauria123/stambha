@@ -120,6 +120,11 @@ pub struct PlaneChanges {
     /// it encoded through: the writer the display takes, published only
     /// when this change is applied at commit, never while recording.
     encoded: Vec<(u32, u32)>,
+    /// Each stored surface's generation after its stores, the newest: the
+    /// display takes an image only once a generation this new has completed,
+    /// so the queue publishes these when the submission they ride on does,
+    /// not at commit, which only reserved the texels.
+    stored: Vec<(u32, u64)>,
     /// What its passes convert, which the commit adds to the profile's
     /// report.
     pub(crate) counts: crate::metal::device::pass_times::PlaneCounts,
@@ -155,6 +160,12 @@ impl PlaneChanges {
         core::mem::take(&mut self.encoded)
     }
 
+    /// Takes the stored surfaces' newest generations, so the queue can
+    /// publish them completed when the submission they ride on completes.
+    pub(crate) fn take_stored(&mut self) -> Vec<(u32, u64)> {
+        core::mem::take(&mut self.stored)
+    }
+
     /// `surface`'s generation after the passes so far, from `device`'s.
     fn generation(&mut self, surface: u32, device: u64) -> u64 {
         let at = match self
@@ -172,7 +183,8 @@ impl PlaneChanges {
         base + stores + self.unreported
     }
 
-    /// Advances `surface`'s generation by a store; answers the new one.
+    /// Advances `surface`'s generation by a store; answers the new one, and
+    /// keeps the newest for the completed publication.
     fn store(&mut self, surface: u32, device: u64) -> u64 {
         self.generation(surface, device);
         let slot = self
@@ -181,7 +193,12 @@ impl PlaneChanges {
             .find(|(known, ..)| *known == surface)
             .expect("the surface was just read");
         slot.2 += 1;
-        slot.1 + slot.2 + self.unreported
+        let generation = slot.1 + slot.2 + self.unreported;
+        match self.stored.iter_mut().find(|(known, _)| *known == surface) {
+            Some(stored) => stored.1 = stored.1.max(generation),
+            None => self.stored.push((surface, generation)),
+        }
+        generation
     }
 }
 
@@ -604,6 +621,31 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .map(|&(_, texture, _)| texture)
     }
 
+    /// Publishes the generations of `surface`'s stores that completed: the
+    /// display takes a working image only up to the newest of them, as a
+    /// generation is reserved at commit while the GPU writes its texels
+    /// later, and the read-back queue runs apart from the renders.
+    pub(in crate::metal::device) fn publish_stored(&mut self, stored: Vec<(u32, u64)>) {
+        for (surface, generation) in stored {
+            // A surface no texture follows any longer keeps none, as its
+            // extended generation is dropped: a reused ID starts afresh.
+            if !self
+                .resources
+                .extended_planes
+                .values()
+                .any(|state| state.surface.is_some_and(|(id, _)| id == surface))
+            {
+                continue;
+            }
+            let completed = self
+                .resources
+                .completed_generations
+                .entry(surface)
+                .or_insert(generation);
+            *completed = (*completed).max(generation);
+        }
+    }
+
     /// The device copy of IOSurface `surface`'s planes as a buffer the copy
     /// engine reads, that copy's two plane layouts, the surface's height and
     /// its logical width, when the copy holds the current frame. Raw-address
@@ -770,7 +812,17 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     .get(&surface)
                     .copied()
                     .unwrap_or_default();
+                // And only once a store that reached it completed: the
+                // generation is reserved at commit, while the read-back
+                // queue runs apart from the renders that write the texels.
+                let completed = self
+                    .resources
+                    .completed_generations
+                    .get(&surface)
+                    .copied()
+                    .unwrap_or_default();
                 state.synced == Some(generation)
+                    && generation <= completed
                     && state.surface.is_some_and(|(id, _)| id == surface)
             })
             .find_map(|(&id, _state)| {
@@ -1014,6 +1066,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             unreported,
             writers: _,
             encoded,
+            stored: _,
             counts,
         } = changes;
         self.note_plane_counts(counts);
@@ -1062,6 +1115,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let live: Vec<u32> = self.resources.extended_generations.keys().copied().collect();
         self.encoded_writers
             .retain(|(surface, _, _)| live.contains(surface));
+        // A surface nothing follows keeps no completed generation either: a
+        // reused ID would otherwise start past zero.
+        self.resources
+            .completed_generations
+            .retain(|surface, _| live.contains(surface));
     }
 
     /// What a pass converts of its color attachment `id`, attached as
@@ -1816,9 +1874,17 @@ mod tests {
         commands.end_encoding(&mut device.resolver()).unwrap();
         commands.surfaces.push(note(texture));
         device.commit(commands).unwrap();
-        // The first store's writer publishes when the submission completes;
-        // the display takes the image only from a completed writer.
+        // The working image is the display's only once the store that reached
+        // its generation completed: the generation is reserved at commit.
+        assert!(matches!(
+            device.begin_display_read_back(5, 7),
+            Err(Error::Unsupported("the surface keeps no working image"))
+        ));
+        // The first store's writer and generation publish when the
+        // submission completes; the display takes the image only then.
+        let generation = device.resources.extended_generations[&7];
         device.publish_encoded(alloc::vec![(7, texture.0)], 1);
+        device.publish_stored(alloc::vec![(7, generation)]);
         let image = device
             .resources
             .textures

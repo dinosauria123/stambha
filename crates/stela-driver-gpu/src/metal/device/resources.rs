@@ -303,6 +303,11 @@ pub(super) struct Resources {
     /// The times textures encoded into each IOSurface's planes, by surface
     /// ID ([`extended_planes`]).
     extended_generations: BTreeMap<u32, u64>,
+    /// The newest generation of each surface whose stores have completed, by
+    /// surface ID: the display takes a working image only up to it, as a
+    /// generation is reserved at commit but the GPU writes it later
+    /// ([`extended_planes`]).
+    completed_generations: BTreeMap<u32, u64>,
     /// Linear textures' planes whose rows the GPU cannot address in place,
     /// by texture: their aligned copies ([`aligned_copies`]).
     aligned_copies: BTreeMap<u32, Vec<aligned_copies::AlignedCopy>>,
