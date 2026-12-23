@@ -488,6 +488,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         if !rendered {
             return Ok(None);
         }
+        // A plane image of the copy lies at the rows' own pitch, which a
+        // device without DRM format modifiers cannot carry: the backend
+        // refuses an explicit linear pitch there. Sample the rows instead
+        // (an aligned copy where they cannot be placed in place).
+        if !self
+            .backend
+            .physical_device()
+            .features
+            .image_drm_format_modifier
+        {
+            return Ok(None);
+        }
         // Stela: keep the copy even on a unified-memory GPU. The display's
         // two-plane surface is encoded into this copy and then moved into its
         // planes by the copy engine, which the display sees; without it the
