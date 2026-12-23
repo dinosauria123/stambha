@@ -1484,6 +1484,13 @@ impl NativeBackend {
     /// zeroed: a heap's resources are not, but none may read what another
     /// client left in the memory before.
     fn allocate(&mut self, size: u64, request: MemoryRequest, types: u32) -> Result<Memory> {
+        // The DEVICE_ADDRESS allocation flag is invalid without the feature,
+        // and nothing reads the address then: keep it only where the device
+        // enabled buffer device addresses, as `allocate_resource` does.
+        let request = MemoryRequest {
+            device_address: request.device_address && self.snapshot.features.buffer_device_address,
+            ..request
+        };
         let candidates = objects::memory_candidates(&self.snapshot.memory, types, request);
         ensure(!candidates.is_empty(), "no memory type suits the resource")?;
         let mut source = memory::Allocator {
