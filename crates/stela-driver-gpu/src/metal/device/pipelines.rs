@@ -1451,7 +1451,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .filter_map(|render| u32::try_from(render.state.id).ok())
             .collect();
         for index in pending {
-            let _ = self.made_in_background(index);
+            let _ = self.made_in_background(index, false);
         }
         if self.deferred() {
             return Err(DEFERRED);
@@ -1951,7 +1951,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // A variant waits for the pipeline, then compiles as any does:
             // a pipeline drawn with only as variants has no other draw that
             // looks for what its job made.
-            if let Err(error) = self.made_in_background(index) {
+            if let Err(error) = self.made_in_background(index, true) {
                 if let Ok(render) = self.pipelines.render.get_mut(index)
                     && let Some(pending) = render.pending.as_mut()
                 {
@@ -2059,7 +2059,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             }
         }
         for index in due {
-            let _ = self.made_in_background(index);
+            // Maintenance, not a draw: a skipped look here is not counted.
+            let _ = self.made_in_background(index, false);
         }
     }
 
@@ -2069,7 +2070,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// and takes what the job made. Until then, and while the call cannot
     /// look (it deferred, or creates in its turn), [`COMPILING`]: the draw
     /// draws nothing. A creation that failed is tried again later.
-    fn made_in_background(&mut self, index: u32) -> Result<Pipeline> {
+    fn made_in_background(&mut self, index: u32, drawn: bool) -> Result<Pipeline> {
         let adopted = self.background.adopted;
         let render = self.pipelines.render.get(index)?;
         let pending = render.pending.unwrap_or(PendingCreation {
@@ -2081,7 +2082,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             || !self.backend.may_defer()
             || self.deferred()
         {
-            self.background.report.skipped_draws += 1;
+            if drawn {
+                self.background.report.skipped_draws += 1;
+            }
             return Err(COMPILING);
         }
         let request = render
@@ -2135,7 +2138,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     failed: pending.failed,
                     skipped: pending.skipped,
                 });
-                self.background.report.skipped_draws += 1;
+                if drawn {
+                    self.background.report.skipped_draws += 1;
+                }
                 Err(COMPILING)
             }
             Err(_) => {
@@ -2144,7 +2149,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     failed: pending.failed.saturating_add(1),
                     skipped: pending.skipped,
                 });
-                self.background.report.skipped_draws += 1;
+                if drawn {
+                    self.background.report.skipped_draws += 1;
+                }
                 self.unsupported(
                     "draws of a render pipeline whose compile in the background failed after it \
                      was answered, which draw nothing until it is tried again",
