@@ -209,11 +209,16 @@ and `cargo test -p stela-driver-gpu --locked --features metal --lib`
 
 ## Pull requests
 
-- Fork `dinosauria123/stambha`: drafts #2, #3, #4 (100, 100, 81 files).
+- Fork `dinosauria123/stambha`: drafts #2, #3, #4 (haswell-split-1/2/3;
+  100, 100 and 94 files), slices of `haswell-wip` by file.
 - Upstream `garvitsurana271/stambha`: #129, #130, #131 from the same
-  branches.
+  branches; their CI runs there (`pull_request`) on every push.
 - The fork's `main` follows upstream; the old one is `main-0.6.6-fork`.
 - CodeRabbit reviews in English (`.coderabbit.yaml` on the fork's `main`).
-  The split heads are not updated with the latest fixes (the 100-file limit
-  makes the full branch unreviewable), so its threads on those PRs show the
-  replies but not the fixes.
+  The split heads are rebuilt from `haswell-wip` and force-pushed before a
+  review round, so its threads can verify the fixes; a whole branch review
+  runs locally with the CodeRabbit CLI (`coderabbit review --agent`).
+- From the next changes on: submit them as **stacked PRs** based on the
+  split branch that holds the touched files (never all on `main`, which
+  would duplicate files across PRs), each under 100 files. The existing
+  #2/#3/#4 stay as they are.
