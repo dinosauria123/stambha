@@ -13,8 +13,8 @@ Subject: [PATCH] stela: MCJIT and X86 passes for the freestanding image's
  llvm/lib/IR/PassRegistry.cpp                  |   9 +-
  llvm/lib/Object/ELFObjectFile.cpp             |  25 +++-
  llvm/lib/Support/raw_ostream.cpp              |   4 +
- llvm/lib/Target/X86/X86ISelDAGToDAG.cpp       |  11 +-
- 9 files changed, 340 insertions(+), 41 deletions(-)
+ llvm/lib/Target/X86/X86ISelDAGToDAG.cpp       |  13 ++-
+ 9 files changed, 342 insertions(+), 41 deletions(-)
 
 diff --git a/llvm/include/llvm/Object/ELFObjectFile.h b/llvm/include/llvm/Object/ELFObjectFile.h
 index 6d72741c3bde056a73724f2eb1ca4fed1e7f4ce9..8d135389a23bbbf5f73ac9658f2c9c68c625f1f5 100644
@@ -790,15 +790,17 @@ diff --git a/llvm/lib/Target/X86/X86ISelDAGToDAG.cpp b/llvm/lib/Target/X86/X86IS
 index 9a0045367a8bf669a734165511078660e921eae2..ae54871dbf47decd69a00dbbc25668cfe3885e47 100644
 --- a/llvm/lib/Target/X86/X86ISelDAGToDAG.cpp
 +++ b/llvm/lib/Target/X86/X86ISelDAGToDAG.cpp
-@@ -620,7 +620,16 @@ namespace {
+@@ -620,7 +620,18 @@ namespace {
  
  char X86DAGToDAGISelLegacy::ID = 0;
  
 -INITIALIZE_PASS(X86DAGToDAGISelLegacy, DEBUG_TYPE, PASS_NAME, false, false)
-+/* Stela: register on every call, not through a once_flag.  The image has no
-+ * global constructors, so the first registration can happen before the pass
-+ * registry the JIT uses exists; a later call must put the pass in that one. */
 +void llvm::initializeX86DAGToDAGISelLegacyPass(PassRegistry &Registry) {
++  /* Stela: the image has no global constructors, so a first registration can
++   * land in a registry the JIT no longer uses; a later call registers again,
++   * but only where this registry lacks the pass (a duplicate asserts). */
++  if (Registry.getPassInfo(&X86DAGToDAGISelLegacy::ID))
++    return;
 +  PassInfo *PI = new PassInfo(
 +      PASS_NAME, DEBUG_TYPE, &X86DAGToDAGISelLegacy::ID,
 +      PassInfo::NormalCtor_t(callDefaultCtor<X86DAGToDAGISelLegacy>), false,

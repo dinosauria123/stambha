@@ -165,9 +165,14 @@ struct InFlight {
     /// truly completes, Stela must make its signals too, because the driver
     /// never did.
     refused: bool,
-    /// Every value its submissions signal, completion's included: the
-    /// driver names a submission it refused by one of them.
-    named: Vec<(Semaphore, u64)>,
+    /// The submission order of a refusal the driver reported after it was
+    /// accepted ([`Self::refused`]): its segments and later ones publish no
+    /// encode.
+    refused_order: Option<u64>,
+    /// Every value its submissions signal, completion's included, with the
+    /// order of the submission that signals it: the driver names a
+    /// submission it refused by one of them.
+    named: Vec<(Semaphore, u64, u64)>,
     /// The extended-plane writers this submission's encodes publish when
     /// it completes: each with the segment that encodes it, taken from its
     /// plane changes at commit, so a held or refused submission never
@@ -1267,6 +1272,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             signals: Vec::new(),
             named: Vec::new(),
             refused: false,
+            refused_order: None,
             encoded,
             stored,
         });
@@ -1734,7 +1740,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// notes what its segments signal. Work that does not complete its
     /// command buffer signals the next late value last, which says when
     /// the submitted part is done.
-    fn track(&mut self, held: &mut Held) -> Result<()> {
+    fn track(&mut self, held: &mut Held, order: u64) -> Result<()> {
         let timeline = self.timeline;
         let completes = held
             .segments
@@ -1783,7 +1789,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .segments
             .iter()
             .flat_map(|segment| &segment.signals)
-            .copied();
+            .map(|&(semaphore, value)| (semaphore, value, order));
         if let Some(flight) = self
             .queue
             .in_flight
@@ -2007,25 +2013,6 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 held.segments[segment].binds.extend(binds);
             }
         }
-        self.track(&mut held)?;
-        if let Some(flight) = self
-            .queue
-            .in_flight
-            .iter_mut()
-            .find(|flight| flight.serial == held.serial)
-        {
-            flight.submits += 1;
-            flight.segments += held.segments.len() as u64;
-        }
-        // NVK names a refused segment's failure by the next signal it
-        // submits, so a submission must end with one: a refusal then always
-        // lands on this command buffer, never on the next one's.
-        debug_assert!(
-            held.segments
-                .last()
-                .is_some_and(|segment| !segment.signals.is_empty()),
-            "a submission ends with a signal"
-        );
         // The order the work reaches the device, not the order command
         // buffers were committed: a later commit held for an event runs
         // behind an earlier one, and the surface's newest writer is its last
@@ -2044,6 +2031,25 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 .orders
                 .extend(core::iter::repeat_n(submitted_order, held.segments.len()));
         }
+        self.track(&mut held, submitted_order)?;
+        if let Some(flight) = self
+            .queue
+            .in_flight
+            .iter_mut()
+            .find(|flight| flight.serial == held.serial)
+        {
+            flight.submits += 1;
+            flight.segments += held.segments.len() as u64;
+        }
+        // NVK names a refused segment's failure by the next signal it
+        // submits, so a submission must end with one: a refusal then always
+        // lands on this command buffer, never on the next one's.
+        debug_assert!(
+            held.segments
+                .last()
+                .is_some_and(|segment| !segment.signals.is_empty()),
+            "a submission ends with a signal"
+        );
         Ok(held)
     }
 
@@ -2527,15 +2533,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         for (key, serial, named) in done {
             let mut refusal = None;
             let mut records = 0;
-            for (semaphore, value) in named {
+            let mut refused_order = None;
+            for (semaphore, value, order) in named {
                 if let Some(error) = self.backend.submit_failure(semaphore, value) {
                     refusal = refusal.or(Some(error));
+                    refused_order = Some(refused_order.map_or(order, |at: u64| at.min(order)));
                     records += 1;
                 }
             }
             if let Some(error) = refusal {
-                // The refused flight's encode may not have run: retirement
-                // must not publish it as the surface's writer.
+                // The refused submission's encodes may not have run:
+                // retirement must not publish them as the surface's writer,
+                // while an earlier submitted prefix still publishes.
                 if let Some(flight) = self
                     .queue
                     .in_flight
@@ -2543,6 +2552,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     .find(|flight| flight.key == key && flight.serial == serial)
                 {
                     flight.refused = true;
+                    if let Some(order) = refused_order {
+                        let at = flight.refused_order.unwrap_or(u64::MAX);
+                        flight.refused_order = Some(at.min(order));
+                    }
                 }
                 self.queue.refused.push((key, serial, error, records));
             }
@@ -2785,8 +2798,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // Its encodes are the display's writers only now that the
             // submission completed: held flights publish nothing. A refused
             // flight's suffix never ran, but the segments submitted before it
-            // did: their encodes publish, and none of the rest. Each encode
-            // takes the order of the submission that carried its segment.
+            // did: their encodes publish, and none of the refused submission's
+            // or later ones. Ordering is the per-submission order assigned as
+            // work reached the device.
+            let refused_from = flight.refused_order.unwrap_or(u64::MAX);
             let ran: Vec<(u32, u32, u64)> = flight
                 .encoded
                 .iter()
@@ -2798,6 +2813,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                         flight.orders.get(segment).copied().unwrap_or(u64::MAX),
                     )
                 })
+                .filter(|&(_, _, order)| order < refused_from)
                 .collect();
             self.publish_encoded(ran);
             if !flight.refused {

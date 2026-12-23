@@ -251,6 +251,12 @@ impl GpuScanout {
         self.simple_offer
     }
 
+    /// The bottom layer's surface of the last composition, which a simple
+    /// offer's frame is.
+    pub(in crate::engine) fn bottom_surface(&self) -> Option<u32> {
+        self.surfaces.first().copied()
+    }
+
     /// Whether the simple offer's layer was premultiplied: a color-only
     /// packed read may stand for such a layer alone.
     pub(in crate::engine) fn simple_premultiplied(&self) -> bool {
@@ -350,11 +356,26 @@ impl GpuScanout {
         self.next_textures
             .retain(|(surface, _)| self.surfaces.contains(surface));
         let mut last = None;
+        // A presenting read of a simple offer comes only from the bottom
+        // layer's surface: an overlay's full-size working image would
+        // replace the composed frame. Diagnostic reads rotate over all of
+        // them.
+        let only = present && self.simple_offer;
+        let count = match only {
+            true => 1,
+            false => self.surfaces.len(),
+        };
         // Try every surface and every texture over it in turn: WindowServer
         // may render into one while the last encode names another.
-        for _ in 0..self.surfaces.len() {
-            let at = self.next_surface % self.surfaces.len();
-            self.next_surface = self.next_surface.wrapping_add(1);
+        for _ in 0..count {
+            let at = match only {
+                true => 0,
+                false => {
+                    let at = self.next_surface % self.surfaces.len();
+                    self.next_surface = self.next_surface.wrapping_add(1);
+                    at
+                }
+            };
             let surface = self.surfaces[at];
             // A presenting probe takes the surface's current writer through
             // the default (writer-checked) path; the by-ID rotation is for

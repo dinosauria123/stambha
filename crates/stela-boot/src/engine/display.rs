@@ -1372,10 +1372,15 @@ impl Scanout for GopScanout {
                     // composition already staged stands).
                     let (cur_offer, offer_simple, offer_premult, offer_surfaces) = gpu.diag_offer();
                     let offers = gpu.offers(surface);
+                    let bottom = gpu.bottom_surface();
                     let reject = if !offers {
                         Some("offers")
                     } else if !offer_simple {
                         Some("simple_offer")
+                    } else if bottom != Some(surface) {
+                        // The simple offer's frame is its bottom layer's: an
+                        // overlay's rows would replace the composition.
+                        Some("bottom")
                     } else if rows < height {
                         Some("rows")
                     } else if codes && (bpr < row_bytes || (writer_width as usize) < width) {

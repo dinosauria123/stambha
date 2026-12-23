@@ -667,6 +667,12 @@ enum State {
         index: usize,
         deadline: u64,
     },
+    /// Step `index`'s command overran and was interrupted: types nothing
+    /// until the shell's prompt shows again, then sends step `index + 1`.
+    Interrupting {
+        index: usize,
+        deadline: u64,
+    },
     /// `quiet` moves with each console line, never past `deadline`.
     Rebooting {
         quiet: u64,
@@ -696,6 +702,9 @@ pub struct Driver {
 }
 
 const MILLIS: u64 = 1000;
+
+/// The console's interrupt, typed to end a step whose command overran.
+const INTERRUPT: u8 = 0x03;
 
 impl Driver {
     pub fn new(steps: Vec<Step>, now: u64) -> Self {
@@ -748,9 +757,16 @@ impl Driver {
             self.tail.remove(0);
         }
         self.tail.push(byte);
-        if matches!(self.state, State::Prompt { .. }) && Self::prompt(&self.tail) {
-            self.events.push(Event::Prompt);
-            self.advance(0, now);
+        if Self::prompt(&self.tail) {
+            match self.state {
+                State::Prompt { .. } => {
+                    self.events.push(Event::Prompt);
+                    self.advance(0, now);
+                }
+                // The interrupted command ended: the next step may go.
+                State::Interrupting { index, .. } => self.advance(index + 1, now),
+                _ => {}
+            }
         }
     }
 
@@ -775,6 +791,9 @@ impl Driver {
             }
             State::Prompt { .. } if left => self.fail(Failure::ShellLeft { index: None }),
             State::Step { index, .. } if left => {
+                self.fail(Failure::ShellLeft { index: Some(index) })
+            }
+            State::Interrupting { index, .. } if left => {
                 self.fail(Failure::ShellLeft { index: Some(index) })
             }
             State::Step { index, .. } => {
@@ -848,10 +867,20 @@ impl Driver {
                 } else {
                     // An optional diagnostic that overruns its deadline is
                     // skipped (status 0: no exit status was reported); the
-                    // repair itself goes on.
+                    // repair itself goes on. Its command is ended first: the
+                    // next one typed into a running command would not run.
                     self.events.push(Event::TimedOut { index });
-                    self.advance(index + 1, now);
+                    self.input.push(INTERRUPT);
+                    self.state = State::Interrupting {
+                        index,
+                        deadline: now + PROMPT_SECONDS * MILLIS,
+                    };
                 }
+            }
+            State::Interrupting { index, deadline } if now >= deadline => {
+                // The shell never came back from the interrupt: stop, rather
+                // than type into a command that still runs.
+                self.fail(Failure::Timeout { index })
             }
             State::Rebooting { quiet, .. } if now >= quiet => self.fail(Failure::NoRestart),
             _ => {}

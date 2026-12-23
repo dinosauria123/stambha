@@ -407,21 +407,19 @@ texture_deref(const struct call *call, nir_def *level)
    return bind_texture(call, descriptor_type(call->texture), false, level);
 }
 
-/* The descriptor a read takes: a read-write texture's read is a texel fetch
- * through its sampled view, which any format reaches, while its write stays
- * the storage image. Haswell has no formatless storage read
- * (`shaderStorageImageReadWithoutFormat` is false), and an 8-bit storage
- * surface cannot be read through a typed one, so a storage read of a
+/* The sampled view a read-write texture's read takes where the callback
+ * supplies one: any format reaches it, while Haswell has no formatless
+ * storage read (`shaderStorageImageReadWithoutFormat` is false) and an 8-bit
+ * storage surface cannot be read through a typed one, so a storage read of a
  * CoreAnimation tile or attachment returns nothing. The binding contract
- * promises only the image of a read-write texture, so one is read where the
- * callback supplies no sampled view. */
+ * promises only the image of a read-write texture, so one without it reads
+ * the storage image. */
 static nir_deref_instr *
-read_texture_deref(const struct call *call, nir_def *level)
+read_sampled_deref(const struct call *call)
 {
    const struct shape *shape = call->shape;
-   nir_deref_instr *sampled = try_bind_texture(
+   return try_bind_texture(
       call, glsl_texture_type(shape->dim, shape->array, base_type(call->texture)), false, NULL);
-   return sampled ? sampled : texture_deref(call, level);
 }
 
 /* A cube texture's faces: a 2D array whose layer is face + 6 * cube. */
@@ -1467,17 +1465,45 @@ read_texel(struct call *call, nir_def **result)
        * dimension, and the face-layer index rides as the last component. */
       bool cube_faces = shape->dim == GLSL_SAMPLER_DIM_CUBE;
       if (!image_level(call, &level) || !access_operand(call, texture->access) ||
-          !finished(call) ||
-          !(deref = cube_faces ? faces_deref(call) : read_texture_deref(call, level)))
+          !finished(call))
          return false;
-      if (clamps) {
-         struct tex size = {.op = nir_texop_txs, .texture = deref, .faces = cube_faces, .lod = level};
-         position = edge_clamped(call, position, emit(call, &size));
+      nir_deref_instr *sampled = cube_faces ? faces_deref(call) : read_sampled_deref(call);
+      if (sampled) {
+         if (clamps) {
+            struct tex size = {.op = nir_texop_txs, .texture = sampled, .faces = cube_faces,
+                              .lod = level};
+            position = edge_clamped(call, position, emit(call, &size));
+         }
+         nir_def *coord = image_coord(call, position, face, layer, false);
+         struct tex t = {.op = sample ? nir_texop_txf_ms : nir_texop_txf,
+                         .texture = sampled, .coord = coord, .ms_index = sample,
+                         .faces = cube_faces, .lod = level};
+         value = emit(call, &t);
+      } else {
+         nir_deref_instr *deref = texture_deref(call, level);
+         if (!deref)
+            return false;
+         if (clamps) {
+            nir_def *size = nir_image_deref_size(b, shape->positions + (face || layer), 32,
+                                                 &deref->def, nir_imm_int(b, 0),
+                                                 .image_dim = shape->dim,
+                                                 .image_array = shape->array,
+                                                 .access = image_access(call, level));
+            position = edge_clamped(call, position, size);
+         }
+         nir_def *coord = image_coord(call, position, face, layer, false);
+         nir_def *index = sample ? sample : nir_undef(b, 1, 32);
+         nir_alu_type type = nir_get_nir_type_for_glsl_base_type(base_type(texture));
+         value = call->sparse ?
+            nir_image_deref_sparse_load(b, 5, 32, &deref->def, coord, index, nir_imm_int(b, 0),
+                                        .image_dim = shape->dim,
+                                        .image_array = shape->array,
+                                        .access = image_access(call, level),
+                                        .dest_type = type) :
+            nir_image_deref_load(b, 4, 32, &deref->def, coord, index, nir_imm_int(b, 0),
+                                 .image_dim = shape->dim, .image_array = shape->array,
+                                 .access = image_access(call, level), .dest_type = type);
       }
-      nir_def *coord = image_coord(call, position, face, layer, false);
-      struct tex t = {.op = sample ? nir_texop_txf_ms : nir_texop_txf, .texture = deref,
-                      .coord = coord, .ms_index = sample, .faces = cube_faces, .lod = level};
-      value = emit(call, &t);
    } else {
       nir_def *lod = NULL;
       if (shape->mipmapped && !(lod = uint_operand(call)))

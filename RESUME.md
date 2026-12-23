@@ -96,22 +96,23 @@ branches carry the changes; this only names them.
   JIT protection validity is tracked per page; exported RAM faults take the
   vma's own (write-back) protection; the software JIT resolves
   memset/memcpy/memmove; each submission's segments carry their own order,
-  so a held suffix's encode is not rejected as older; the native pitch
-  refusal is `Unsupported`, so the aligned-copy fallback runs; and Mesa
-  0146 wakes waiters on the post-reservation failure while 0150 checks
-  uniform load offsets, counts the else body, and refuses a lowering under
-  divergent control flow. Its 14 unverified notes were read, not acted on.
-  The boot check of these changes passes (x86_64-unknown-uefi, nvk,
-  amdgpu and intel); the GPU crate's tests pass (848 and the 3 known
-  `aligned_copies` failures).
+  so a held suffix's encode is not rejected as older, and an asynchronously
+  refused submission publishes no encode from its own order on; a
+  read-write texture's read keeps an image-load path where no sampled view
+  is bound; the native pitch refusal is `Unsupported`, so the aligned-copy
+  fallback runs; a timed-out optional repair step is interrupted and waits
+  for the shell's prompt; a presenting read takes only the bottom layer's
+  surface of a simple offer; and Mesa 0146 wakes waiters on the
+  post-reservation failure while 0150 checks uniform load offsets, counts
+  the else body, and refuses a lowering under divergent control flow.
+  LLVM's X86 pass registration skips a registry that already holds the
+  pass instead of registering it twice. Its 14 unverified notes were read,
+  not acted on. The boot check of these changes passes
+  (x86_64-unknown-uefi, nvk, amdgpu and intel); the GPU crate's tests pass
+  (848 and the 3 known `aligned_copies` failures).
 
 ## Open
 
-- The local review's remaining findings: an asynchronously refused
-  submission still publishes encodes of its whole flight (per-submission
-  attribution is needed), `bundle_repair` advances past a timed-out optional
-  command without ending it, a presenting read can stage an overlay surface
-  over the full frame, and LLVM's X86 pass registration has no once-guard.
 - `large_blocks`' fatal report can mix a reused allocation's byte count
   with a new site: a generation stamp around the record would fix it.
 - `boot_bundle`'s fixed-offset `gIOKitDebug` fallback is guarded by the
@@ -123,9 +124,6 @@ branches carry the changes; this only names them.
 - The staged read-back replaces rows that held overlays with the bottom
   layer alone, and a later fill composes over the old ones: the GPU base
   should be kept and the current overlays composed before publishing.
-- The host maps exported RAM write-back while the importer's fault maps it
-  write-combining: x86 leaves aliases of different memory types undefined,
-  so one policy must be chosen for both.
 - #9 is judged addressed: the Gen7 context workarounds are implemented by
   0246.
 - PR 3's drawer-ranking finding is unchanged: `GpuStack::draws()` tells that

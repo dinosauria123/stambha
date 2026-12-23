@@ -493,21 +493,51 @@ fn no_banner_and_a_silent_step_time_out() {
 }
 
 #[test]
-fn an_optional_step_that_outruns_its_deadline_is_skipped_and_the_repair_goes_on() {
+fn an_optional_step_that_outruns_its_deadline_is_interrupted_then_skipped() {
     let mut now = 0;
     let mut driver = Driver::new(steps(), now);
-    let mut console = Console::new();
+    let console = Console::new();
     start(&mut driver, &mut now);
+    // The first command is typed, then the console goes quiet.
+    while driver.next_byte().is_some() {}
+    driver.take_events();
     // The first diagnostic prints no status; its deadline passes.
     driver.tick(now + steps()[0].seconds * 1000 + 1);
     let events = driver.take_events();
     assert!(events.contains(&Event::TimedOut { index: 0 }), "{events:?}");
+    // Its command is ended with an interrupt, and the next step waits for
+    // the shell's prompt: typed into a running command, it would not run.
+    assert_eq!(driver.next_byte(), Some(super::INTERRUPT));
+    assert!(
+        !events.iter().any(|event| matches!(event, Event::Sent { .. })),
+        "{events:?}"
+    );
+    print(&mut driver, b"\r\n", now);
+    print(&mut driver, PROMPT_TEXT, now);
+    let events = driver.take_events();
     assert!(
         events.iter().any(|event| matches!(event, Event::Sent { index: 1, .. })),
         "{events:?}"
     );
     assert!(!events.iter().any(|event| matches!(event, Event::Failed(_))));
     let _ = console;
+}
+
+#[test]
+fn an_interrupt_the_shell_never_answers_stops_the_repair() {
+    let mut now = 0;
+    let mut driver = Driver::new(steps(), now);
+    start(&mut driver, &mut now);
+    driver.tick(now + steps()[0].seconds * 1000 + 1);
+    driver.take_events();
+    // No prompt comes back: the repair stops rather than type into a command
+    // that still runs.
+    driver.tick(now + steps()[0].seconds * 1000 + 1 + PROMPT_SECONDS * 1000);
+    assert!(driver.failed());
+    assert!(matches!(
+        driver.failure(),
+        Some(Failure::Timeout { index: 0 })
+    ));
 }
 
 #[test]
