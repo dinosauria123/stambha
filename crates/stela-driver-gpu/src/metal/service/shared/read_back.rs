@@ -256,11 +256,21 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         let Some(mut turn) = self.try_turn() else {
             return Refusal::Retry;
         };
+        // The turn can replace a lost device, which ends the generation: a
+        // read of the old one must not take the replacement's refusal.
+        let mut stale = false;
         let mut taken = None;
         (self.host.run)(self.host.stack, &mut || {
-            taken = turn.device().take_submit_failure(connection, serial);
+            stale = self.read_backs.generation.current() != epoch;
+            if !stale {
+                taken = turn.device().take_submit_failure(connection, serial);
+            }
         });
         drop(turn);
+        if stale {
+            // The next poll follows the replaced-device path.
+            return Refusal::Retry;
+        }
         match taken {
             Some(error) => Refusal::Refused(Fault::from(error)),
             None => Refusal::None,

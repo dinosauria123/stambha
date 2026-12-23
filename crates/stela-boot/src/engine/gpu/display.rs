@@ -69,6 +69,10 @@ pub(in crate::engine) struct GpuScanout {
     /// history lets that completed frame still stage instead of being
     /// dropped every time.
     recent_surfaces: Vec<u32>,
+    /// The bottom layer's surfaces of recent compositions, bounded like
+    /// [`Self::recent_surfaces`]: a read of one still holds the frame's base,
+    /// where an overlay's does not.
+    recent_bottoms: Vec<u32>,
     /// The last composition was one untransformed full-frame layer: only
     /// then may a read-back's rows replace the composed frame as-is.
     simple_offer: bool,
@@ -243,6 +247,16 @@ impl GpuScanout {
                 }
             }
         }
+        // The bottom layer's, which a presenting read may come from even
+        // after the offer rotated to the next buffer.
+        if let Some(&bottom) = self.surfaces.first()
+            && !self.recent_bottoms.contains(&bottom)
+        {
+            self.recent_bottoms.push(bottom);
+            if self.recent_bottoms.len() > 16 {
+                self.recent_bottoms.remove(0);
+            }
+        }
     }
 
     /// Whether the last composition was a single untransformed layer, so
@@ -251,10 +265,11 @@ impl GpuScanout {
         self.simple_offer
     }
 
-    /// The bottom layer's surface of the last composition, which a simple
-    /// offer's frame is.
-    pub(in crate::engine) fn bottom_surface(&self) -> Option<u32> {
-        self.surfaces.first().copied()
+    /// Whether `surface` was the bottom layer of a recent composition: a
+    /// presenting read of it still holds the frame's base, where an
+    /// overlay's does not.
+    pub(in crate::engine) fn bottom_offered(&self, surface: u32) -> bool {
+        self.recent_bottoms.contains(&surface)
     }
 
     /// Whether the simple offer's layer was premultiplied: a color-only
@@ -552,6 +567,7 @@ pub(in crate::engine) fn compose_framebuffer(
         if let Some(gpu) = state.as_mut() {
             gpu.surfaces.clear();
             gpu.recent_surfaces.clear();
+            gpu.recent_bottoms.clear();
             gpu.simple_offer = false;
             gpu.simple_premultiplied = false;
             let key = (
@@ -600,6 +616,7 @@ pub(in crate::engine) fn compose_framebuffer(
             next_surface: 0,
             next_textures: Vec::new(),
             recent_surfaces: Vec::new(),
+            recent_bottoms: Vec::new(),
             simple_offer: false,
             simple_premultiplied: false,
             offer_counter: 0,

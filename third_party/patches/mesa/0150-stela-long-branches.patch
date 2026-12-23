@@ -15,14 +15,14 @@ argument it was missing.
 
 ---
  src/intel/compiler/elk/elk_fs.h             |   5 +
- src/intel/compiler/elk/elk_fs_generator.cpp |  85 ++++++++++++++---
- src/intel/compiler/elk/elk_fs_nir.cpp       | 139 +++++++++++++++++++++++++++-
+ src/intel/compiler/elk/elk_fs_generator.cpp |  85 +++++++++++++---
+ src/intel/compiler/elk/elk_fs_nir.cpp       | 153 +++++++++++++++++++++++++++-
  src/intel/compiler/elk/elk_ir.h             |   1 +
  src/intel/compiler/elk/elk_nir.c            |  15 ++-
  src/intel/vulkan_hasvk/anv_batch_chain.c    |   2 +-
  src/intel/vulkan_hasvk/anv_pipeline.c       |  10 ++
- src/intel/vulkan_hasvk/genX_cmd_buffer.c    |  85 +++++++++++++++++
- 8 files changed, 323 insertions(+), 19 deletions(-)
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c    |  85 ++++++++++++++++
+ 8 files changed, 337 insertions(+), 19 deletions(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.h b/src/intel/compiler/elk/elk_fs.h
 index 3f6675ac..204a6923 100644
@@ -160,7 +160,7 @@ index 289ac70a..16ae7dd0 100644
  
     bool dump_shader_bin = elk_should_dump_shader_bin();
 diff --git a/src/intel/compiler/elk/elk_fs_nir.cpp b/src/intel/compiler/elk/elk_fs_nir.cpp
-index 989f7763..4b3c7bd6 100644
+index 989f7763..cc7e178a 100644
 --- a/src/intel/compiler/elk/elk_fs_nir.cpp
 +++ b/src/intel/compiler/elk/elk_fs_nir.cpp
 @@ -13,6 +13,7 @@
@@ -171,17 +171,26 @@ index 989f7763..4b3c7bd6 100644
  
  #include <vector>
  
-@@ -365,6 +366,130 @@ fs_nir_emit_cf_list(nir_to_elk_state &ntb, exec_list *list)
+@@ -365,6 +366,144 @@ fs_nir_emit_cf_list(nir_to_elk_state &ntb, exec_list *list)
     }
  }
  
++/* Steps the uniformity walk may take before it answers false: a shared SSA
++ * definition reached on many paths would otherwise be visited exponentially
++ * often. Exhaustion errs toward "not uniform", which keeps the structured
++ * branch. */
++struct stela_uniform_walk {
++   unsigned budget;
++};
++
 +static bool
-+stela_nir_def_uniform(nir_def *def, unsigned depth)
++stela_nir_def_uniform(nir_def *def, unsigned depth, struct stela_uniform_walk *walk)
 +{
 +   if (!def)
 +      return true;
-+   if (depth > 32)
++   if (depth > 32 || walk->budget == 0)
 +      return false;
++   walk->budget--;
 +   nir_instr *instr = nir_def_instr(def);
 +   switch (instr->type) {
 +   case nir_instr_type_load_const:
@@ -191,21 +200,21 @@ index 989f7763..4b3c7bd6 100644
 +      nir_alu_instr *alu = nir_instr_as_alu(instr);
 +      unsigned n = nir_op_infos[alu->op].num_inputs;
 +      for (unsigned i = 0; i < n; i++)
-+         if (!stela_nir_def_uniform(alu->src[i].src.ssa, depth + 1))
++         if (!stela_nir_def_uniform(alu->src[i].src.ssa, depth + 1, walk))
 +            return false;
 +      return true;
 +   }
 +   case nir_instr_type_intrinsic: {
 +      nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
 +      if (in->intrinsic == nir_intrinsic_load_uniform)
-+         return stela_nir_def_uniform(in->src[0].ssa, depth + 1);
++         return stela_nir_def_uniform(in->src[0].ssa, depth + 1, walk);
 +      if (in->intrinsic == nir_intrinsic_load_ssbo ||
 +          in->intrinsic == nir_intrinsic_load_ubo ||
 +          in->intrinsic == nir_intrinsic_load_global ||
 +          in->intrinsic == nir_intrinsic_load_global_constant) {
 +         unsigned n = nir_intrinsic_infos[in->intrinsic].num_srcs;
 +         for (unsigned i = 0; i < n; i++)
-+            if (!stela_nir_def_uniform(in->src[i].ssa, depth + 1))
++            if (!stela_nir_def_uniform(in->src[i].ssa, depth + 1, walk))
 +               return false;
 +         return true;
 +      }
@@ -255,10 +264,13 @@ index 989f7763..4b3c7bd6 100644
 +{
 +   for (nir_cf_node *parent = node->parent; parent; parent = parent->parent) {
 +      switch (parent->type) {
-+      case nir_cf_node_if:
-+         if (!stela_nir_def_uniform(nir_cf_node_as_if(parent)->condition.ssa, 0))
++      case nir_cf_node_if: {
++         struct stela_uniform_walk walk = { .budget = 1u << 14 };
++         if (!stela_nir_def_uniform(nir_cf_node_as_if(parent)->condition.ssa, 0,
++                                    &walk))
 +            return false;
 +         break;
++      }
 +      case nir_cf_node_loop:
 +         return false;
 +      default:
@@ -277,12 +289,14 @@ index 989f7763..4b3c7bd6 100644
 +      return false;
 +   unsigned size = stela_nir_cf_list_size(&if_stmt->then_list);
 +   unsigned esize = stela_nir_cf_list_size(&if_stmt->else_list);
-+   bool uniform = stela_nir_def_uniform(if_stmt->condition.ssa, 0);
++   struct stela_uniform_walk walk = { .budget = 1u << 14 };
++   bool uniform = stela_nir_def_uniform(if_stmt->condition.ssa, 0, &walk);
 +   if (size > 4096)
 +      fprintf(stderr, "STELA fsif size=%u esize=%u uniform=%d ver=%d\n",
 +              size, esize, uniform ? 1 : 0, ntb.devinfo->ver);
-+   /* The IF spans both bodies: a large else overflows like a large then. */
-+   if (size.saturating_add(esize) <= 8192)
++   /* The IF spans both bodies: a large else overflows like a large then.
++    * Compared without an overflow: size + esize > 8192. */
++   if (size <= 8192 && esize <= 8192 - size)
 +      return false;
 +   /* The JMPI lowering is a uniform branch: a condition varying per lane
 +    * keeps the structured IF/ELSE/ENDIF, which runs each lane's own. */
@@ -302,7 +316,7 @@ index 989f7763..4b3c7bd6 100644
  static void
  fs_nir_emit_if(nir_to_elk_state &ntb, nir_if *if_stmt)
  {
-@@ -403,16 +528,24 @@ fs_nir_emit_if(nir_to_elk_state &ntb, nir_if *if_stmt)
+@@ -403,16 +542,24 @@ fs_nir_emit_if(nir_to_elk_state &ntb, nir_if *if_stmt)
                             retype(cond_reg, ELK_REGISTER_TYPE_D));
     inst->conditional_mod = ELK_CONDITIONAL_NZ;
  

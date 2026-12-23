@@ -1458,6 +1458,9 @@ read_texel(struct call *call, nir_def **result)
       return false;
    nir_builder *b = call->b;
    nir_def *value;
+   /* Whether the read went through the storage image, whose texel is
+    * encoded where a sampled view decodes in hardware. */
+   bool storage_fallback = false;
    if (image) {
       nir_def *level;
       /* A cube (array) read-write read fetches through the 2D-array face
@@ -1467,7 +1470,12 @@ read_texel(struct call *call, nir_def **result)
       if (!image_level(call, &level) || !access_operand(call, texture->access) ||
           !finished(call))
          return false;
-      nir_deref_instr *sampled = cube_faces ? faces_deref(call) : read_sampled_deref(call);
+      nir_deref_instr *sampled = cube_faces
+         ? try_bind_texture(call,
+                            glsl_texture_type(GLSL_SAMPLER_DIM_2D, true,
+                                              base_type(call->texture)),
+                            true, NULL)
+         : read_sampled_deref(call);
       if (sampled) {
          if (clamps) {
             struct tex size = {.op = nir_texop_txs, .texture = sampled, .faces = cube_faces,
@@ -1483,6 +1491,7 @@ read_texel(struct call *call, nir_def **result)
          nir_deref_instr *deref = texture_deref(call, level);
          if (!deref)
             return false;
+         storage_fallback = true;
          if (clamps) {
             nir_def *size = nir_image_deref_size(b, shape->positions + (face || layer), 32,
                                                  &deref->def, nir_imm_int(b, 0),
@@ -1551,7 +1560,10 @@ read_texel(struct call *call, nir_def **result)
    }
    value = resident(call, value);
    /* A sampled view decodes its sRGB format in hardware; the storage
-    * write path still encodes its linear view by hand. */
+    * fallback reads the encoded texel, which is decoded by hand, as the
+    * storage write path still encodes its linear view. */
+   if (storage_fallback)
+      value = srgb_storage(call, value, false);
    value = extended_read(call, value);
    *result = texel(call, value, false);
    return true;

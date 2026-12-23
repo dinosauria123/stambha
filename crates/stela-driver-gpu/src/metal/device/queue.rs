@@ -183,6 +183,10 @@ struct InFlight {
     /// completed when it does, for the same reason: the display reads only
     /// generations the GPU finished writing.
     stored: Vec<(u32, u64)>,
+    /// Segments submitted ahead of the recording's own: the separate
+    /// CPU-copy upload submission a held first segment makes. Recording
+    /// segment indexes start after them, in `orders` as in `segments`.
+    synthetic: u64,
 }
 
 /// Where a committed command buffer's completion shows.
@@ -1275,6 +1279,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             refused_order: None,
             encoded,
             stored,
+            synthetic: u64::from(leading.is_some()),
         });
         if held.as_mut_slice().iter().any(|held| {
             held.segments
@@ -2797,20 +2802,24 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             self.queue.chunks.give(flight.chunks, self.submitted);
             // Its encodes are the display's writers only now that the
             // submission completed: held flights publish nothing. A refused
-            // flight's suffix never ran, but the segments submitted before it
-            // did: their encodes publish, and none of the refused submission's
-            // or later ones. Ordering is the per-submission order assigned as
-            // work reached the device.
+            // flight's suffix never ran, but the recording segments submitted
+            // before it did: their encodes publish, and none of the refused
+            // submission's or later ones. The uploads' synthetic segments
+            // come first and encode nothing, so recording segment `s` is
+            // submitted segment `synthetic + s`.
             let refused_from = flight.refused_order.unwrap_or(u64::MAX);
             let ran: Vec<(u32, u32, u64)> = flight
                 .encoded
                 .iter()
-                .filter(|&&(_, _, segment)| (segment as u64) < flight.segments)
+                .filter(|&&(_, _, segment)| {
+                    (segment as u64) + flight.synthetic < flight.segments
+                })
                 .map(|&(surface, texture, segment)| {
+                    let submitted = segment + flight.synthetic as usize;
                     (
                         surface,
                         texture,
-                        flight.orders.get(segment).copied().unwrap_or(u64::MAX),
+                        flight.orders.get(submitted).copied().unwrap_or(u64::MAX),
                     )
                 })
                 .filter(|&(_, _, order)| order < refused_from)
