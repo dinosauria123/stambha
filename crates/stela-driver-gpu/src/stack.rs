@@ -512,6 +512,7 @@ pub static SOFTWARE: GpuStack = GpuStack {
         registers: |_| 0,
         aperture: None,
         takeover: |_| crate::cold::Takeover::Claim,
+        keeps_picture: |_| false,
         dma_bits: |_| 32,
         integrated: |_| true,
         probed_integrated: None,

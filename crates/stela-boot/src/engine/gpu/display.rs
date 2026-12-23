@@ -1459,9 +1459,19 @@ fn undo_relight_power_on(generation: u64) {
         output::arguments(format_args!(
             "GPU panel backlight: power off refused ({error})\n"
         ));
+        // A withdrawn or timed-out call did not run: the panel may still be
+        // lit, so keep the obligation for the pump to retry.
+        if relight_temporary(error) {
+            RELIGHT_UNDO.store(true, Ordering::Release);
+            if let Some(gpu) = super::installed() {
+                use stela_drivers::platform::work::service::Idle;
+                let _ = gpu.events.notify();
+            }
+        }
     } else {
         // The panel is off: any earlier canceled power-on is undone too.
         RELIGHT_UNDO.store(false, Ordering::Release);
+        UNDO_RETRY_AT.store(0, Ordering::Release);
     }
 }
 
@@ -1523,6 +1533,15 @@ static RELIGHT_REQUEST: AtomicU64 = AtomicU64::new(0);
 /// identity whose failed attempt set it.
 static RELIGHT_RETRY_AT: AtomicU64 = AtomicU64::new(0);
 static RELIGHT_RETRY_REQUEST: AtomicU64 = AtomicU64::new(0);
+
+/// The earliest tick the compensation for a canceled relight may be tried
+/// again, after a temporary power-off failure kept its obligation.
+static UNDO_RETRY_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the compensation waits for its retry deadline.
+fn undo_delayed() -> bool {
+    host::rdtsc() < UNDO_RETRY_AT.load(Ordering::Acquire)
+}
 
 /// The tick before which the current request waits, if a temporary failure
 /// of that request set a retry delay. A stale deadline of an earlier
@@ -1624,13 +1643,28 @@ pub(crate) fn apply_relight() {
             // Only an off request asks for that: a wake that failed while
             // the guest still wants the panel lit leaves it on and keeps the
             // obligation for the next display-off.
-            if !DISPLAY_ON.load(Ordering::Acquire)
-                && RELIGHT_UNDO.swap(false, Ordering::AcqRel)
-                && let Err(error) = client::backlight_power(false)
-            {
-                output::arguments(format_args!(
-                    "GPU panel backlight: compensation power off refused ({error})\n"
-                ));
+            if !DISPLAY_ON.load(Ordering::Acquire) && RELIGHT_UNDO.load(Ordering::Acquire) {
+                match client::backlight_power(false) {
+                    Ok(()) => {
+                        RELIGHT_UNDO.store(false, Ordering::Release);
+                        UNDO_RETRY_AT.store(0, Ordering::Release);
+                    }
+                    Err(error) => {
+                        output::arguments(format_args!(
+                            "GPU panel backlight: compensation power off refused ({error})\n"
+                        ));
+                        // The obligation stays until the call succeeds;
+                        // a temporary failure waits before it is retried,
+                        // a permanent one drops it.
+                        if relight_temporary(error) {
+                            let delay = output::counter_hz() / 4;
+                            let at = host::rdtsc().saturating_add(delay);
+                            UNDO_RETRY_AT.store(at, Ordering::Release);
+                        } else {
+                            RELIGHT_UNDO.store(false, Ordering::Release);
+                        }
+                    }
+                }
             }
             return;
         }
@@ -1657,9 +1691,12 @@ pub(crate) fn apply_relight() {
 /// compensation for a canceled relight ([`RELIGHT_UNDO`]) keeps it ready too.
 pub(crate) fn relight_pending() -> bool {
     let pending = RELIGHT.load(Ordering::Acquire) & RELIGHT_PENDING != 0;
-    // An obligation is work only while the display is off; with the panel
-    // wanted on it is retired by the next successful wake.
-    let undo = RELIGHT_UNDO.load(Ordering::Acquire) && !DISPLAY_ON.load(Ordering::Acquire);
+    // An obligation is work only while the display is off, and not while
+    // its retry waits; with the panel wanted on it is retired by the next
+    // successful wake.
+    let undo = RELIGHT_UNDO.load(Ordering::Acquire)
+        && !DISPLAY_ON.load(Ordering::Acquire)
+        && !undo_delayed();
     (pending || undo) && relight_delay().is_none()
 }
 

@@ -74,7 +74,8 @@ fn note_resolution(
 }
 
 /// The main layer's resolution since the last call, or the empty string.
-pub fn take_resolution_line() -> alloc::string::String {
+/// The layer's first pixel words are guest pixels: `trace` asks for them.
+pub fn take_resolution_line(trace: bool) -> alloc::string::String {
     if RES_VALID.swap(0, Ordering::Relaxed) == 0 {
         return alloc::string::String::new();
     }
@@ -84,17 +85,25 @@ pub fn take_resolution_line() -> alloc::string::String {
     } else {
         alloc::format!("{physical:#x}")
     };
-    let words = RES_WORDS.each_ref().map(|word| word.load(Ordering::Relaxed));
+    let words = if trace {
+        let words = RES_WORDS
+            .each_ref()
+            .map(|word| word.load(Ordering::Relaxed));
+        alloc::format!(
+            " words=[{:#010x},{:#010x},{:#010x},{:#010x}]",
+            words[0],
+            words[1],
+            words[2],
+            words[3]
+        )
+    } else {
+        alloc::string::String::new()
+    };
     alloc::format!(
-        "surface={} iova={:#x} physical={physical} reached={} \
-         words=[{:#010x},{:#010x},{:#010x},{:#010x}] size={}x{} stride={} nonzero={}/{}",
+        "surface={} iova={:#x} physical={physical} reached={}{words} size={}x{} stride={} nonzero={}/{}",
         RES_SURFACE.load(Ordering::Relaxed),
         RES_IOVA.load(Ordering::Relaxed),
         RES_REACHED.load(Ordering::Relaxed) != 0,
-        words[0],
-        words[1],
-        words[2],
-        words[3],
         RES_WIDTH.load(Ordering::Relaxed),
         RES_HEIGHT.load(Ordering::Relaxed),
         RES_STRIDE.load(Ordering::Relaxed),

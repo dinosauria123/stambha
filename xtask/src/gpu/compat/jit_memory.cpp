@@ -46,7 +46,16 @@ sys::MemoryBlock sys::Memory::allocateMappedMemory(size_t NumBytes,
 	if (EC)
 		return MemoryBlock();
 	size_t page = static_cast<size_t>(getpagesize());
-	return sys::MemoryBlock(address, (NumBytes + page - 1) / page * page);
+	sys::MemoryBlock block(address, (NumBytes + page - 1) / page * page);
+	// The code window reserves executable, writable pages: apply what the
+	// caller asked for (a read-only or writable data section, for one)
+	// before handing the block out.
+	EC = protectMappedMemory(block, Flags);
+	if (EC) {
+		releaseMappedMemory(block);
+		return MemoryBlock();
+	}
+	return block;
 }
 
 std::error_code sys::Memory::releaseMappedMemory(MemoryBlock &Block)

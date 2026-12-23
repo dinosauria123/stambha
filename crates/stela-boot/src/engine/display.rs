@@ -1234,11 +1234,17 @@ impl Scanout for GopScanout {
                                 Some(stats)
                             });
                             scanned.flatten().map(|stats| {
+                                // Exact samples name guest pixels: only
+                                // when the display trace asks for them.
+                                let first = match trace {
+                                    true => alloc::format!(" first={:?}", stats.first),
+                                    false => alloc::string::String::new(),
+                                };
                                 crate::output::arguments(format_args!(
                                     "SCANOUT READ n={n} serial={serial} surface={surface} texture={texture} \
                                      present={present} completed={completed} rows={rows} bpr={bpr} \
                                      sampled={} rawrgb={} raw_ch={:?} alpha_pos={} dec_rgb={} dec_a0={} \
-                                     max={:.4?} first={:?}\n",
+                                     max={:.4?}{first}\n",
                                     stats.sampled,
                                     stats.rgb_nz,
                                     stats.ch_nz,
@@ -1246,7 +1252,6 @@ impl Scanout for GopScanout {
                                     stats.decoded_rgb_nz,
                                     stats.decoded_a_zero,
                                     stats.max,
-                                    stats.first,
                                 ));
                                 if stats.grid_n.iter().flatten().any(|&n| n != 0) {
                                     for row in 0..18 {

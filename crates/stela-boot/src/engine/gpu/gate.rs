@@ -1070,7 +1070,7 @@ pub(in crate::engine) fn report_calls(tsc_hz: u64) {
     }
     // Stela: where the CPU composes the main display layer and what its first
     // word held, against the address the GPU encoded into.
-    let resolution = stela_soc::dcp::compose::take_resolution_line();
+    let resolution = stela_soc::dcp::compose::take_resolution_line(TRACE_ENABLED);
     if !resolution.is_empty() {
         output::arguments(format_args!("GPU DCP SURFACE {resolution}\n"));
     }

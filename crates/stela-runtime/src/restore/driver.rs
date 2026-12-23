@@ -165,20 +165,25 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
         }
         // A guest that does not come back after the restore's USB reset must
         // not leave the restore pending forever: after the restart, bound the
-        // wait with the host's wall clock (or, without one, a poll count).
+        // wait with the host's wall clock, or, without one, a poll count.
         if let Some(deadline) = self.reconnect_deadline {
             let expired = match self.answers.clock.as_mut() {
                 Some(clock) => clock() >= deadline,
-                None => false,
+                // The poll count bounds the wait only where no clock is.
+                None => {
+                    let polls = self.reconnect_polls;
+                    self.reconnect_polls = polls.saturating_add(1);
+                    polls >= RECONNECT_POLLS
+                }
             };
-            if expired || self.reconnect_polls >= RECONNECT_POLLS {
-                let error =
-                    Error::Transport("the guest did not reconnect after the restore's USB reset".into());
+            if expired {
+                let error = Error::Transport(
+                    "the guest did not reconnect after the restore's USB reset".into(),
+                );
                 self.failure = Some(error.clone());
                 self.reconnect_deadline = None;
                 return Poll::Ready(Err(error));
             }
-            self.reconnect_polls = self.reconnect_polls.saturating_add(1);
         }
         let result = self.step(ports, read_ahead_only);
         // A handle alone is only a connecting stream: keep the reconnect
@@ -206,11 +211,16 @@ impl<R: ReadAt, H: Copy + Eq> Driver<R, H> {
                     return Poll::Ready(Ok(()));
                 }
                 self.retries += 1;
-                self.reconnect_deadline = Some(match self.answers.clock.as_mut() {
-                    Some(clock) => clock().saturating_add(RECONNECT_SECONDS),
-                    None => u64::MAX,
-                });
-                self.reconnect_polls = 0;
+                // The first stale stream starts a reconnect's budget;
+                // another while it is still open keeps it, so repeated
+                // detaches cannot extend it.
+                if self.reconnect_deadline.is_none() {
+                    self.reconnect_deadline = Some(match self.answers.clock.as_mut() {
+                        Some(clock) => clock().saturating_add(RECONNECT_SECONDS),
+                        None => u64::MAX,
+                    });
+                    self.reconnect_polls = 0;
+                }
                 self.control = None;
                 self.jobs.clear();
                 self.received = None;

@@ -31,6 +31,10 @@ struct Allocation {
     /// The window leaf installed for each page, so a protection request that
     /// matches it changes nothing.
     leaves: alloc::vec::Vec<u64>,
+    /// Whether `leaves` are the installed ones: a failed replacement may have
+    /// cleared the range first, and then no request may match and return
+    /// early as if it were mapped.
+    valid: bool,
     /// Keeps the backing pages pinned until the allocation is released.
     _held: PinnedPages,
 }
@@ -172,6 +176,7 @@ fn allocate(size: usize) -> Result<u64, c_int> {
                 Allocation {
                     pages: count,
                     leaves,
+                    valid: true,
                     _held: held,
                 },
             )
@@ -279,10 +284,10 @@ extern "C" fn stela_libc_code_protect(
                 let last = ((end - 1 - base) / PAGE as u64) as usize;
                 let pages = allocation._held.physical_pages().to_vec();
                 let current = allocation.leaves[first..=last].to_vec();
-                Some((base, first, last, pages, current))
+                Some((base, first, last, pages, current, allocation.valid))
             })
     });
-    let Some((base, first, last, pages, current)) = found else {
+    let Some((base, first, last, pages, current, valid)) = found else {
         return -EINVAL;
     };
     let executable = executable != 0;
@@ -303,8 +308,9 @@ extern "C" fn stela_libc_code_protect(
         .collect();
     // An allocation starts executable and writable; a later request that
     // matches the installed leaves changes nothing, and one that widens or
-    // narrows them replaces them.
-    if leaves == current {
+    // narrows them replaces them. Leaves a failed replacement left behind
+    // are not installed ones: they may match nothing.
+    if valid && leaves == current {
         return 0;
     }
     let Some(gpu) = installed() else {
@@ -334,6 +340,7 @@ extern "C" fn stela_libc_code_protect(
             with(|table| {
                 if let Some(allocation) = table.allocations.get_mut(&base) {
                     allocation.leaves[first..=last].copy_from_slice(&leaves);
+                    allocation.valid = true;
                 }
             });
             output::arguments(format_args!(
@@ -341,6 +348,16 @@ extern "C" fn stela_libc_code_protect(
             ));
             0
         }
-        Err(error) => -error,
+        Err(error) => {
+            // The window may have cleared the range before it failed: the
+            // cached leaves are no longer installed, so a later request must
+            // not match them and answer success for unmapped pages.
+            with(|table| {
+                if let Some(allocation) = table.allocations.get_mut(&base) {
+                    allocation.valid = false;
+                }
+            });
+            -error
+        }
     }
 }

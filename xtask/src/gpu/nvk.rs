@@ -1451,6 +1451,12 @@ pub fn build(jobs: u16) -> Result<()> {
     // script watches it, so an identical rewrite would rebuild every Linux C
     // unit of the image; leave the old list until the names really change.
     let linked = directory.join(LINKED);
+    // A failed rebuild leaves this marker: image-test must not consume the
+    // old response files against sources that no longer match them. It is
+    // removed only after both archives and their response files publish, and
+    // goes in before the first step that rebuilds anything.
+    let incomplete = directory.join("incomplete");
+    fs::write(&incomplete, b"")?;
     super::llvm::build(&toolchain, jobs, false)?;
     let sysroot = Sysroot::build(&toolchain, &directory, jobs)?;
     let choice = Choice::new(
@@ -1472,11 +1478,6 @@ pub fn build(jobs: u16) -> Result<()> {
     common.push(format!("-I{}", gpu().join("compat/mesa").display()));
     let ninja = tool("ninja", GENERATORS)?;
     let cxx = super::llvm::cxx_flags(&common);
-    // A failed rebuild leaves this marker: image-test must not consume the
-    // old response files against sources that no longer match them. It is
-    // removed only after both archives and their response files publish.
-    let incomplete = directory.join("incomplete");
-    fs::write(&incomplete, b"")?;
     let units = units(&build, &objects, &ninja, &path, &common, &cxx, &choice)?;
     compile(&toolchain.clang, &build, &units, jobs)?;
 
