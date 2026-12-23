@@ -66,7 +66,10 @@ branches carry the changes; this only names them.
 - The sixth review: a maintenance look at a pending pipeline is no longer
   counted as a skipped draw (`850745eda`); the read-write texture fetch it
   flagged is already never CSE-merged (Mesa patch 0129 skips txf/txf_ms and
-  drops the set at barriers).
+  drops the set at barriers), and a stage table is addressed through
+  hasvk's softpin buffer addresses (0133 exposes `bufferDeviceAddress` with
+  softpin), so the `BUFFER_ADDRESSES` substitute only covers the
+  requirement check.
 
 ## Open
 
@@ -74,10 +77,6 @@ branches carry the changes; this only names them.
   publication, so a prefix encode that ran does not become the surface's
   writer. Publishing it needs the encode attributed to its submitted
   segment.
-- Haswell opens with `BUFFER_ADDRESSES` declared, but a stage table still
-  needs a buffer device address, so draws and dispatches that read one are
-  refused cleanly. Addressing stage tables without device addresses is the
-  remaining bring-up work, and may be why the UI draws so little.
 
 - #9 is judged addressed: the Gen7 context workarounds are implemented by
   0246.
