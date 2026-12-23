@@ -33,7 +33,7 @@ mod zero;
 use super::{
     binding::{HEAP_SET, HeapLayout, NULL_DESCRIPTOR, PushConstants},
     command_buffer::Segment,
-    error::{Error, Result, ensure},
+    error::{Error, Result, ensure, require},
     fault_dump::{self, ShaderImage},
     vulkan::{
         DriverId, SampleCounts,

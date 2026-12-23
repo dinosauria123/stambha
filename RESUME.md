@@ -101,9 +101,9 @@ branches carry the changes; this only names them.
   0146 wakes waiters on the post-reservation failure while 0150 checks
   uniform load offsets, counts the else body, and refuses a lowering under
   divergent control flow. Its 14 unverified notes were read, not acted on.
-  The boot check of these changes was still running when the session
-  paused; the GPU crate's tests pass (848 and the 3 known `aligned_copies`
-  failures).
+  The boot check of these changes passes (x86_64-unknown-uefi, nvk,
+  amdgpu and intel); the GPU crate's tests pass (848 and the 3 known
+  `aligned_copies` failures).
 
 ## Open
 
