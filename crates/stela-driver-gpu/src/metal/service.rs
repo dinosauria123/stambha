@@ -886,6 +886,9 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         self.signaled = 0;
         self.loss_described = false;
         self.pins_reported = false;
+        // A replacement device starts a new loss count: its first loss
+        // raises the platform event again.
+        self.loss_announced.store(false, Ordering::Release);
         self.failed_reopens = 0;
         self.reopen_error = None;
         self.waiting_from = None;

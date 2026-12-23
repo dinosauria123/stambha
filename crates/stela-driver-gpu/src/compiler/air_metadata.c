@@ -54,6 +54,8 @@ static bool argument_inconclusive;
 struct argument_walk {
    LLVMValueRef value[64];
    unsigned depth[64];
+   /* Whether a use by a callee's return counts: the call's result is used. */
+   bool returned[64];
    /* Zero: not seen, one: being walked (a cycle, taken as read),
     * two: unused, three: read. */
    unsigned state[64];
@@ -66,10 +68,12 @@ struct argument_walk {
 };
 
 static unsigned
-argument_memo(struct argument_walk *walk, LLVMValueRef value, unsigned depth)
+argument_memo(struct argument_walk *walk, LLVMValueRef value, unsigned depth,
+              bool returned)
 {
    for (unsigned i = 0; i < walk->count; i++) {
-      if (walk->value[i] == value && walk->depth[i] == depth)
+      if (walk->value[i] == value && walk->depth[i] == depth &&
+          walk->returned[i] == returned)
          return walk->state[i];
    }
    return 0;
@@ -77,10 +81,11 @@ argument_memo(struct argument_walk *walk, LLVMValueRef value, unsigned depth)
 
 static void
 argument_remember(struct argument_walk *walk, LLVMValueRef value, unsigned depth,
-                  unsigned state)
+                  bool returned, unsigned state)
 {
    for (unsigned i = 0; i < walk->count; i++) {
-      if (walk->value[i] == value && walk->depth[i] == depth) {
+      if (walk->value[i] == value && walk->depth[i] == depth &&
+          walk->returned[i] == returned) {
          walk->state[i] = state;
          return;
       }
@@ -88,6 +93,7 @@ argument_remember(struct argument_walk *walk, LLVMValueRef value, unsigned depth
    if (walk->count < sizeof(walk->value) / sizeof(walk->value[0])) {
       walk->value[walk->count] = value;
       walk->depth[walk->count] = depth;
+      walk->returned[walk->count] = returned;
       walk->state[walk->count] = state;
       walk->count++;
    }
@@ -98,14 +104,15 @@ argument_remember(struct argument_walk *walk, LLVMValueRef value, unsigned depth
  * call may read it: those count as uses. Each call is scanned once per
  * parameter, and a parameter's answer is reused at the same depth. */
 static bool
-argument_read(LLVMValueRef param, unsigned depth, struct argument_walk *walk)
+argument_read(LLVMValueRef param, unsigned depth, bool returned,
+              struct argument_walk *walk)
 {
    if (walk->budget == 0) {
       argument_inconclusive = true;
       return true;
    }
    walk->budget--;
-   switch (argument_memo(walk, param, depth)) {
+   switch (argument_memo(walk, param, depth, returned)) {
    case 1:
    case 3:
       return true;
@@ -114,15 +121,20 @@ argument_read(LLVMValueRef param, unsigned depth, struct argument_walk *walk)
    default:
       break;
    }
-   argument_remember(walk, param, depth, 1);
+   argument_remember(walk, param, depth, returned, 1);
    LLVMValueRef last = NULL;
    for (LLVMUseRef use = LLVMGetFirstUse(param); use; use = LLVMGetNextUse(use)) {
       LLVMValueRef user = LLVMGetUser(use);
       if (!user || LLVMGetValueKind(user) != LLVMInstructionValueKind)
          goto found;
       LLVMOpcode opcode = LLVMGetInstructionOpcode(user);
-      if (opcode != LLVMCall && opcode != LLVMInvoke)
+      if (opcode != LLVMCall && opcode != LLVMInvoke) {
+         /* A callee's return is a read only when the call's result is:
+          * inlined, an unused call disappears. */
+         if (opcode == LLVMRet && !returned)
+            continue;
          goto found;
+      }
       /* A call passing the parameter more than once is one use site: its
        * operands are scanned once. */
       if (user == last)
@@ -137,20 +149,23 @@ argument_read(LLVMValueRef param, unsigned depth, struct argument_walk *walk)
          goto found;
       }
       unsigned count = LLVMGetNumArgOperands(user);
+      /* What the callee returns reaches a caller only if the call's result
+       * is used somewhere. */
+      bool result_used = LLVMGetFirstUse(user) != NULL;
       for (unsigned i = 0; i < count; i++) {
          if (LLVMGetOperand(user, i) != param)
             continue;
          if (i >= LLVMCountParams(callee))
             goto found;
          LLVMValueRef target = LLVMGetParam(callee, i);
-         if (!target || argument_read(target, depth + 1, walk))
+         if (!target || argument_read(target, depth + 1, result_used, walk))
             goto found;
       }
    }
-   argument_remember(walk, param, depth, 2);
+   argument_remember(walk, param, depth, returned, 2);
    return false;
 found:
-   argument_remember(walk, param, depth, 3);
+   argument_remember(walk, param, depth, returned, 3);
    return true;
 }
 
@@ -164,7 +179,9 @@ argument_used(LLVMValueRef param)
    argument_inconclusive = false;
    struct argument_walk walk = {0};
    walk.budget = 1u << 14;
-   return argument_read(param, 0, &walk);
+   /* The entry's return is the shader's output: a parameter it returns is
+    * read. */
+   return argument_read(param, 0, true, &walk);
 }
 
 /* Whether a module flag's name is in AIR's namespace. */
