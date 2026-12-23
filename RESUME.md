@@ -73,8 +73,23 @@ branches carry the changes; this only names them.
 - A refused suffix no longer suppresses the submitted prefix's completed
   encodes (`4b25330ad`): each encode names its segment, merged segments keep
   the mapping, and publication takes those below the segments submitted.
+- PR 4's review (`461edf08f`): pixel samples and DCP words print only under
+  their traces, a failed JIT protection replacement invalidates its cached
+  leaves, a canceled relight keeps its power-off obligation until it
+  succeeds, a console line after a gap is marked as not continuing it, the
+  software stack names keeps_picture, the restore waits on the clock alone
+  where it has one and keeps its budget across detaches, the JIT applies
+  the requested permissions, NVK writes its incomplete marker first, and
+  the software import reads the outside's address flag.
 
 ## Open
+
+- The staged read-back replaces rows that held overlays with the bottom
+  layer alone, and a later fill composes over the old ones: the GPU base
+  should be kept and the current overlays composed before publishing.
+- The host maps exported RAM write-back while the importer's fault maps it
+  write-combining: x86 leaves aliases of different memory types undefined,
+  so one policy must be chosen for both.
 
 - #9 is judged addressed: the Gen7 context workarounds are implemented by
   0246.
