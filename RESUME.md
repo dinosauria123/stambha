@@ -114,15 +114,12 @@ branches carry the changes; this only names them.
 ## Open
 
 - The local review's remaining findings, from its second run on the fixes:
-  lazy reflection (air_metadata) can still reject an unused argument above
-  8 MiB (fixed since); a fragment function reading sample counts can pass
-  the table check without a usable table; a second loss after reopen can
-  skip the platform event (fixed since); the symbol-free `gIOKitDebug`
-  fallback can clear an unrelated field (see below); Apple8/Apple9 family
-  answers; Linux 0238's pre-lock allocation may sleep; Mesa 0054's stream
-  allocation can return a NULL map on a full pool; Mesa 0064's
-  `i2i32`/`u2u32` narrow sources; and the staged read-back's overlays. Its
-  14 unverified notes were read.
+  a fragment function reading sample counts can pass the table check
+  without a usable table; the symbol-free `gIOKitDebug` fallback can clear
+  an unrelated field (see below); Apple8/Apple9 family answers; and the
+  staged read-back's overlays. Its 14 unverified notes were read. Since,
+  its heap, queue, read-back, display, Mesa (0146, 0150, 0054, 0064) and
+  Linux (0235, 0238) findings were fixed in the batches above.
 - `large_blocks`' fatal report can mix a reused allocation's byte count
   with a new site: a generation stamp around the record would fix it.
 - `boot_bundle`'s fixed-offset `gIOKitDebug` fallback is guarded by the
