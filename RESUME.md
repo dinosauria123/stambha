@@ -81,16 +81,32 @@ branches carry the changes; this only names them.
   where it has one and keeps its budget across detaches, the JIT applies
   the requested permissions, NVK writes its incomplete marker first, and
   the software import reads the outside's address flag.
+- PR 4's next review (`d4af0a89f`, after the split heads were rebuilt):
+  the DCP surface record is a seqlock; a compensation waiting on its retry
+  is neither retried early nor left without a scheduled wake; the changes
+  notes name `cargo xtask gpu fetch` before a direct `gpu nvk`; the USB
+  write target is checked before the build; and Mesa's long-branch
+  lowering keeps its structured IF for a non-uniform condition (0150
+  regenerated). The Linux series was replayed from its pin and reproduces
+  the working tree exactly. The split PRs are stacked slices of one
+  branch, so a finding naming an API of a sibling PR is answered as such.
 
 ## Open
 
+- `large_blocks`' fatal report can mix a reused allocation's byte count
+  with a new site: a generation stamp around the record would fix it.
+- `boot_bundle`'s fixed-offset `gIOKitDebug` fallback is guarded by the
+  value, not an image identity: a UUID table per admitted build would let it
+  gate, at the cost of skipping the patch on every build not in it.
+- The guest IORegistry dump worker outlives a `kextunload`: its kext is
+  built on the Mac, and a refusal needs the matching `runtime.cpp` change
+  tested there.
 - The staged read-back replaces rows that held overlays with the bottom
   layer alone, and a later fill composes over the old ones: the GPU base
   should be kept and the current overlays composed before publishing.
 - The host maps exported RAM write-back while the importer's fault maps it
   write-combining: x86 leaves aliases of different memory types undefined,
   so one policy must be chosen for both.
-
 - #9 is judged addressed: the Gen7 context workarounds are implemented by
   0246.
 - PR 3's drawer-ranking finding is unchanged: `GpuStack::draws()` tells that
