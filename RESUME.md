@@ -132,7 +132,10 @@ branches carry the changes; this only names them.
     every row the CPU composed with both. A fix could keep each overlay's
     destination rectangle with the offer and skip the read-back's rows
     there (the CPU rows hold the overlays), or keep a separate base image
-    and recompose the layers over it.
+    and recompose the layers over it. A pending read also needs a persistent
+    invalidation when a BGRA or surface-less frame supersedes it, without
+    tripping ordinary triple-buffer rotation; and the kept pixels should be
+    tied to the bottom surface they represent, which rotation complicates.
 - `large_blocks`' fatal report can mix a reused allocation's byte count
   with a new site: a generation stamp around the record would fix it.
 - `boot_bundle`'s fixed-offset `gIOKitDebug` fallback is guarded by the
