@@ -63,8 +63,21 @@ branches carry the changes; this only names them.
   image only from a completed generation (`dd3c030c0`); its other findings
   were not reproducible or need a second count the ResourceId has no field
   for (replied on the PR).
+- The sixth review: a maintenance look at a pending pipeline is no longer
+  counted as a skipped draw (`850745eda`); the read-write texture fetch it
+  flagged is already never CSE-merged (Mesa patch 0129 skips txf/txf_ms and
+  drops the set at barriers).
 
 ## Open
+
+- A refused suffix suppresses the whole flight's completed encode
+  publication, so a prefix encode that ran does not become the surface's
+  writer. Publishing it needs the encode attributed to its submitted
+  segment.
+- Haswell opens with `BUFFER_ADDRESSES` declared, but a stage table still
+  needs a buffer device address, so draws and dispatches that read one are
+  refused cleanly. Addressing stage tables without device addresses is the
+  remaining bring-up work, and may be why the UI draws so little.
 
 - #9 is judged addressed: the Gen7 context workarounds are implemented by
   0246.
@@ -80,6 +93,16 @@ branches carry the changes; this only names them.
 - The macOS UI still does not appear: the guest draws almost no UI content
   (the display, varying and overwrite paths are ruled out), and WindowServer
   restarts. The last evidence: `SCANOUT GRID` empty but for the cursor.
+- IMPORTANT: the GPU device loss on a transfer-only command buffer recurred:
+  boot 23 (1697.6 s, command buffer 5153) and boot 37 (583.5 s, command
+  buffer 976) each lost the device with no pipeline bound while WindowServer
+  held the connection (`GPU FAULT 1/3`, 0 Xid in both). Boot 37 keeps the
+  context: `Resetting rcs0 for stopped heartbeat` -> `context reset due to
+  GPU hang` -> execbuf2 EIO -> `VK_ERROR_DEVICE_LOST` -> WindowServer's
+  connection closed; boot 23's 64 KiB record starts at the fault, so nothing
+  before it is kept. WindowServer kept running afterwards in both boots, and
+  neither log ends with a stop record. The GPU heap peaked at ~1.6 GB of
+  3.8 GB, so this is not an out-of-memory refusal.
 
 ## Build
 
