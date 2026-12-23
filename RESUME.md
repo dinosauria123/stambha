@@ -50,6 +50,10 @@ branches carry the changes; this only names them.
   a standalone patch (it was an increment over the one the submodule
   history had applied) and 0150 records the working-tree changes the series
   lacked; all 150 patches applied in order reproduce the working tree.
+- The third review of PR 3: a request's DEVICE_ADDRESS flag is kept only
+  where the device enables it, a lowered half ALU result keeps its original
+  width, a read-write texture's read falls back to its storage image, and a
+  set-aside job keeps its running status and age while it executes.
 
 ## Open
 
