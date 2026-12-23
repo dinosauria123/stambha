@@ -11,12 +11,12 @@ waking them: one that read the old value could sleep after the wake,
 with nothing left to wake it.
 
 ---
- src/intel/vulkan_hasvk/anv_allocator.c | 36 +++++++++++++++------
- src/intel/vulkan_hasvk/anv_private.h  |  7 ++--
- 2 files changed, 30 insertions(+), 13 deletions(-)
+ src/intel/vulkan_hasvk/anv_allocator.c | 35 +++++++++++++++++++++++++---------
+ src/intel/vulkan_hasvk/anv_private.h   |  9 +++++----
+ 2 files changed, 31 insertions(+), 13 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_allocator.c b/src/intel/vulkan_hasvk/anv_allocator.c
-index 206f2ebd72406064292c8cd63fe5a55ad589b756..b84ef95f59ca74a07a03f9804af92b91f65e78e7 100644
+index 206f2ebd..279cb1e0 100644
 --- a/src/intel/vulkan_hasvk/anv_allocator.c
 +++ b/src/intel/vulkan_hasvk/anv_allocator.c
 @@ -380,7 +380,7 @@ anv_block_pool_init(struct anv_block_pool *pool,
@@ -78,7 +78,7 @@ index 206f2ebd72406064292c8cd63fe5a55ad589b756..b84ef95f59ca74a07a03f9804af92b91
                 return (uint32_t)-1;
              }
              /* A zero from a recoverable backing-allocation failure is
-@@ -927,13 +939,13 @@ anv_fixed_size_state_pool_alloc_new(struct anv_fixed_size_state_pool *pool,
+@@ -927,23 +939,28 @@ anv_fixed_size_state_pool_alloc_new(struct anv_fixed_size_state_pool *pool,
     if (state_size >= block_size) {
        offset = anv_block_pool_alloc(block_pool, state_size, padding);
        if ((int32_t)offset < 0)
@@ -95,7 +95,14 @@ index 206f2ebd72406064292c8cd63fe5a55ad589b756..b84ef95f59ca74a07a03f9804af92b91
        return (uint32_t)-1;
     }
     block.u64 = __sync_fetch_and_add(&pool->block.u64, state_size);
-@@ -943,7 +955,7 @@ anv_fixed_size_state_pool_alloc_new(struct anv_fixed_size_state_pool *pool,
++   /* A terminal failure between the check above and this reservation set
++    * end to UINT32_MAX, which every next fits under: drop the reservation,
++    * harmless since the pool never hands out another block. */
++   if (p_atomic_read(&block_pool->grow_failed))
++      return (uint32_t)-1;
+ 
+    if (block.next < block.end) {
+       return block.next;
     } else if (block.next == block.end) {
        offset = anv_block_pool_alloc(block_pool, block_size, padding);
        if ((int32_t)offset < 0) {
@@ -105,7 +112,7 @@ index 206f2ebd72406064292c8cd63fe5a55ad589b756..b84ef95f59ca74a07a03f9804af92b91
        }
        new.next = offset + state_size;
 diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
-index 3e21da5da02d7ea2cc0cb96860ac6e2efe105646..1ada4a9f3710dfcf460682b8ea19b9e008f2508d 100644
+index 3e21da5d..1ada4a9f 100644
 --- a/src/intel/vulkan_hasvk/anv_private.h
 +++ b/src/intel/vulkan_hasvk/anv_private.h
 @@ -608,10 +608,11 @@ struct anv_block_pool {
