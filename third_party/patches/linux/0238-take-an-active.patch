@@ -5,14 +5,14 @@ Subject: [PATCH] i915: take an active node before the tree lock so a full
  cache grows
 
 ---
- drivers/gpu/drm/i915/i915_active.c | 35 +++++++++++++++++++++---------
- 1 file changed, 25 insertions(+), 10 deletions(-)
+ drivers/gpu/drm/i915/i915_active.c | 37 ++++++++++++++++++++++---------
+ 1 file changed, 27 insertions(+), 10 deletions(-)
 
 diff --git a/drivers/gpu/drm/i915/i915_active.c b/drivers/gpu/drm/i915/i915_active.c
 index aa77def0bc0d2fecbc4838c8b68edee4e1ccc67b..2347581b701174667481677b9f49eb5199ad6b34 100644
 --- a/drivers/gpu/drm/i915/i915_active.c
 +++ b/drivers/gpu/drm/i915/i915_active.c
-@@ -287,13 +287,23 @@ static struct active_node *__active_lookup(struct i915_active *ref, u64 idx)
+@@ -287,13 +287,25 @@ static struct active_node *__active_lookup(struct i915_active *ref, u64 idx)
  static struct i915_active_fence *
  active_instance(struct i915_active *ref, u64 idx)
  {
@@ -32,7 +32,9 @@ index aa77def0bc0d2fecbc4838c8b68edee4e1ccc67b..2347581b701174667481677b9f49eb51
 +	 * (interrupts already off, a callback) still falls back to the atomic
 +	 * allocation below.
 +	 */
-+	fresh = kmem_cache_alloc(slab_cache, GFP_KERNEL);
++	fresh = NULL;
++	if (!in_atomic() && !irqs_disabled())
++		fresh = kmem_cache_alloc(slab_cache, GFP_KERNEL);
 +
  	spin_lock_irq(&ref->tree_lock);
  	GEM_BUG_ON(i915_active_is_idle(ref));
