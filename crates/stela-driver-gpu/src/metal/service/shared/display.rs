@@ -84,10 +84,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                     }
                 }
             }
-            (
-                Ok(DisplayTarget { epoch, scanouts }),
-                buffers.len(),
-            )
+            (Ok(DisplayTarget { epoch, scanouts }), buffers.len())
         }) {
             Ok((result, consumed)) => (result, consumed),
             Err(error) => (Err(error), 0),
@@ -140,9 +137,10 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         index: usize,
         frame: &DisplayFrame,
     ) -> Result<(u64, u32, u32)> {
-        let scanout = target.scanouts.get(index).ok_or(Error::Invalid(
-            "a display gather names a shared buffer",
-        ))?;
+        let scanout = target
+            .scanouts
+            .get(index)
+            .ok_or(Error::Invalid("a display gather names a shared buffer"))?;
         self.in_turn(|service| {
             if target.epoch != self.read_backs.generation.current() {
                 return Err(Error::DeviceLost);
@@ -211,9 +209,28 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     }
 
     /// Whether display read-back `read_back` of the device of generation
-    /// `epoch` completed; `None` once that device was lost or replaced.
-    pub fn display_read_back_complete(&self, epoch: u64, read_back: &ReadBack) -> Option<bool> {
-        self.serial_done(epoch, read_back.serial())
+    /// `epoch` completed, or why it cannot: `None` once that device was lost
+    /// or replaced, and `Err` when its submission was refused, its staging
+    /// then holding nothing the GPU wrote.
+    pub fn display_read_back_complete(
+        &self,
+        epoch: u64,
+        read_back: &ReadBack,
+    ) -> Option<Result<bool>> {
+        let done = self.serial_done(epoch, read_back.serial())?;
+        // The display's read-backs are its queue's, key 0. A refusal is
+        // taken once, and only where one is outstanding: the common path
+        // holds no turn.
+        if !done || !self.refusing() {
+            return Some(Ok(done));
+        }
+        match self.in_turn(|service| service.device().take_submit_failure(0, read_back.serial())) {
+            Ok(Some(error)) => Some(Err(error)),
+            Ok(None) => Some(Ok(true)),
+            // No turn to check the refusal: do not report a read that may
+            // hold nothing the GPU wrote as complete.
+            Err(_) => Some(Ok(false)),
+        }
     }
 
     /// Runs `body` under the generation reader guard for `epoch`: the

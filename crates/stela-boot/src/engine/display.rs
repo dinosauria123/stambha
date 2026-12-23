@@ -1111,7 +1111,7 @@ impl Scanout for GopScanout {
             let log = n <= 40 || n % 600 == 0;
             let trace = self.trace;
             match gpu.completed() {
-                Some(true) => {
+                Some(Ok(true)) => {
                     let Some(read) = gpu.take() else {
                         return Ok(());
                     };
@@ -1518,7 +1518,7 @@ impl Scanout for GopScanout {
                     }
                     Ok(())
                 }
-                Some(false) => {
+                Some(Ok(false)) => {
                     // A read that stops completing must not block every later
                     // frame: `start_probe` ages it out and reissues past the
                     // bound, preserving this read's present/probe kind.
@@ -1529,6 +1529,20 @@ impl Scanout for GopScanout {
                         crate::output::arguments(format_args!(
                             "SCANOUT gpu read n={n} serial={serial} pending\n"
                         ));
+                    }
+                    Ok(())
+                }
+                Some(Err(error)) => {
+                    // The submission was refused: the staging holds nothing
+                    // the GPU wrote, so the read is dropped, not decoded.
+                    if log {
+                        crate::output::arguments(format_args!(
+                            "SCANOUT gpu read n={n} serial={serial} refused: {error:?}\n"
+                        ));
+                    }
+                    gpu.cancel_start();
+                    if let Some(read) = gpu.take() {
+                        gpu.release(read);
                     }
                     Ok(())
                 }

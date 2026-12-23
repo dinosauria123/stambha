@@ -151,8 +151,9 @@ impl GpuScanout {
     }
 
     /// Whether the pending read completed: `None` once the device that made
-    /// it was lost or replaced.
-    pub(in crate::engine) fn completed(&self) -> Option<bool> {
+    /// it was lost or replaced, and the error of a submission the driver
+    /// refused, whose staging holds nothing the GPU wrote.
+    pub(in crate::engine) fn completed(&self) -> Option<core::result::Result<bool, Error>> {
         self.pending.as_ref().and_then(|read| {
             self.service
                 .display_read_back_complete(read.generation, &read.read_back)
