@@ -66,16 +66,17 @@ sys::DynamicLibrary sys::DynamicLibrary::getPermanentLibrary(const char *filenam
 	return DynamicLibrary();
 }
 
-void *sys::DynamicLibrary::getAddressOfSymbol(const char *name) {
-  /* Stela: which external symbol does MCJIT need to resolve? */
+/* The external symbols the software JIT resolves: the libcalls a lowered
+ * shader can emit for bulk memory moves, which the image defines - an
+ * unresolved call fails finalization - and nothing else, each asked for
+ * logged. */
+static void *stela_jit_symbol(const char *name) {
   if (name) {
     stela_libc_log("JIT sym: ", 9);
     size_t n = 0; while (name[n]) ++n;
     stela_libc_log(name, n);
     stela_libc_log("\n", 1);
   }
-  /* The libcalls a lowered shader can emit for bulk memory moves: the image
-   * defines them, and an unresolved call fails finalization. */
   if (!name)
     return nullptr;
   if (!strcmp(name, "memset"))
@@ -86,8 +87,13 @@ void *sys::DynamicLibrary::getAddressOfSymbol(const char *name) {
     return reinterpret_cast<void *>(&memmove);
   return nullptr;
 }
+
+void *sys::DynamicLibrary::getAddressOfSymbol(const char *name) {
+  return stela_jit_symbol(name);
+}
+
 void *sys::DynamicLibrary::SearchForAddressOfSymbol(const char *name) {
-  return getAddressOfSymbol(name);
+  return stela_jit_symbol(name);
 }
 
 JITEventListener *JITEventListener::createGDBRegistrationListener() { return nullptr; }

@@ -103,7 +103,12 @@ void ModuleSymbolTable::CollectAsmSymvers(const Module &module,
 	// LLVM's record streamer reports the aliases of ".symver" directives in
 	// the module's inline asm, and nothing for an ordinary symbol: a
 	// callback with an empty alias has IRMover write ".symver f, ".
-	StringRef asm_text = module.getModuleInlineAsm();
+	// The assembly comes as fragments (by their properties): join them,
+	// as a directive may span one's end.
+	std::string assembly;
+	for (const auto &fragment : module.getModuleInlineAsm())
+		assembly += fragment.Asm;
+	StringRef asm_text = assembly;
 	while (!asm_text.empty()) {
 		auto [line, rest] = asm_text.split('\n');
 		asm_text = rest;
