@@ -138,6 +138,14 @@ branches carry the changes; this only names them.
     tied to the bottom surface they represent, which rotation complicates.
 - `large_blocks`' fatal report can mix a reused allocation's byte count
   with a new site: a generation stamp around the record would fix it.
+- The stored generations have no per-segment attribution: an abandoned held
+  suffix still publishes its completed generation. The encodes' segment
+  records could be extended to them.
+- Mesa 0147's two `RND_MODE` instructions should force write-mask-all, or an
+  asserting build fails; it needs a Mesa rebuild to check.
+- Linux 0235's PPS guard should apply only to the sequencer state inherited
+  before Stela's first write: a flag taken from the probe's first look would
+  separate it from a normal power-down, which needs hardware to verify.
 - `boot_bundle`'s fixed-offset `gIOKitDebug` fallback is guarded by the
   value, not an image identity: a UUID table per admitted build would let it
   gate, at the cost of skipping the patch on every build not in it.
