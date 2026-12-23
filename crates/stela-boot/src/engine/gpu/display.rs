@@ -1059,10 +1059,18 @@ impl KmsScanout {
         }
         match display.set_power(lit) {
             Ok(()) => {
-                if lit {
+                let boot = on_boot_cpu();
+                if lit && boot {
                     request_relight();
                 }
                 output::arguments(format_args!("GPU {name}: lid: {what}\n"));
+                if lit && !boot {
+                    // The power-on applies only at a later boot-CPU flush,
+                    // which may itself mode-set and blank the PWM: queue the
+                    // restore for that flush (as a deferred retime does),
+                    // not now.
+                    self.retime_pending = true;
+                }
             }
             Err(error) => output::arguments(format_args!(
                 "GPU {name}: lid: the display refused to turn its outputs {}: {error:?}\n",

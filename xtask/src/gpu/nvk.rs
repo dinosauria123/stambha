@@ -526,7 +526,10 @@ impl Choice {
         release: bool,
     ) -> Result<Self> {
         Self::of_with(drivers, tools, release, |driver| {
-            std::env::var_os(format!("STELA_VULKAN_{}", driver.name.to_uppercase())).is_some()
+            // The value opts in: `=1` enables, and `=0` (or anything else)
+            // leaves it out, as the documented `=1` form says.
+            std::env::var(format!("STELA_VULKAN_{}", driver.name.to_uppercase()))
+                .is_ok_and(|value| value == "1")
         })
     }
 

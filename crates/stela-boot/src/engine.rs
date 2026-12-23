@@ -1037,12 +1037,16 @@ pub(super) fn write_guest_output(taken: console_lines::Queued, more: impl FnMut(
         writing.write(guest_dropped, more, |fragment| {
             guest_line(fragment);
             // A fragment kept after dropped ones does not continue the line
-            // before, whatever the fragment says: the marker matchers and
-            // the watch must not join across the gap.
-            let beginning = fragment.beginning || fragment.gap;
-            session::console_line(&fragment.text, fragment.complete, beginning);
+            // before, whatever the fragment says: the marker matchers must
+            // not join across the gap. The watch reads source-line identity
+            // alone: a gap does not make a mid-line fragment a line start.
+            session::console_line(
+                &fragment.text,
+                fragment.complete,
+                fragment.beginning || fragment.gap,
+            );
             let crashes = GUEST_WATCH.try_with(|watch| {
-                watch.line(now, &fragment.text, beginning);
+                watch.line(now, &fragment.text, fragment.beginning);
                 watch.driver_crashes()
             });
             if let Some(crashes) = crashes

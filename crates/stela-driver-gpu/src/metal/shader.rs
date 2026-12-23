@@ -300,10 +300,14 @@ pub struct Interface {
 
 impl Interface {
     /// Whether the function reads its argument table: it uses a buffer, a
-    /// texture or a sampler. A function that uses none loads nothing from
-    /// the table, whatever the encoder bound to it.
+    /// texture or a sampler, or fetches stage-in attributes (a kernel's
+    /// stage-in reads the table too). A function that uses none loads
+    /// nothing from the table, whatever the encoder bound to it.
     pub fn reads_table(&self) -> bool {
-        !self.buffers.is_empty() || !self.textures.is_empty() || !self.samplers.is_empty()
+        !self.buffers.is_empty()
+            || !self.textures.is_empty()
+            || !self.samplers.is_empty()
+            || !self.attributes.is_empty()
     }
 
     /// Checks that every slot fits the argument table and appears once.

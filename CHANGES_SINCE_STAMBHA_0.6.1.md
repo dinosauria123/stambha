@@ -229,11 +229,12 @@ cargo build --locked --manifest-path crates/stela-boot/Cargo.toml \
 
 EFI パーティション (`/dev/sdb1`, 200 MiB) は `udisksctl mount -b /dev/sdb1` でユーザー権限でマウントできる。
 
-- **必要空き容量**: 差し替えは旧 `BOOTX64.EFI` と新しい `.new` を ESP 上に並べるため、
-  空きが「新イメージ + 旧イメージ + boot.log (8 MiB)」以上必要。debug イメージは約
-  110 MB なので、200 MiB の ESP では 2 個並ばない。`df -k "$EFI"` で確認し、足りなければ
-  リリースイメージ（約 85 MB）を使うか、より大きい ESP を用意する。`cp` が途中で
-  失敗しても既存の `BOOTX64.EFI` はそのまま残る（`.new` を消して再試行する）。
+- **必要空き容量**: 差し替えが ESP 上に置くのは新しい `.new` だけ（旧ローダーは
+  STELA 側に退避する）ので、必要な空きは「新イメージ + 余裕」程度。`df -k "$EFI"`
+  で確認し、足りなければリリースイメージ（約 85 MB）を使うか、より大きい ESP を
+  用意する（debug イメージは約 110 MB）。ESP 全体の容量とは別の、追加で必要な
+  空きの話であることに注意。`cp` が途中で失敗しても既存の `BOOTX64.EFI` はそのまま
+  残る（`.new` を消して再試行する）。
 
 ```sh
 set -e
@@ -244,7 +245,7 @@ OBJ=$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objco
 $OBJ --strip-debug "target/boot/x86_64-unknown-uefi/$PROFILE/stela.efi" /tmp/new.efi
 test -s /tmp/new.efi
 EFI=/run/media/dino/EFI/EFI/BOOT
-# 旧ローダーと .new が並ぶだけの空きがあるか（上記の必要量）。
+# .new を置ける空きがあるか（上記の必要量）。
 df -k "$EFI"
 # Stage beside the loader first: the rename within the same filesystem is
 # atomic, so a failed copy never leaves the stick without a bootloader.

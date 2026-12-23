@@ -857,6 +857,10 @@ pub struct Methods {
     repaint_refused: bool,
     /// The one mode, or why the scanout's mode cannot be advertised.
     advertised: Result<Advertised>,
+    /// The advertised mode is the usual rate's, because the scanout's own
+    /// could not be: selecting it must not ask the sink for a rate it has
+    /// never had.
+    advertised_fallback: bool,
     /// Why the last call refused, with the tag and its interface row.
     last_refusal: Option<String>,
     /// The interface's methods answered without a model, each reported once
@@ -1038,6 +1042,7 @@ impl Methods {
         let mut reported = Vec::new();
         let size_mm = scanout.physical_size_mm();
         let monitor = scanout.monitor();
+        let mut fallback = false;
         let advertised = Advertised::of_monitor(scanout.mode(), refresh, size_mm, monitor)
             .map(|advertised| advertised.with_rates(&scanout.refresh_rates(), size_mm))
             .or_else(|refusal| {
@@ -1045,6 +1050,7 @@ impl Methods {
                 reported.push(format!(
                     "IOMFB a {refresh} mHz display is advertised at {usual} mHz: {refusal}"
                 ));
+                fallback = true;
                 Advertised::of_monitor(scanout.mode(), usual, size_mm, monitor)
             });
         Self {
@@ -1062,6 +1068,7 @@ impl Methods {
             unshown: 0,
             repaint_refused: false,
             advertised,
+            advertised_fallback: fallback,
             last_refusal: None,
             unmodeled: BTreeSet::new(),
             unlisted_unmodeled: false,
@@ -2506,7 +2513,18 @@ impl Service for Methods {
                 // Always retime: the mode set is also what leaves the
                 // firmware panel's backlight off, and the scanout re-applies
                 // it even when the rate did not move.
-                if let Err(reason) = self.retime(rate) {
+                // A fallback advertisement is no rate the sink has: retime
+                // at its own instead, which re-applies the mode as a native
+                // same-rate set does, where the advertised rate would be
+                // refused.
+                let applied = match self.advertised_fallback {
+                    true => self
+                        .scanout
+                        .as_ref()
+                        .map_or(rate, |scanout| scanout.refresh_millihertz()),
+                    false => rate,
+                };
+                if let Err(reason) = self.retime(applied) {
                     return self.refuse(tag, reason);
                 }
                 // A set that changes the mode is said once: a rate macOS
