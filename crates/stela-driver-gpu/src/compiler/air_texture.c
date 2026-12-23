@@ -378,7 +378,8 @@ finished(const struct call *call)
 }
 
 static nir_deref_instr *
-bind_texture(const struct call *call, const struct glsl_type *type, bool faces, nir_def *level)
+try_bind_texture(const struct call *call, const struct glsl_type *type, bool faces,
+                 nir_def *level)
 {
    const struct stela_air_options *options = call->c->options;
    nir_deref_instr *deref = NULL;
@@ -388,10 +389,15 @@ bind_texture(const struct call *call, const struct glsl_type *type, bool faces, 
    else if (!call->texture_id && options->bind_texture)
       deref = options->bind_texture(call->b, call->texture, type, faces, level,
                                     options->binding_data);
-   if (!deref || deref->type != type) {
+   return deref && deref->type == type ? deref : NULL;
+}
+
+static nir_deref_instr *
+bind_texture(const struct call *call, const struct glsl_type *type, bool faces, nir_def *level)
+{
+   nir_deref_instr *deref = try_bind_texture(call, type, faces, level);
+   if (!deref)
       fail(call, "texture %u is unbound or bound to another type", call->texture->index);
-      return NULL;
-   }
    return deref;
 }
 
@@ -406,13 +412,16 @@ texture_deref(const struct call *call, nir_def *level)
  * the storage image. Haswell has no formatless storage read
  * (`shaderStorageImageReadWithoutFormat` is false), and an 8-bit storage
  * surface cannot be read through a typed one, so a storage read of a
- * CoreAnimation tile or attachment returns nothing. */
+ * CoreAnimation tile or attachment returns nothing. The binding contract
+ * promises only the image of a read-write texture, so one is read where the
+ * callback supplies no sampled view. */
 static nir_deref_instr *
-read_texture_deref(const struct call *call)
+read_texture_deref(const struct call *call, nir_def *level)
 {
    const struct shape *shape = call->shape;
-   return bind_texture(
+   nir_deref_instr *sampled = try_bind_texture(
       call, glsl_texture_type(shape->dim, shape->array, base_type(call->texture)), false, NULL);
+   return sampled ? sampled : texture_deref(call, level);
 }
 
 /* A cube texture's faces: a 2D array whose layer is face + 6 * cube. */
@@ -1459,7 +1468,7 @@ read_texel(struct call *call, nir_def **result)
       bool cube_faces = shape->dim == GLSL_SAMPLER_DIM_CUBE;
       if (!image_level(call, &level) || !access_operand(call, texture->access) ||
           !finished(call) ||
-          !(deref = cube_faces ? faces_deref(call) : read_texture_deref(call)))
+          !(deref = cube_faces ? faces_deref(call) : read_texture_deref(call, level)))
          return false;
       if (clamps) {
          struct tex size = {.op = nir_texop_txs, .texture = deref, .faces = cube_faces, .lod = level};

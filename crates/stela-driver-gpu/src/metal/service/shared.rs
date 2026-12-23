@@ -209,9 +209,10 @@ struct Jobs {
     queued: VecDeque<(Job, u64)>,
     running: Option<[u8; 32]>,
     /// The job a slice is running now, with the ticks and slices it had
-    /// completed before this slice: its `Active` is owned by the slice
-    /// runner while it runs, so a stall report reads these instead.
-    executing: Vec<([u8; 32], u64, u64)>,
+    /// completed before this slice and when it was queued: its `Active` is
+    /// owned by the slice runner while it runs, so a stall report reads
+    /// these instead.
+    executing: Vec<([u8; 32], u64, u64, u64)>,
     /// Slices running now, of the queue's lane and of the set-aside one.
     foreground_running: u32,
     aside_running: u32,
@@ -1589,7 +1590,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
         let aside_now = lane != Lane::Foreground;
         self.jobs.with(|jobs| {
             jobs.executing
-                .push((active.key, active.ticks, active.slices));
+                .push((active.key, active.ticks, active.slices, active.queued));
         });
         let began = (self.host.ticks)();
         let finished = active.sliced.resume();
@@ -1599,7 +1600,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
             if let Some(at) = jobs
                 .executing
                 .iter()
-                .position(|(key, _, _)| *key == active.key)
+                .position(|(key, ..)| *key == active.key)
             {
                 jobs.executing.remove(at);
             }
@@ -1790,16 +1791,18 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                 None => jobs
                     .executing
                     .iter()
-                    .find(|(key, _, _)| *key == parked.key)
-                    .map_or((0, 0), |&(_, ticks, slices)| (ticks, slices)),
+                    .find(|(key, ..)| *key == parked.key)
+                    .map_or((0, 0), |&(_, ticks, slices, _)| (ticks, slices)),
             };
             Some(JobStall {
                 operation: parked.operation,
                 waited: now.saturating_sub(parked.at),
                 ticks,
                 slices,
-                running: jobs.running == Some(parked.key)
-                    || jobs.executing.iter().any(|(key, _, _)| *key == parked.key),
+                // A job between its aside slices is in no active slot but
+                // still has a processor: `runs` counts it.
+                running: jobs.runs(parked.key)
+                    || jobs.executing.iter().any(|(key, ..)| *key == parked.key),
                 queued: jobs.queued.len(),
                 locked: self.job_lock.lock.held(),
             })
@@ -1855,7 +1858,15 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                 .map(|active| now.saturating_sub(active.queued))
                 .max()
                 .unwrap_or(0);
-            queued.max(current)
+            // A job owned by a runner is in no slot: its snapshot keeps
+            // when it was queued.
+            let executing = jobs
+                .executing
+                .iter()
+                .map(|&(_, _, _, at)| now.saturating_sub(at))
+                .max()
+                .unwrap_or(0);
+            queued.max(current).max(executing)
         })
     }
 

@@ -9972,6 +9972,13 @@ stela_air_lower_fp16_alu(nir_shader *shader, bool round_toward_zero)
                 * round_toward_zero is the conversions'). */
                result = nir_f2f16_rtne(&b, result);
             }
+            /* The builder sizes the result from its sources' whole vectors,
+             * not their swizzles: a scalar op on a swizzled vector source
+             * made a vector where the original def was one component. Keep
+             * the original width; variable-output ops are componentwise, so
+             * the first components are the answer. */
+            if (result->num_components != alu->def.num_components)
+               result = nir_trim_vector(&b, result, alu->def.num_components);
             nir_def_rewrite_uses(&alu->def, result);
             nir_instr_remove(&alu->instr);
             progress = true;

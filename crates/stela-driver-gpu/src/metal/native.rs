@@ -1722,6 +1722,13 @@ impl NativeBackend {
         request: MemoryRequest,
         dedicated: Option<vk::MemoryDedicatedAllocateInfo<'static>>,
     ) -> Result<(Memory, vk::DeviceMemory, u64, u64)> {
+        // The DEVICE_ADDRESS allocation flag is invalid without the feature,
+        // and nothing reads the address then: keep the request's address only
+        // where the device enabled buffer device addresses.
+        let request = MemoryRequest {
+            device_address: request.device_address && self.snapshot.features.buffer_device_address,
+            ..request
+        };
         let candidates = self.candidates(requirements, request);
         let needs = Needs {
             size: requirements.size,
