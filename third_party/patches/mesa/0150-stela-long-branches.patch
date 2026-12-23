@@ -16,13 +16,13 @@ argument it was missing.
 ---
  src/intel/compiler/elk/elk_fs.h             |   5 ++
  src/intel/compiler/elk/elk_fs_generator.cpp |  85 ++++++++++++++++++----
- src/intel/compiler/elk/elk_fs_nir.cpp       | 109 +++++++++++++++++++++++++++-
+ src/intel/compiler/elk/elk_fs_nir.cpp       | 113 +++++++++++++++++++++++++++++-
  src/intel/compiler/elk/elk_ir.h             |   1 +
  src/intel/compiler/elk/elk_nir.c            |  15 +++-
  src/intel/vulkan_hasvk/anv_batch_chain.c    |   2 +-
  src/intel/vulkan_hasvk/anv_pipeline.c       |  10 +++
  src/intel/vulkan_hasvk/genX_cmd_buffer.c    |  85 ++++++++++++++++++++++
- 8 files changed, 293 insertions(+), 19 deletions(-)
+ 8 files changed, 297 insertions(+), 19 deletions(-)
 
 diff --git a/src/intel/compiler/elk/elk_fs.h b/src/intel/compiler/elk/elk_fs.h
 index 3f6675ac..204a6923 100644
@@ -171,7 +171,7 @@ index 989f7763..efed511f 100644
  
  #include <vector>
  
-@@ -365,6 +366,100 @@ fs_nir_emit_cf_list(nir_to_elk_state &ntb, exec_list *list)
+@@ -365,6 +366,104 @@ fs_nir_emit_cf_list(nir_to_elk_state &ntb, exec_list *list)
     }
  }
  
@@ -261,6 +261,10 @@ index 989f7763..efed511f 100644
 +      fprintf(stderr, "STELA fsif size=%u esize=%u uniform=%d ver=%d\n",
 +              size, esize, uniform ? 1 : 0, ntb.devinfo->ver);
 +   if (size <= 8192)
++      return false;
++   /* The JMPI lowering is a uniform branch: a condition varying per lane
++    * keeps the structured IF/ELSE/ENDIF, which runs each lane's own. */
++   if (!uniform)
 +      return false;
 +   if (debug_get_bool_option("STELA_TRACE", false))
 +      mesa_logw("STELA long if: size=%u esize=%u uniform=%d",

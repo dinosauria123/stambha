@@ -1643,7 +1643,10 @@ pub(crate) fn apply_relight() {
             // Only an off request asks for that: a wake that failed while
             // the guest still wants the panel lit leaves it on and keeps the
             // obligation for the next display-off.
-            if !DISPLAY_ON.load(Ordering::Acquire) && RELIGHT_UNDO.load(Ordering::Acquire) {
+            if !DISPLAY_ON.load(Ordering::Acquire)
+                && RELIGHT_UNDO.load(Ordering::Acquire)
+                && !undo_delayed()
+            {
                 match client::backlight_power(false) {
                     Ok(()) => {
                         RELIGHT_UNDO.store(false, Ordering::Release);
@@ -1705,7 +1708,16 @@ pub(crate) fn relight_pending() -> bool {
 pub(crate) fn relight_wake_at() -> Option<u64> {
     let pending = RELIGHT.load(Ordering::Acquire) & RELIGHT_PENDING != 0;
     let undo = RELIGHT_UNDO.load(Ordering::Acquire) && !DISPLAY_ON.load(Ordering::Acquire);
-    (pending || undo).then(relight_delay).flatten()
+    let relight = pending.then(relight_delay).flatten();
+    // A compensation waiting on its retry needs the wake too: its deadline
+    // is the earliest when both kinds of work wait.
+    let undo = undo
+        .then(|| UNDO_RETRY_AT.load(Ordering::Acquire))
+        .filter(|&at| at != 0);
+    match (relight, undo) {
+        (Some(relight), Some(undo)) => Some(relight.min(undo)),
+        (relight, undo) => relight.or(undo),
+    }
 }
 
 /// The connectors `display` shows on, the one that paces it first, which

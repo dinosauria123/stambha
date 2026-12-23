@@ -34,6 +34,12 @@ if [[ "${1:-}" == "--write-usb" ]]; then
     if [[ "$target" != /* ]]; then
         target="$caller_pwd/$target"
     fi
+    # The mount must exist before the hours of build work that precede the
+    # update command's own destination checks.
+    if [[ ! -d "$target" ]]; then
+        echo "no directory at $target: mount the stick's Stambha volume first" >&2
+        exit 1
+    fi
     write_usb="$target"
 fi
 

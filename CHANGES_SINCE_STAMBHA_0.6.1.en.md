@@ -72,7 +72,8 @@ The stock EFI stopped at `no driver here runs Stambha's Metal device on this Int
   split series merged (#129 patch series, #130 driver+boot, #131 this PR): a split branch alone
   has no software Metal device (lavapipe's driver ID is excluded and physical-device selection
   still requires a PCI identity). The GPU archives must also be built first (`cargo xtask boot
-  build` or `cargo xtask gpu nvk`): on a clean tree `stela-mesa`'s `build.rs` requires them.
+  build`, which fetches first, or `cargo xtask gpu fetch` then `cargo xtask gpu nvk`): on a clean
+  tree `stela-mesa`'s `build.rs` requires them.
   Release EFI is then built with
   `cargo build --locked --manifest-path crates/stela-boot/Cargo.toml --target x86_64-unknown-uefi
   --target-dir target/boot --release --features nvk,amdgpu,intel`, stripped with `llvm-objcopy`,

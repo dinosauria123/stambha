@@ -41,6 +41,10 @@ static RES_WIDTH: AtomicU64 = AtomicU64::new(0);
 static RES_HEIGHT: AtomicU64 = AtomicU64::new(0);
 static RES_STRIDE: AtomicU64 = AtomicU64::new(0);
 static RES_WORDS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// Odd while a present's record is being written, even once it is whole: a
+/// reader that saw it change under it answers nothing rather than a mix of
+/// two presents, which the atomics alone allow.
+static RES_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Notes where the main layer's first word resolved and what it held, the
 /// first words after it, the plane's geometry, and how many of a grid of its
@@ -58,6 +62,7 @@ fn note_resolution(
     nonzero: u32,
     surface: u32,
 ) {
+    RES_SEQ.fetch_add(1, Ordering::AcqRel);
     RES_IOVA.store(iova, Ordering::Relaxed);
     RES_PHYSICAL.store(physical.unwrap_or(u64::MAX), Ordering::Relaxed);
     for (word, at) in words.iter().zip(&RES_WORDS) {
@@ -71,12 +76,22 @@ fn note_resolution(
     RES_NONZERO.store(u64::from(nonzero), Ordering::Relaxed);
     RES_SURFACE.store(u64::from(surface), Ordering::Relaxed);
     RES_VALID.store(1, Ordering::Relaxed);
+    RES_SEQ.fetch_add(1, Ordering::Release);
 }
 
 /// The main layer's resolution since the last call, or the empty string.
 /// The layer's first pixel words are guest pixels: `trace` asks for them.
 pub fn take_resolution_line(trace: bool) -> alloc::string::String {
-    if RES_VALID.swap(0, Ordering::Relaxed) == 0 {
+    // A whole record: the writer's sequence is even, and unchanged from the
+    // start of the read to its end.
+    let before = loop {
+        let before = RES_SEQ.load(Ordering::Acquire);
+        if before & 1 == 0 {
+            break before;
+        }
+        core::hint::spin_loop();
+    };
+    if RES_VALID.load(Ordering::Acquire) == 0 {
         return alloc::string::String::new();
     }
     let physical = RES_PHYSICAL.load(Ordering::Relaxed);
@@ -99,7 +114,7 @@ pub fn take_resolution_line(trace: bool) -> alloc::string::String {
     } else {
         alloc::string::String::new()
     };
-    alloc::format!(
+    let line = alloc::format!(
         "surface={} iova={:#x} physical={physical} reached={}{words} size={}x{} stride={} nonzero={}/{}",
         RES_SURFACE.load(Ordering::Relaxed),
         RES_IOVA.load(Ordering::Relaxed),
@@ -109,7 +124,14 @@ pub fn take_resolution_line(trace: bool) -> alloc::string::String {
         RES_STRIDE.load(Ordering::Relaxed),
         RES_NONZERO.load(Ordering::Relaxed),
         RES_SAMPLED.load(Ordering::Relaxed),
-    )
+    );
+    if RES_SEQ.load(Ordering::Acquire) != before {
+        // A present was written while this one was read: the record is the
+        // newer one, read whole by the next call, not a mix now.
+        return alloc::string::String::new();
+    }
+    RES_VALID.store(0, Ordering::Relaxed);
+    line
 }
 
 /// The physical address of every page a present's layers can read, from

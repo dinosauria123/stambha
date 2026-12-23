@@ -214,7 +214,8 @@ Intel ポートを残すには `STELA_RELEASE` を未設定のままにする。
 
 `stela-mesa` の `build.rs` は事前にビルド済みの GPU アーカイブを要求するため、
 クリーンツリーでこのコマンドを直接実行すると失敗する。先に上の
-`cargo xtask boot build`（または `STELA_VULKAN_SWRAST=1 cargo xtask gpu nvk`）でアーカイブを作っておくこと。
+`cargo xtask boot build`（内部で fetch する。または `cargo xtask gpu fetch` の後に
+`STELA_VULKAN_SWRAST=1 cargo xtask gpu nvk`）でアーカイブを作っておくこと。
 
 ```sh
 cargo build --locked --manifest-path crates/stela-boot/Cargo.toml \
