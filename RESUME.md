@@ -58,6 +58,10 @@ branches carry the changes; this only names them.
   call result as a read, a read-back's taken refusal survives a failed
   answer, and the block pool rechecks its growth failure after reserving
   (0146 regenerated); its other findings were already fixed here.
+- The fifth review: a refused display read-back is answered as refused
+  (and dropped by the boot), not as complete; its other three findings were
+  not reproducible or need a second count the ResourceId has no field for
+  (replied on the PR).
 
 ## Open
 
