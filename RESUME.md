@@ -136,6 +136,11 @@ branches carry the changes; this only names them.
     invalidation when a BGRA or surface-less frame supersedes it, without
     tripping ordinary triple-buffer rotation; and the kept pixels should be
     tied to the bottom surface they represent, which rotation complicates.
+- 0154 (one NIR optimization iteration past 32k instructions) is unmeasured:
+  it needs a boot that compiles the fixed-fragment shader. A host-side ELK
+  benchmark was attempted by linking the GPU build's archives, but the
+  mixed Stela-runtime/host ABI crashed it; the clean path is a Mesa gtest
+  target in the GPU build (with tests enabled), a larger change.
 - `large_blocks`' fatal report can mix a reused allocation's byte count
   with a new site: a generation stamp around the record would fix it.
 - The stored generations have no per-segment attribution: an abandoned held
