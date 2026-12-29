@@ -82,6 +82,14 @@ const MT792X_LOW_DMA_PAGES: [usize; 5] = [16384, 8192, 4096, 2048, 1024];
 /// pool is absent and a 32-bit request the heap cannot meet fails as before.
 pub(crate) fn reserve_low_dma(mt792x: bool) -> crate::handoff::Region {
     use uefi::boot::{self, AllocateType, MemoryType};
+    // A boot that found no PCI devices still holds the storage pool's
+    // pages from the start: this pool takes that room instead.
+    if let Some(pages) = crate::storage::release_early_dma() {
+        crate::output::arguments(format_args!(
+            "PCI DMA early hold of {} KiB given back unused\n",
+            pages * PAGE / 1024
+        ));
+    }
     let sizes: &[usize] = if mt792x {
         &MT792X_LOW_DMA_PAGES
     } else {
@@ -233,7 +241,46 @@ pub(crate) fn set_gpu_share(share: u64, pages: u64, held: bool, heap: u64) {
     GPU_PAGES_HELD.store(held, core::sync::atomic::Ordering::Relaxed);
     HEAP_BYTES.store(heap, core::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "nvk")]
-    stela_drivers::gpu::metal::device::share::set_probe(share_state);
+    {
+        stela_drivers::gpu::metal::device::share::set_probe(share_state);
+        stela_drivers::gpu::metal::device::share::set_spill_probe(spill_room);
+    }
+}
+
+/// What a discrete GPU that draws may still take of the heap past its VRAM:
+/// the free runs of Linux's page arenas, and the heap's room past what it
+/// keeps for the engine's own spikes, an eighth of a heap too small for the
+/// whole reserve.
+#[cfg(feature = "nvk")]
+fn spill_room() -> u64 {
+    let runs = SOURCE.run_usage();
+    let idle = runs.arena_bytes.saturating_sub(runs.used) as u64;
+    let keep = stela_boot_core::host_memory::SPIKE_RESERVE
+        .min(HEAP_BYTES.load(core::sync::atomic::Ordering::Relaxed) / 8);
+    idle.saturating_add((crate::ALLOCATOR.room() as u64).saturating_sub(keep))
+}
+
+/// Keeps `bytes` of Linux's page arenas as arenas once made
+/// (`host_memory::arena_keep`), which the boot log's `HOST MEMORY ARENAS`
+/// line names.
+pub(crate) fn retain_arenas(bytes: u64) {
+    SOURCE.retain_arenas(bytes as usize);
+}
+
+/// Has the Metal device work as on a PC short of memory where the plan of
+/// `free` bytes of RAM took the low-memory profile
+/// (`host_memory::low_memory`), before it opens.
+pub(crate) fn set_low_memory(free: u64) {
+    if !stela_boot_core::host_memory::low_memory(free) {
+        return;
+    }
+    #[cfg(feature = "nvk")]
+    stela_drivers::gpu::metal::device::share::set_low_memory(true);
+    crate::output::arguments(format_args!(
+        "GPU MEMORY low-memory profile: an Intel GPU's descriptor heap is an eighth of a larger \
+         PC's; an integrated GPU's resources past 4M have memory of their own and the others \
+         share 16M blocks, and its share is counted by what the driver really holds\n"
+    ));
 }
 
 /// The bytes of the integrated GPU's share of RAM the loader planned, zero

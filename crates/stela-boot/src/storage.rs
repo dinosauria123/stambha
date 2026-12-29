@@ -34,6 +34,7 @@ use stela_runtime::pc::{
 };
 use uefi::{
     boot::{self, AllocateType, MemoryType, OpenProtocolAttributes, OpenProtocolParams},
+    mem::memory_map::MemoryMap,
     proto::{
         nvme::{NvmeQueueType, NvmeRequestBuilder, pass_thru::NvmePassThru},
         pci::{configuration::ResourceRangeType, root_bridge::PciRootBridgeIo},
@@ -54,6 +55,105 @@ const DMA_PAGES_LEAST: usize = 4096;
 const HOST_MEMORY_MAXIMUM: u64 = 128 << 20;
 /// Bytes the check writes: several transfers, past one PRP list page.
 const CHECK_BYTES: usize = 1024 * 1024 + 3 * 4096;
+
+/// The pool's pages held below 4 GiB at the start ([`hold_dma_early`]),
+/// before the heap and the firmware bundle take the firmware's memory: its
+/// address and pages, both zero when none is held.
+static EARLY_DMA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static EARLY_DMA_PAGES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Hold the PCI devices' DMA pool below 4 GiB at the start, before the heap
+/// and the firmware bundle (over 100 MB) are allocated: on an Insyde laptop
+/// (Acer Nitro ANV15-51) the firmware had no 16 MiB below 4 GiB left by the
+/// time the PCI devices were found. [`discover`] makes the hold the pool
+/// where its own request finds no room, and else gives it back.
+/// Runs before the heap exists: nothing here allocates.
+pub fn hold_dma_early() {
+    for pages in [DMA_PAGES, DMA_PAGES_LEAST] {
+        if let Ok(held) = boot::allocate_pages(
+            AllocateType::MaxAddress(0xffff_ffff),
+            MemoryType::LOADER_DATA,
+            pages,
+        ) {
+            let physical = held.as_ptr() as u64;
+            EARLY_DMA.store(physical, core::sync::atomic::Ordering::Relaxed);
+            EARLY_DMA_PAGES.store(pages, core::sync::atomic::Ordering::Relaxed);
+            output::arguments(format_args!(
+                "PCI DMA held {} KiB below 4 GiB at {physical:#x} at the start, for the devices Stambha drives\n",
+                pages * crate::paging::PAGE / 1024
+            ));
+            return;
+        }
+    }
+    output::arguments(format_args!(
+        "PCI DMA none held at the start: the firmware has no {} KiB free below 4 GiB already\n",
+        DMA_PAGES_LEAST * crate::paging::PAGE / 1024
+    ));
+}
+
+/// Take the [`hold_dma_early`] pages, once: their address, below 4 GiB, and
+/// how many, the caller's from here on; `None` when nothing is held.
+fn take_early_dma() -> Option<(u64, usize)> {
+    let pages = EARLY_DMA_PAGES.swap(0, core::sync::atomic::Ordering::Relaxed);
+    let physical = EARLY_DMA.swap(0, core::sync::atomic::Ordering::Relaxed);
+    (physical != 0 && pages != 0).then_some((physical, pages))
+}
+
+/// Give the [`hold_dma_early`] pages back to the firmware, once: the pages
+/// it gave back, or `None` when nothing was held.
+pub(crate) fn release_early_dma() -> Option<usize> {
+    let (physical, pages) = take_early_dma()?;
+    let held = core::ptr::NonNull::new(physical as *mut u8)?;
+    // SAFETY: exactly the pages `hold_dma_early` allocated, untouched, and
+    // given back once (the take above clears the hold).
+    match unsafe { boot::free_pages(held, pages) } {
+        Ok(()) => Some(pages),
+        Err(error) => {
+            output::arguments(format_args!(
+                "PCI DMA early hold at {physical:#x} not given back: {:?}\n",
+                error.status()
+            ));
+            None
+        }
+    }
+}
+
+/// The firmware's free memory below 4 GiB, for the report of a DMA pool
+/// that finds no room there: what a fix needs to know.
+fn report_low_memory() {
+    let Ok(map) = boot::memory_map(MemoryType::LOADER_DATA) else {
+        output::arguments(format_args!(
+            "PCI DMA below 4 GiB: the firmware's memory map is unavailable\n"
+        ));
+        return;
+    };
+    use stela_boot_core::firmware_pages::below;
+    let ranges = |types: &[MemoryType]| -> Vec<(u64, u64)> {
+        let all: Vec<(u64, u64)> = map
+            .entries()
+            .filter(|entry| types.contains(&entry.ty))
+            .map(|entry| (entry.phys_start, entry.page_count))
+            .collect();
+        below(&all, 1 << 32)
+    };
+    let pages = |ranges: &[(u64, u64)]| ranges.iter().map(|&(_, pages)| pages).sum::<u64>();
+    let low = ranges(&[MemoryType::CONVENTIONAL]);
+    let boot_services = pages(&ranges(&[
+        MemoryType::BOOT_SERVICES_CODE,
+        MemoryType::BOOT_SERVICES_DATA,
+    ]));
+    let loader = pages(&ranges(&[MemoryType::LOADER_DATA]));
+    drop(map);
+    let total = pages(&low);
+    output::arguments(format_args!(
+        "PCI DMA below 4 GiB: free {} KiB in {} ranges, largest runs in pages {:?}; boot-services {} KiB and loader data {} KiB there\n",
+        total * 4,
+        low.len(),
+        stela_boot_core::firmware_pages::largest(&low, 4),
+        boot_services * 4,
+        loader * 4
+    ));
+}
 
 pub struct Prepared {
     handoff: Handoff,
@@ -707,6 +807,23 @@ fn drawn_by_other(
         })
 }
 
+/// The market names of the graphics cards of NVIDIA, AMD and Intel among
+/// `functions`.
+fn cards(functions: &[crate::pci_io::FunctionObservation]) -> Vec<alloc::string::String> {
+    use stela_drivers::gpu::{Vendor, names};
+    functions
+        .iter()
+        .map(|function| (function.identity(), function.header[8]))
+        .filter(|(identity, _)| identity.class[0] == 0x03)
+        .filter_map(
+            |(identity, revision)| match Vendor::from_pci(identity.vendor) {
+                Vendor::Other(_) => None,
+                vendor => Some(names::name(vendor, identity.device, revision)),
+            },
+        )
+        .collect()
+}
+
 /// The page Install macOS opens before its disk picker
 /// (`install_caution::Caution`), from a census of the firmware's PCI
 /// functions taken now, before the choice: [`discover`]'s comes only after
@@ -725,11 +842,12 @@ pub fn install_caution() -> Option<stela_boot_core::install_caution::Caution> {
     let functions = &census.functions;
     let other = drawn_by_other(functions).is_some();
     let notice = nvidia_notice(&census_pci(functions));
-    let caution = stela_boot_core::install_caution::Caution::new(notice, other);
+    let shown = cards(functions);
+    let caution = stela_boot_core::install_caution::Caution::new(notice, other, &shown);
     if caution.is_some() {
         output::arguments(format_args!(
-            "INSTALL CAUTION {notice:?}: no graphics card Stambha drives among {} PCI functions; \
-             Install macOS asks before its disk picker\n",
+            "INSTALL CAUTION {notice:?}: no graphics card Stambha drives among {} PCI functions \
+             (shown: {shown:?}); Install macOS asks before its disk picker\n",
             functions.len()
         ));
     }
@@ -813,15 +931,36 @@ fn discover_sizing(nvme: bool) -> Result<Handoff> {
     // them, as Linux's do when that allocation fails. They come before the
     // larger pool, whose lack only packs a Realtek ring's buffers.
     let extra = if nvme { host_memory_pages() } else { 0 };
-    let (dma, pages) = [
+    let sizes = [
         DMA_PAGES + extra,
         DMA_PAGES_LEAST + extra,
         DMA_PAGES,
         DMA_PAGES_LEAST,
-    ]
-    .into_iter()
-    .find_map(|pages| allocate(pages).ok().map(|dma| (dma, pages)))
-    .ok_or_else(|| refuse!("firmware has no DMA pages below 4 GiB"))?;
+    ];
+    let first = sizes
+        .into_iter()
+        .find_map(|pages| allocate(pages).ok().map(|dma| (dma, pages)));
+    let (dma, pages) = match first {
+        // The pages held at the start go back unused.
+        Some(found) => {
+            release_early_dma();
+            found
+        }
+        // They are the pool themselves, the same kind of pages this request
+        // asks for: given back and asked for again, the firmware could take
+        // them in between.
+        None => {
+            let Some((dma, pages)) = take_early_dma() else {
+                report_low_memory();
+                return Err(refuse!("firmware has no DMA pages below 4 GiB"));
+            };
+            output::arguments(format_args!(
+                "PCI DMA FALLBACK: the firmware had no room below 4 GiB at this step; the {} KiB held since the start at {dma:#x} are the pool\n",
+                pages * crate::paging::PAGE / 1024
+            ));
+            (dma, pages)
+        }
+    };
     let mut mapped: Vec<_> = ecam.iter().map(|window| window.range()).collect();
     match crate::pci_io::capture() {
         Ok(census) => {
@@ -951,6 +1090,9 @@ impl Prepared {
         }
         for (address, warning) in &devices.warnings {
             output::arguments(format_args!("HOST WARNING pci={address}: {warning}\n"));
+        }
+        for (location, setup) in devices.bluetooth_rom_setups() {
+            output::arguments(format_args!("BLUETOOTH ROM {location}: {setup}\n"));
         }
         for (location, error) in devices.bluetooth_failures() {
             output::arguments(format_args!("BLUETOOTH FAILED {location}: {error}\n"));

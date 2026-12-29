@@ -185,10 +185,17 @@ fn rmi(
     if present(&device, 0x3a) {
         device.initialize_f3a().map_err(failed)?;
     }
-    if present(&device, 0x03) {
+    // A ThinkPad's TrackPoint, on the pad's PS/2 port. A pad without it still
+    // runs where the port itself is refused.
+    if present(&device, 0x03)
+        && let Err(error) = device.initialize_f03()
+    {
+        if device.control_state() == rmi::ControlState::Uncertain {
+            return Err(failed(error));
+        }
         devices.platform_failures.push((
             format!("touchpad {location} trackstick"),
-            PlatformError::Refused("RMI4 F03 PS/2 passthrough (trackstick) is not driven"),
+            PlatformError::Touchpad(failed(error)),
         ));
     }
     Ok(device)

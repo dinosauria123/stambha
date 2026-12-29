@@ -337,6 +337,50 @@ impl<const N: usize> Runtime<N> {
         result
     }
 
+    /// The tasks that left their stacks to wait, at most `M`: each one's
+    /// saved stack pointer within its own stack ([`ParkedStack`]). Only the
+    /// dispatcher between steps, with no task running; read with IF=0 and
+    /// nothing allocated or called out while it is.
+    pub fn parked_stacks<const M: usize>(
+        self: Pin<&Self>,
+    ) -> Result<[Option<ParkedStack>; M], WorkError> {
+        self.queue.process()?;
+        if self.current.get() != NONE {
+            return Err(WorkError::Busy);
+        }
+        let flags = self.queue.cpu.save_disable()?;
+        let mut parked = [None; M];
+        let mut count = 0;
+        // SAFETY: the dispatcher owns all task state with IF=0 and no task
+        // runs; the vector never resizes. Only plain fields are copied.
+        let tasks = unsafe { &*self.tasks.get() };
+        for task in tasks {
+            if count == M {
+                break;
+            }
+            let runnable = match task.state {
+                // A wake it has not yet been dispatched for.
+                TaskState::Blocked => task.signal.pending.load(Ordering::Acquire),
+                TaskState::Runnable | TaskState::Ready => true,
+                _ => continue,
+            };
+            let stack_pointer = task.frame.saved_stack_pointer();
+            if !task.ever_entered || !task.stack.bounds.contains(&stack_pointer) {
+                continue;
+            }
+            parked[count] = Some(ParkedStack {
+                context_id: task.id.get(),
+                stack_pointer,
+                stack_end: task.stack.bounds.end,
+                runnable,
+            });
+            count += 1;
+        }
+        // SAFETY: nothing was dropped or locked while IF was off.
+        unsafe { self.queue.cpu.restore(flags) };
+        Ok(parked)
+    }
+
     pub(super) fn valid(&self) {
         if let Err(e) = self.current_id() {
             self.queue.cpu.fatal(e)

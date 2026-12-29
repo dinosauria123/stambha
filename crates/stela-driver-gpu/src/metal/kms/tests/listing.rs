@@ -485,3 +485,30 @@ fn the_line_names_each_edid_timing_the_driver_lists_no_mode_for_and_the_link_lim
     );
     assert_eq!(size_of::<Version>(), 64);
 }
+
+/// A laptop panel with a 240 Hz timing and a 60 Hz one of the same clock and
+/// a longer vertical blanking, both of which its driver refused.
+#[test]
+fn a_60_hz_timing_the_driver_refused_is_named_beside_the_mode_made_for_the_panel() {
+    let mut blocks = vec![0x22, 0x00, 40];
+    blocks.extend(displayid_timing(1_164_595, (2560, 160), (1600, 184)));
+    blocks.extend(displayid_timing(1_164_595, (2560, 160), (1600, 5536)));
+    let mut displayid = vec![0x70, 0x20, blocks.len() as u8, 0, 0];
+    displayid.extend(blocks);
+    let mut card = Card::new(Vec::new());
+    card.ports = [(11, 1), (14, 1)];
+    card.edids[1] = Some(edid_with(&[&displayid]));
+    let mut display = Display::take(&mut card, (2560, 1600)).unwrap();
+    assert_eq!(display.slowed().count(), 1);
+    let line = lines(&mut display).remove(0);
+    let why = "within 4 lanes of HBR3 at 6 bits a colour, so the monitor's link offers fewer \
+               lanes or a lower rate, or an adapter limits the clock";
+    assert_eq!(
+        line,
+        format!(
+            "eDP-1 connected, gives the picture 2560x1600; modes (* preferred): runs: 2560x1600 \
+             60*; EDID timings Linux lists no mode for: 2560x1600 240 at 1164.595 MHz, {why}, \
+             2560x1600 60 at 1164.595 MHz, {why}"
+        )
+    );
+}

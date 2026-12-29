@@ -125,6 +125,21 @@ fn restart_keys(keys: &mut Keys) -> bool {
     false
 }
 
+/// Between two of a processor's guest slices: once the boot's stop on
+/// another processor finished, this one rests for good. macOS ran on
+/// there, and wrote to its disk for minutes, while the screen said to turn
+/// the PC off.
+pub(crate) fn rest_once_stopped() {
+    if !crate::output::FIRST_STOP.finished() {
+        return;
+    }
+    loop {
+        // SAFETY: the boot is over; the processor that stopped it answers
+        // the power button.
+        unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
+    }
+}
+
 /// Stay stopped for good with interrupts masked. Where the firmware runs
 /// in ACPI mode, a press of the power button turns the PC off at S5 with
 /// the sleep types the DSDT states; a PC that stays on, or states none, is

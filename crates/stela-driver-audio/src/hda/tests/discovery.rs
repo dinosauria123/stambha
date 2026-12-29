@@ -107,8 +107,8 @@ fn retry_keeps_codec_failures() {
         }
     }
     // Linux's azx_probe_continue retries a codec's configuration only while
-    // the controller reports a codec: with none, or with the only one gone
-    // silent at its vendor ID, one attempt, and no delay.
+    // the controller reports a codec: with none, or with the only one
+    // answering its vendor ID with all ones, one attempt, and no delay.
     let mut fixture = Fixture::new();
     let model = graph_model();
     model.borrow_mut().advertised_codecs = 0;
@@ -132,6 +132,50 @@ fn retry_keeps_codec_failures() {
     assert_eq!(failure.attempts, 1);
     assert_eq!(failure.failures.len(), 1);
     assert!(model.borrow().clock.now_us() - start < 80);
+}
+
+/// gqm321's MECHREVO laptop: the link reports its one codec, whose first
+/// command goes unanswered for the whole second, where the boot before had
+/// the answer at once. It is asked again after a link reset, a bounded
+/// number of times, and only where the identity has a retry budget.
+#[test]
+fn an_only_codec_that_leaves_its_first_command_unanswered_is_asked_again() {
+    let silent = CodecFailure {
+        attempt: 1,
+        address: 0,
+        error: Error::Timeout(Phase::Verb),
+    };
+    for answers_after in [2, 3] {
+        let mut fixture = Fixture::new();
+        let model = graph_model();
+        model.borrow_mut().drop_reply_until_resets = answers_after;
+        let mut controller = create(&model, &mut fixture, retry_config(60)).unwrap();
+        let result = controller.discover_codecs().unwrap();
+        assert_eq!(result.attempts, answers_after);
+        assert_eq!(result.codecs.len(), 1);
+        assert_eq!(result.failures.len(), usize::from(answers_after) - 1);
+        assert_eq!(result.failures[0], silent);
+        assert_eq!(controller.codec_mask(), 1);
+        assert_eq!(model.borrow().link_initializations, answers_after);
+    }
+    // One that never answers is given up after three attempts.
+    let mut fixture = Fixture::new();
+    let model = graph_model();
+    model.borrow_mut().drop_reply_until_resets = u8::MAX;
+    let mut controller = create(&model, &mut fixture, retry_config(60)).unwrap();
+    let failure = controller.discover_codecs().unwrap_err();
+    assert_eq!(failure.attempts, 3);
+    assert_eq!(failure.error, Error::Timeout(Phase::Verb));
+    assert_eq!(failure.failures.len(), 3);
+    assert_eq!(model.borrow().commands.len(), 3);
+    // Without a budget the first silence is final, as before.
+    let mut fixture = Fixture::new();
+    let model = graph_model();
+    model.borrow_mut().drop_reply_until_resets = 2;
+    let mut controller = create(&model, &mut fixture, config()).unwrap();
+    let failure = controller.discover_codecs().unwrap_err();
+    assert_eq!(failure.attempts, 1);
+    assert_eq!(failure.failures, [silent]);
 }
 
 #[test]

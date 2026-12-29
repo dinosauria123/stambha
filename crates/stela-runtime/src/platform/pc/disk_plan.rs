@@ -57,6 +57,10 @@ const ZERO_BYTES: u64 = MIB;
 /// machine state's tail after it. The picker offers no less, and a plan of
 /// less is not applied.
 pub const MIN_BYTES: u64 = shared::DEFAULT_MIN_APPLE_BYTES + machine_state::MINIMUM_BYTES;
+/// The most bytes read at each end of a disk ([`Ends`]): room for an entry
+/// array a few thousand blocks from its header, as one just below 1 MiB. A
+/// GPT that reaches further is refused.
+const MAX_END_BYTES: u64 = 16 * MIB;
 /// One GPT entry, of the 128 [`shared::encode`] writes.
 const ENTRY_BYTES: usize = 128;
 /// The bytes of a GPT header a rewrite of the same layout changes: the
@@ -94,8 +98,9 @@ mod read_only {
 
 /// What a disk holds where its GPT lives: from block 0 to the first usable
 /// block (the protective MBR, the primary header and entries), and after
-/// the last usable block (the backup entries and header). A plan's table
-/// writes go nowhere else.
+/// the last usable block (the backup entries and header), or on to an entry
+/// array another tool put further from its header ([`Ends::spans_for`]). A
+/// plan's table writes go nowhere else.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ends {
     pub head: Vec<u8>,
@@ -122,6 +127,99 @@ impl Ends {
                 blocks: geometry.blocks - tail,
             },
         ])
+    }
+
+    /// [`Self::spans`] on a disk whose headers are `primary`, read from LBA
+    /// 1, and `backup`, from the last: as far as the entry arrays they name,
+    /// where a rewrite keeps them ([`shared::arrays`]). For any other
+    /// headers, or arrays further than [`MAX_END_BYTES`], they are
+    /// [`Self::spans`], and [`plan`] refuses the disk.
+    pub fn spans_for(geometry: Disk, primary: &[u8], backup: &[u8]) -> Option<[Extent; 2]> {
+        let [head, tail] = Self::spans(geometry)?;
+        let Ok(arrays) = shared::arrays(geometry, primary, backup) else {
+            return Some([head, tail]);
+        };
+        let end = head.blocks.max(arrays.primary + geometry.entry_blocks());
+        let from = tail.lba.min(arrays.backup);
+        let most = MAX_END_BYTES / geometry.block_bytes;
+        if end > most || geometry.blocks - from > most {
+            return Some([head, tail]);
+        }
+        Some([
+            Extent {
+                lba: 0,
+                blocks: end,
+            },
+            Extent {
+                lba: from,
+                blocks: geometry.blocks - from,
+            },
+        ])
+    }
+
+    /// The primary and backup headers' blocks, if the ends reach them.
+    fn headers(&self, geometry: Disk) -> Option<(&[u8], &[u8])> {
+        let block = usize::try_from(geometry.block_bytes).ok()?;
+        let backup = self.tail.len().checked_sub(block)?;
+        Some((self.head.get(block..2 * block)?, &self.tail[backup..]))
+    }
+
+    /// The blocks these ends are of on a disk of `geometry`, by the headers
+    /// they hold.
+    fn spans_held(&self, geometry: Disk) -> Option<[Extent; 2]> {
+        match self.headers(geometry) {
+            Some((primary, backup)) => Self::spans_for(geometry, primary, backup),
+            None => Self::spans(geometry),
+        }
+    }
+
+    /// The entry array at block `lba`, if the ends hold it whole.
+    fn array_at(&self, geometry: Disk, lba: u64) -> Option<&[u8]> {
+        let block = geometry.block_bytes;
+        let bytes = usize::try_from(geometry.entry_blocks() * block).ok()?;
+        let tail_lba = geometry
+            .blocks
+            .checked_sub(self.tail.len() as u64 / block.max(1))?;
+        let (end, first) = match lba.checked_sub(tail_lba) {
+            Some(first) => (&self.tail, first),
+            None => (&self.head, lba),
+        };
+        let from = usize::try_from(first.checked_mul(block)?).ok()?;
+        end.get(from..from.checked_add(bytes)?)
+    }
+
+    /// Where the entry arrays are: where the headers name them, if a rewrite
+    /// keeps them and the ends hold both, else where they ordinarily are.
+    fn arrays(&self, geometry: Disk) -> shared::Arrays {
+        self.headers(geometry)
+            .and_then(|(primary, backup)| shared::arrays(geometry, primary, backup).ok())
+            .filter(|arrays| {
+                [arrays.primary, arrays.backup]
+                    .iter()
+                    .all(|&lba| self.array_at(geometry, lba).is_some())
+            })
+            .unwrap_or(shared::Arrays::ordinary(geometry))
+    }
+}
+
+/// The table in the entry array `info`, the header at `lba`, names, from
+/// `ends`. `Err` with the header field to refuse for an array that is not
+/// where it ordinarily is and does not hold what the header's checksum says,
+/// or lies past the ends; `Ok(None)` for one in its ordinary place that does
+/// not.
+fn table_of(
+    geometry: Disk,
+    ends: &Ends,
+    lba: u64,
+    info: &shared::HeaderInfo,
+) -> Result<Option<Table>, shared::Unkept> {
+    let table = ends
+        .array_at(geometry, info.entries_lba)
+        .and_then(|array| shared::parse_entries(info, array).ok());
+    let ordinary = info.entries_lba == shared::Arrays::ordinary(geometry).of(lba);
+    match table {
+        None if !ordinary => Err(shared::misplaced(geometry, lba, info.entries_lba)),
+        table => Ok(table),
     }
 }
 
@@ -271,7 +369,9 @@ pub fn plan(decision: &Decision<'_>, entropy: &mut dyn FnMut() -> Guid) -> Resul
     if block == 0 || !MIB.is_multiple_of(block) {
         return Err(PlanError::Blocks(block));
     }
-    let [head, tail] = Ends::spans(geometry).ok_or(PlanError::Table("the disk is too small"))?;
+    let [head, tail] = ends
+        .spans_held(geometry)
+        .ok_or(PlanError::Table("the disk is too small"))?;
     if ends.head.len() as u64 != head.blocks * block
         || ends.tail.len() as u64 != tail.blocks * block
     {
@@ -328,13 +428,16 @@ pub fn plan(decision: &Decision<'_>, entropy: &mut dyn FnMut() -> Guid) -> Resul
             // The disk's own headers, as the picker read them, but for
             // their checksums: the layout another tool chose stays, and
             // every partition lies in the blocks its headers name.
-            let entries = (geometry.entry_blocks() * block) as usize;
-            let (primary, backup) = (
-                &ends.head[block as usize..2 * block as usize],
-                &ends.tail[entries..],
-            );
+            let (primary, backup) = ends.headers(geometry).ok_or(PlanError::Ends)?;
             shared::kept_layout(geometry, primary, backup)
                 .map_err(|(lba, why)| PlanError::Layout { lba, why })?;
+            // An entry array away from its header is one only when it holds
+            // what the header says.
+            for (lba, header) in [(1, primary), (geometry.blocks - 1, backup)] {
+                shared::keepable(geometry, lba, header)
+                    .and_then(|info| table_of(geometry, ends, lba, &info))
+                    .map_err(|why| PlanError::Layout { lba, why })?;
+            }
             let mut writes = shared::encode_keeping(geometry, &new, primary, backup).map_err(
                 |error| match error {
                     PayloadError::Disk(why) => PlanError::Table(why),
@@ -566,43 +669,39 @@ fn first_difference(found: &[u8], expected: &[u8], block: u64) -> Option<u64> {
 /// The disk's table as both copies of its GPT hold it, from its [`Ends`],
 /// and the blocks its headers give partitions: each header valid at its
 /// own block and one a rewrite keeps ([`shared::keepable`]: naming the
-/// other copy and 128 entries of 128 bytes beside it, and usable blocks
-/// that are none of the GPT's own), both headers naming the same usable
-/// blocks, each entry array its header's, both arrays the same bytes, and
-/// no two of the partitions overlapping.
+/// other copy and 128 entries of 128 bytes outside the usable blocks, and
+/// usable blocks that are none of the GPT's own), both headers naming the
+/// same usable blocks, each entry array its header's, both arrays the same
+/// bytes, and no two of the partitions overlapping.
 #[expect(
     clippy::result_large_err,
     reason = "the driver's error is kept whole for the stop's message, and one plan is checked a boot"
 )]
 fn copies(geometry: Disk, ends: &Ends) -> Result<(Table, shared::Usable), ApplyError> {
-    let block = geometry.block_bytes as usize;
-    let entry_blocks = geometry.entry_blocks();
-    let entries = entry_blocks as usize * block;
+    let block = geometry.block_bytes;
     let last = geometry.blocks - 1;
-    let backup_entries_lba = last - entry_blocks;
     let refuse = |lba, why| error(Step::Check, Some(lba), Cause::Copies(why));
-    let primary = (
-        1,
-        &ends.head[block..2 * block],
-        2,
-        &ends.head[2 * block..2 * block + entries],
-    );
-    let backup = (
-        last,
-        &ends.tail[entries..],
-        backup_entries_lba,
-        &ends.tail[..entries],
-    );
+    let (primary, backup) = ends
+        .headers(geometry)
+        .ok_or(refuse(1, "a GPT header is missing"))?;
     let mut tables = Vec::new();
     let mut usable = Vec::new();
-    for (lba, header, entries_lba, array) in [primary, backup] {
+    for (lba, header) in [(1, primary), (last, backup)] {
         let info = shared::keepable(geometry, lba, header).map_err(|why| match why {
             shared::Unkept::Missing => refuse(lba, "a GPT header is missing"),
             shared::Unkept::Field { .. } => error(Step::Check, Some(lba), Cause::Layout(why)),
             _ => refuse(lba, "a GPT header is damaged"),
         })?;
-        let table = shared::parse_entries(&info, array)
-            .map_err(|_| refuse(entries_lba, "a GPT entry array is damaged"))?;
+        let table = table_of(geometry, ends, lba, &info)
+            .map_err(|why| {
+                // The ends stop at the ordinary places for a header that is
+                // not kept, which is then what is wrong.
+                let (lba, why) = shared::kept_layout(geometry, primary, backup)
+                    .err()
+                    .unwrap_or((lba, why));
+                error(Step::Check, Some(lba), Cause::Layout(why))
+            })?
+            .ok_or(refuse(info.entries_lba, "a GPT entry array is damaged"))?;
         tables.push(table);
         usable.push(shared::Usable {
             first: info.first_usable,
@@ -625,9 +724,12 @@ fn copies(geometry: Disk, ends: &Ends) -> Result<(Table, shared::Usable), ApplyE
             ));
         }
     }
-    if primary.3 != backup.3 || tables[0] != tables[1] {
+    let arrays = ends.arrays(geometry);
+    if ends.array_at(geometry, arrays.primary) != ends.array_at(geometry, arrays.backup)
+        || tables[0] != tables[1]
+    {
         return Err(refuse(
-            backup_entries_lba,
+            arrays.backup,
             "the backup GPT is not the primary's copy",
         ));
     }
@@ -638,7 +740,7 @@ fn copies(geometry: Disk, ends: &Ends) -> Result<(Table, shared::Usable), ApplyE
             .any(|other| one.first_lba <= other.last_lba && other.first_lba <= one.last_lba);
         if overlapped {
             return Err(refuse(
-                2 + (table.slot(index) as usize * ENTRY_BYTES / block) as u64,
+                arrays.primary + u64::from(table.slot(index)) * ENTRY_BYTES as u64 / block,
                 "two of the disk's partitions overlap",
             ));
         }
@@ -648,22 +750,28 @@ fn copies(geometry: Disk, ends: &Ends) -> Result<(Table, shared::Usable), ApplyE
 
 /// The table the backup copy in `tail` holds, if it is whole.
 fn backup_copy(geometry: Disk, tail: &[u8]) -> Option<Table> {
-    let entries = (geometry.entry_blocks() * geometry.block_bytes) as usize;
-    let info = shared::parse_header(geometry, geometry.blocks - 1, &tail[entries..]).ok()??;
-    shared::parse_entries(&info, &tail[..entries]).ok()
+    let ends = Ends {
+        head: Vec::new(),
+        tail: tail.to_vec(),
+    };
+    let header = tail.len().checked_sub(geometry.block_bytes as usize)?;
+    let info = shared::parse_header(geometry, geometry.blocks - 1, &tail[header..]).ok()??;
+    shared::parse_entries(&info, ends.array_at(geometry, info.entries_lba)?).ok()
 }
 
-/// Read both of `device`'s [`Ends`], at `step`.
+/// Read both of `device`'s [`Ends`], as far as the picker's, `picked`,
+/// reach, at `step`.
 #[expect(
     clippy::result_large_err,
     reason = "the driver's error is kept whole for the stop's message, and one plan is checked a boot"
 )]
 fn read_ends(
     geometry: Disk,
+    picked: &Ends,
     step: Step,
     mut read: impl FnMut(u64, &mut [u8]) -> Result<(), BlockError>,
 ) -> Result<Ends, ApplyError> {
-    let [head, tail] = Ends::spans(geometry).ok_or(error(
+    let [head, tail] = picked.spans_held(geometry).ok_or(error(
         Step::Check,
         None,
         Cause::Copies("the disk is too small for a GPT"),
@@ -674,8 +782,12 @@ fn read_ends(
         tail: vec![0; (tail.blocks * block) as usize],
     };
     for (span, buffer) in [(head, &mut ends.head), (tail, &mut ends.tail)] {
-        read(span.lba, buffer)
-            .map_err(|cause| error(step, Some(span.lba), Cause::Device(cause)))?;
+        // An entry array far from its header makes an end longer than one
+        // request.
+        for (index, part) in buffer.chunks_mut(ZERO_BYTES as usize).enumerate() {
+            let lba = span.lba + index as u64 * (ZERO_BYTES / block);
+            read(lba, part).map_err(|cause| error(step, Some(lba), Cause::Device(cause)))?;
+        }
     }
     Ok(ends)
 }
@@ -751,12 +863,13 @@ impl Plan {
     /// What the table write at `lba` holds.
     fn names(&self, lba: u64) -> &'static str {
         let last = self.geometry.blocks - 1;
+        let arrays = self.ends.arrays(self.geometry);
         match lba {
             0 => "the protective MBR",
             1 => "the primary GPT header",
-            2 => "the primary GPT entries",
+            lba if lba == arrays.primary => "the primary GPT entries",
             lba if lba == last => "the backup GPT header",
-            lba if lba == last - self.geometry.entry_blocks() => "the backup GPT entries",
+            lba if lba == arrays.backup => "the backup GPT entries",
             _ => "blocks outside the GPT",
         }
     }
@@ -880,10 +993,10 @@ impl Plan {
             "PASS the disk has {} blocks of {block} bytes, as the picker saw",
             geometry.blocks
         ));
-        let now = read_ends(geometry, Step::Identify, |lba, buffer| {
+        let now = read_ends(geometry, &self.ends, Step::Identify, |lba, buffer| {
             disk.read(lba, buffer)
         })?;
-        let [head, tail] = Ends::spans(geometry).expect("read");
+        let [head, tail] = self.ends.spans_held(geometry).expect("read");
         for (what, span, read, picked) in [
             ("primary", head, &now.head, &self.ends.head),
             ("backup", tail, &now.tail, &self.ends.tail),
@@ -902,11 +1015,13 @@ impl Plan {
             ));
         }
         let (existing, usable) = copies(geometry, &now)?;
+        let arrays = now.arrays(geometry);
         say(&format!(
             "PASS both GPT copies are whole and alike: headers at LBA 1 and {}, 128 entries of \
-             128 bytes at LBA 2 and {}, usable LBA {}-{}, {} partitions",
+             128 bytes at LBA {} and {}, usable LBA {}-{}, {} partitions",
             geometry.blocks - 1,
-            tail.lba,
+            arrays.primary,
+            arrays.backup,
             usable.first,
             usable.last,
             existing.partitions.len()
@@ -1034,12 +1149,13 @@ impl Plan {
         let block = geometry.block_bytes as usize;
         let entry_blocks = geometry.entry_blocks();
         let last = geometry.blocks - 1;
+        let arrays = now.arrays(geometry);
         let refuse = |lba, why| error(Step::Check, Some(lba), Cause::Refused(why));
         let keep_mbr = shared::protective(&now.head[..block]);
         let mut expected = vec![
-            (last - entry_blocks, entry_blocks),
+            (arrays.backup, entry_blocks),
             (last, 1),
-            (2, entry_blocks),
+            (arrays.primary, entry_blocks),
             (1, 1),
         ];
         if !keep_mbr {
@@ -1073,12 +1189,13 @@ impl Plan {
         ] = [0, 1, 2, 3].map(|index| &self.table[index].bytes[..]);
         if backup_entries != primary_entries {
             return Err(refuse(
-                last - entry_blocks,
+                arrays.backup,
                 "the plan's backup entries are not its primary's",
             ));
         }
-        let entries = (entry_blocks as usize) * block;
-        let old = &now.head[2 * block..2 * block + entries];
+        let old = now
+            .array_at(geometry, arrays.primary)
+            .ok_or(refuse(arrays.primary, "the disk's entries were not read"))?;
         let mut added = None;
         for (slot, (was, will)) in old
             .chunks(ENTRY_BYTES)
@@ -1088,7 +1205,7 @@ impl Plan {
             if was == will {
                 continue;
             }
-            let lba = 2 + (slot * ENTRY_BYTES / block) as u64;
+            let lba = arrays.primary + (slot * ENTRY_BYTES / block) as u64;
             if was.iter().any(|&byte| byte != 0) {
                 return Err(error(
                     Step::Check,
@@ -1100,10 +1217,13 @@ impl Plan {
                 return Err(refuse(lba, "the plan adds more than one partition"));
             }
         }
-        let slot = added.ok_or(refuse(2, "the plan adds no partition"))?;
+        let slot = added.ok_or(refuse(arrays.primary, "the plan adds no partition"))?;
+        let (was_primary, was_backup) = now
+            .headers(geometry)
+            .ok_or(refuse(1, "the disk's headers were not read"))?;
         for (lba, was, will) in [
-            (1, &now.head[block..2 * block], primary_header),
-            (last, &now.tail[entries..], backup_header),
+            (1, was_primary, primary_header),
+            (last, was_backup, backup_header),
         ] {
             let changed = was.iter().zip(will).enumerate().any(|(at, (was, will))| {
                 was != will && !CHECKSUMS.iter().any(|checksum| checksum.contains(&at))
@@ -1142,7 +1262,7 @@ impl Plan {
                     && new.attributes == 0
             })
             .ok_or(refuse(
-                2 + (slot * ENTRY_BYTES / block) as u64,
+                arrays.primary + (slot * ENTRY_BYTES / block) as u64,
                 "the entry the plan adds is not the planned Stambha partition",
             ))?;
         for (index, kept) in existing.partitions.iter().enumerate() {
@@ -1267,13 +1387,13 @@ impl Plan {
                     continue;
                 }
                 // The backup copy is whole before the primary is touched.
-                let back = read_ends(geometry, Step::Table, |lba, buffer| {
+                let back = read_ends(geometry, &self.ends, Step::Table, |lba, buffer| {
                     device.read(lba, buffer)
                 })?;
                 if backup_copy(geometry, &back.tail).as_ref() != Some(planned) {
                     return Err(error(
                         Step::Table,
-                        Some(geometry.last_usable() + 1),
+                        Some(self.ends.arrays(geometry).backup),
                         Cause::ReadBack,
                     ));
                 }
@@ -1308,7 +1428,7 @@ impl Plan {
         let verify = |lba, cause| error(Step::Verify, lba, cause);
         let table = gpt::read(device).map_err(|cause| verify(None, Cause::Table(cause)))?;
         if let Some(planned) = &checked.table {
-            let now = read_ends(geometry, Step::Verify, |lba, buffer| {
+            let now = read_ends(geometry, &self.ends, Step::Verify, |lba, buffer| {
                 device.read(lba, buffer)
             })?;
             let (found, _) =

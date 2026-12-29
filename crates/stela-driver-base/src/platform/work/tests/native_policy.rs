@@ -769,3 +769,46 @@ fn a_foreground_call_alone_runs_no_other_ready_task() {
 mod protected_gpe;
 
 mod stack_profile;
+
+/// The dispatcher reads where each parked worker left its stack, for a
+/// wait that never ends (the GPU start's `GPU START PARKED` lines): blocked
+/// workers, then the same ones woken and not yet run, each pointer inside
+/// its own stack, at most the asked count.
+#[test]
+fn parked_workers_name_their_saved_stacks() {
+    let (executor, f, _cpu, _dropped) = setup();
+    let r = executor.runtime();
+    let p = Arc::as_ptr(&f) as *mut c_void;
+    assert_eq!(r.parked_stacks::<8>(), Ok([None; 8]));
+    for _ in 0..3 {
+        /* SAFETY: queue retains Scene and all callbacks finish before retirement. */
+        unsafe { r.queue.execute(Kind::General, general, p) }.unwrap();
+    }
+    for _ in 0..16 {
+        if f.blocked.lock().unwrap().len() == 3 {
+            break;
+        }
+        r.step().unwrap();
+    }
+    assert_eq!(f.blocked.lock().unwrap().len(), 3);
+    let parked = r.parked_stacks::<8>().unwrap();
+    let parked: Vec<_> = parked.iter().flatten().copied().collect();
+    assert_eq!(parked.len(), 3);
+    let mut ids: Vec<_> = parked.iter().map(|task| task.context_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 3);
+    for task in &parked {
+        assert!(!task.runnable);
+        assert!(task.stack_pointer < task.stack_end);
+        assert!(task.stack_end - task.stack_pointer < 1 << 20);
+    }
+    // At most the count asked for.
+    assert_eq!(r.parked_stacks::<2>().unwrap().iter().flatten().count(), 2);
+    f.release(None);
+    let woken = r.parked_stacks::<8>().unwrap();
+    assert_eq!(woken.iter().flatten().count(), 3);
+    assert!(woken.iter().flatten().all(|task| task.runnable));
+    f.finish();
+    drop(executor);
+}

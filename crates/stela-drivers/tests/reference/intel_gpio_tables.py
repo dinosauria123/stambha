@@ -12,7 +12,7 @@ import pathlib
 import re
 
 PIN = "cc9de5d4b5ab6459f5774946aa3195ad51236fa8"
-FAMILIES = "sunrisepoint cannonlake icelake tigerlake alderlake meteorlake broxton geminilake jasperlake elkhartlake".split()
+FAMILIES = "sunrisepoint cannonlake icelake tigerlake alderlake meteorlake meteorpoint broxton geminilake jasperlake elkhartlake".split()
 HASHES = dict(zip(FAMILIES, [
     "cfb37b60fb8ad30ce8f9995b55febda4f649ea118a7a95f0b81eee3a1f216d59",
     "567120f40c817ab662faf50c64b9b29e5c022b8121b0df6a759deddbd17d4965",
@@ -20,6 +20,7 @@ HASHES = dict(zip(FAMILIES, [
     "aa8ca30b64f9f538918a83979634f0fcb5519c9f94ec34c00b51bda4b1016792",
     "78dfea6bcc992aeb2bb78a224f578ae96ee9b9a8965ed41b8e5f5128ff2e6f8f",
     "bfe4955b8d1bf12acb969217aba8027e03a0c52ea9bf6db60c4e630c40d96174",
+    "57dedbddacfeaa442a5dbe906b4bf398ef086043a267b7843c5c004437503cf2",
     "e60362f831daa51a36dab771dc408f0018609695ec6c1ed7b55f47d642c66cac",
     "fcb5d931f70b865d2bb11ece1fb54b28ef2348f584782b2ce6b5198d4b5e13b8",
     "74fe754a79f3a2ddf7c249702627ef263fa8a244f156492cbeca6c3fe3997655",

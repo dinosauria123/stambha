@@ -6,7 +6,7 @@ const RESOLVER: [u8; 4] = [192, 168, 1, 1];
 const APPLE: [u8; 4] = [17, 253, 144, 10];
 const OTHER: [u8; 4] = [93, 184, 216, 34];
 
-fn ipv4(protocol: u8, source: [u8; 4], destination: [u8; 4], payload: &[u8]) -> Vec<u8> {
+pub(super) fn ipv4(protocol: u8, source: [u8; 4], destination: [u8; 4], payload: &[u8]) -> Vec<u8> {
     let mut frame = vec![0x02, 0, 0, 0, 0, 1, 0x02, 0, 0, 0, 0, 2, 0x08, 0x00];
     let total = (20 + payload.len()) as u16;
     frame.extend_from_slice(&[0x45, 0]);
@@ -18,7 +18,7 @@ fn ipv4(protocol: u8, source: [u8; 4], destination: [u8; 4], payload: &[u8]) -> 
     frame
 }
 
-fn udp(source: u16, destination: u16, data: &[u8]) -> Vec<u8> {
+pub(super) fn udp(source: u16, destination: u16, data: &[u8]) -> Vec<u8> {
     let mut datagram = Vec::new();
     datagram.extend_from_slice(&source.to_be_bytes());
     datagram.extend_from_slice(&destination.to_be_bytes());
@@ -28,7 +28,7 @@ fn udp(source: u16, destination: u16, data: &[u8]) -> Vec<u8> {
     datagram
 }
 
-fn tcp(source: u16, destination: u16, flags: u8, data: &[u8]) -> Vec<u8> {
+pub(super) fn tcp(source: u16, destination: u16, flags: u8, data: &[u8]) -> Vec<u8> {
     let mut segment = Vec::new();
     segment.extend_from_slice(&source.to_be_bytes());
     segment.extend_from_slice(&destination.to_be_bytes());
@@ -48,14 +48,14 @@ fn name(name: &str) -> Vec<u8> {
     encoded
 }
 
-fn query(host: &str) -> Vec<u8> {
+pub(super) fn query(host: &str) -> Vec<u8> {
     let mut data = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
     data.extend(name(host));
     data.extend_from_slice(&[0, 1, 0, 1]);
     data
 }
 
-fn reply(host: &str, code: u8, addresses: &[[u8; 4]]) -> Vec<u8> {
+pub(super) fn reply(host: &str, code: u8, addresses: &[[u8; 4]]) -> Vec<u8> {
     let mut data = vec![0x12, 0x34, 0x81, 0x80 | code, 0, 1];
     data.extend_from_slice(&(addresses.len() as u16).to_be_bytes());
     data.extend_from_slice(&[0, 0, 0, 0]);

@@ -159,8 +159,9 @@ impl<Q: BootIo, B: BiosIo> Ax200BoardPolicy<'_, Q, B> {
             None
         };
         let boot = &self.scan.mcc.setup.lari.radio.initialized.boot;
-        let six_ghz =
-            boot.family() >= Family::Ax210 && boot.radio() != crate::wifi::intel::identity::Rf::Hr;
+        let six_ghz = boot.family() >= Family::Ax210
+            && boot.profile.channel_inventory()
+                != crate::wifi::intel::mcc::channel::Inventory::Extended;
         self.commands = commands::prepare(fw, tables, identity.as_ref(), six_ghz)?;
         Ok(())
     }

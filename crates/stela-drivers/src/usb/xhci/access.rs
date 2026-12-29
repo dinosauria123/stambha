@@ -16,14 +16,14 @@ enum Source<'a> {
     Stepped(Shared),
 }
 
-pub(super) struct Access<'a> {
+pub(in crate::usb) struct Access<'a> {
     controller: Source<'a>,
     /// The DMA allocator of the call or step under way.
     dma: Cell<Option<NonNull<dyn DmaAllocator + 'a>>>,
 }
 
 impl<'a> Access<'a> {
-    pub(super) fn blocking(
+    pub(in crate::usb) fn blocking(
         controller: &'a mut Controller,
         dma: Option<&'a mut dyn DmaAllocator>,
     ) -> Self {
@@ -62,7 +62,8 @@ impl<'a> Access<'a> {
         f()
     }
 
-    fn stepping(&self) -> bool {
+    /// Whether each wait ends a step of a service turn after boot.
+    pub(in crate::usb) fn stepping(&self) -> bool {
         matches!(self.controller, Source::Stepped(_))
     }
 
@@ -74,14 +75,14 @@ impl<'a> Access<'a> {
         }
     }
 
-    pub(super) fn with<R>(&self, f: impl FnOnce(&mut Controller) -> R) -> R {
+    pub(in crate::usb) fn with<R>(&self, f: impl FnOnce(&mut Controller) -> R) -> R {
         match &self.controller {
             Source::Blocking(controller) => f(&mut controller.borrow_mut()),
             Source::Stepped(controller) => f(&mut controller.borrow_mut()),
         }
     }
 
-    pub(super) fn with_dma<R>(
+    pub(in crate::usb) fn with_dma<R>(
         &self,
         f: impl FnOnce(&mut Controller, &mut dyn DmaAllocator) -> R,
     ) -> Result<R, BlockError> {
@@ -138,7 +139,7 @@ impl<'a> Access<'a> {
     }
 
     /// [`DeviceAccess::control`] for this exact device.
-    pub(super) async fn device_control(
+    pub(in crate::usb) async fn device_control(
         &self,
         id: SlotId,
         request: [u8; 8],
@@ -160,9 +161,20 @@ impl<'a> Access<'a> {
         }
     }
 
+    /// [`DeviceAccess::string`] for this exact device.
+    pub(in crate::usb) async fn device_string(
+        &self,
+        id: SlotId,
+        language: u16,
+        index: u8,
+    ) -> Option<String> {
+        let slot = self.with(|c| c.validate_id(id)).ok()?;
+        Controller::string_with(self, slot, language, index).await
+    }
+
     /// [`Controller::minimum_wait`]: in steps where the minimum timer keeps
     /// an interval, otherwise the blocking wait.
-    pub(super) async fn minimum_wait(&self, microseconds: u64) -> Result<(), BlockError> {
+    pub(in crate::usb) async fn minimum_wait(&self, microseconds: u64) -> Result<(), BlockError> {
         if !self.stepping() {
             return self.with(|c| c.minimum_wait(microseconds));
         }

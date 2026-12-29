@@ -45,6 +45,11 @@ const IGTK_KDE: [u8; 30] = [
     0xdd, 28, 0, 0x0f, 0xac, 9, 4, 0, 9, 0, 0, 0, 0, 0, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77,
     0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77,
 ];
+/// [`RSN`] of a WPA3 transition AP: PSK and SAE, protection optional.
+const RSN_TRANSITION: [u8; 26] = [
+    48, 24, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 2, 0, 0, 0x0f, 0xac, 2, 0, 0x0f, 0xac,
+    8, 0x80, 0,
+];
 /// [`RSN`] of a WPA3-Personal AP: SAE (00-0F-AC:8), management frame
 /// protection required and capable (MFPR b6, MFPC b7).
 const RSN_SAE: [u8; 22] = [
@@ -188,6 +193,8 @@ struct Air {
     /// [`PASSPHRASE`]: a station's commit gets its commit, the station's
     /// confirm its confirm ([`Air::sae_confirm`] until then).
     sae: bool,
+    /// The AP offers WPA2 beside SAE (WPA3 transition mode).
+    transition: bool,
     /// The AP's half of the last exchange, and its confirm, held.
     sae_ap: Option<Exchange>,
     sae_confirm: Option<sae::Frame>,
@@ -625,12 +632,14 @@ fn beacon(air: &Air) -> Vec<u8> {
     frame.extend(RATES);
     // DS parameter set, then a TIM with DTIM period 2.
     frame.extend([3, 1, channel, 5, 4, 0, 2, 0, 0]);
-    frame.extend(if air.sae {
-        RSN_SAE
+    frame.extend(if air.transition {
+        &RSN_TRANSITION[..]
+    } else if air.sae {
+        &RSN_SAE
     } else if air.pmf {
-        RSN_PMF
+        &RSN_PMF
     } else {
-        RSN
+        &RSN
     });
     frame.extend(HT);
     // HT Operation's primary channel.
@@ -2776,6 +2785,35 @@ fn an_sae_network_authenticates_associates_and_keys() {
         ),
         "{line}"
     );
+}
+
+/// An AP of both WPA3 and WPA2 whose SAE fails is asked for WPA2 next.
+#[test]
+fn a_failed_sae_takes_the_wpa2_side_of_a_transition_network() {
+    let (mut wifi, model) = wifi_with(|air| {
+        air.sae = true;
+        air.transition = true;
+        air.deaf_to_auth = true;
+    });
+    assert!(run(&mut wifi, &model, |_, air| {
+        air.count(|c| matches!(c, Call::SetBssid(_))) == 2 && air.management(0xb0).len() > 3
+    }));
+    {
+        let mut air = model.0.borrow_mut();
+        let auths = air.management(0xb0);
+        // Three SAE commits, then open system authentication for the PSK.
+        let algorithm = |frame: &Vec<u8>| u16::from_le_bytes([frame[24], frame[25]]);
+        assert!(auths[..3].iter().all(|frame| algorithm(frame) == 3));
+        assert_eq!(algorithm(&auths[3]), 0);
+        air.sae = false;
+        air.deaf_to_auth = false;
+    }
+    assert!(run(&mut wifi, &model, |_, air| !air
+        .management(0x00)
+        .is_empty()));
+    let request = model.0.borrow().management(0x00)[0].clone();
+    assert!(request.windows(4).any(|suite| suite == [0, 0x0f, 0xac, 2]));
+    assert!(!request.windows(4).any(|suite| suite == [0, 0x0f, 0xac, 8]));
 }
 
 #[test]

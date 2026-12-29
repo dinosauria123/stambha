@@ -49,6 +49,17 @@ void stela_libc_release(void *pointer, size_t size, size_t alignment)
 	live_blocks--;
 }
 
+void *stela_libc_reallocate(void *pointer, size_t old, size_t size, size_t alignment)
+{
+	char *grown = stela_libc_allocate(size, alignment);
+	if (!grown)
+		return NULL;
+	for (size_t at = 0; at < old; at++)
+		grown[at] = ((char *)pointer)[at];
+	stela_libc_release(pointer, old, alignment);
+	return grown;
+}
+
 int logging;
 char logged[4096];
 size_t logged_bytes;

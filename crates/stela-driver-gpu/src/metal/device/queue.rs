@@ -403,6 +403,22 @@ struct Held {
     mappings: Vec<(usize, Mapping)>,
 }
 
+/// How often the device submits work the kernel driver never saw before it
+/// gives the device up as lost: at the 400 ms a host call waits for a task,
+/// past the 10 s one call into the firmware's AML may hold the boot
+/// processor, which runs those tasks.
+const UNSENT_TRIES: u32 = 30;
+
+/// A submission the kernel driver never saw ([`Error::NotTaken`]), tracked
+/// and promised as submitted: it goes to the queue before any other.
+#[derive(Debug)]
+struct Unsent {
+    held: Held,
+    /// What a refusal of it undoes.
+    state: SubmissionState,
+    tries: u32,
+}
+
 /// One commit's prepared work. Only indirect mapping updates split it.
 enum HeldBatch {
     One(Held),
@@ -425,6 +441,48 @@ impl HeldBatch {
     }
 }
 
+/// How far the timestamps in `pool`, a command buffer's with `marks` and
+/// the pipelines it `bound`, got: read without waiting.
+fn span_progress<B: Backend>(
+    backend: &mut B,
+    pipelines: &super::pipelines::Pipelines,
+    pool: QueryPool,
+    marks: &Marks,
+    bound: &[BoundPipeline],
+) -> crate::metal::fault_dump::Progress {
+    use crate::metal::fault_dump::Progress;
+    let count = marks.spans.len();
+    let mut stamps = alloc::vec![None; count + 1];
+    if let Err(error) = backend.query_progress(pool, 0, &mut stamps) {
+        return Progress::Unreadable(format!("{error:?}"));
+    }
+    match stamps.iter().take_while(|stamp| stamp.is_some()).count() {
+        0 => Progress::NotStarted,
+        written if written > count => Progress::Ended { count },
+        written => {
+            let index = written - 1;
+            let pipelines = marks.spans[index]
+                .iter()
+                .filter_map(|&at| bound.get(usize::from(at)))
+                .map(|&pipeline| {
+                    let label = match pipeline {
+                        BoundPipeline::Render(id) => format!("render {id}"),
+                        BoundPipeline::Compute(id) => format!("compute {id}"),
+                    };
+                    let entries = pipelines.entries(pipeline).unwrap_or_default();
+                    format!("{label} ({})", super::gpu_times::names(entries))
+                })
+                .collect();
+            Progress::Stopped {
+                index,
+                count,
+                shape: marks.shapes[index].hang_detail(),
+                pipelines,
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Queue {
     /// Upload chunks with their memory; free ones are reused.
@@ -435,6 +493,9 @@ pub(super) struct Queue {
     counters: Slab<CounterBuffer>,
     /// Committed work not yet submitted, in commit order.
     held: VecDeque<Held>,
+    /// Submissions the kernel driver never saw and those tracked behind
+    /// them, in queue order.
+    unsent: VecDeque<Unsent>,
     /// Signals each indirect mapping update's step once its arguments are
     /// copied; created with the first.
     steps: Option<Semaphore>,
@@ -467,6 +528,11 @@ pub(super) struct Queue {
     /// serial, oldest first; none for one whose timestamps were not written
     /// (it ended in an error).
     times: VecDeque<(u64, Option<[u64; 2]>)>,
+    /// The latest command buffer the driver reported complete with a span
+    /// begun and never ended, and where it stopped, until a later one ends
+    /// whole: the work a GPU hung in. A reset of the hung context (i915)
+    /// signals its work's completion before a submission reports the loss.
+    ended_by_reset: Option<(u64, crate::metal::fault_dump::Progress)>,
     /// Where retired command buffers' time went, for the platform's report.
     clock: GpuClock,
     /// Per-pass timing without `--profile`'s global switch, for tests.
@@ -493,8 +559,12 @@ impl Queue {
     /// and has not been seen to finish, when one holds upload chunks or
     /// `deferred` says released objects wait: what a device out of memory
     /// waits for ([`super::reclaim`]). Held work, and work whose rest waits
-    /// for an event, is left out: no wait the device makes ends it.
+    /// for an event, is left out: no wait the device makes ends it. So is
+    /// everything while a submission has not reached the kernel driver.
     pub(super) fn retiring_serial(&self, deferred: bool) -> Option<u64> {
+        if !self.unsent.is_empty() {
+            return None;
+        }
         let running = self
             .in_flight
             .iter()
@@ -713,7 +783,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             let texture = color.target.texture;
             // An extended-range texture's planes clear through its half
             // floats (below).
-            if texture.descriptor.pixel_format.extended_planes().is_some() {
+            if texture.descriptor.pixel_format.extended_planes().is_some()
+                || self.has_extended_planes(texture.texture)
+            {
                 continue;
             }
             let Some(image) = self.second_plane(texture.texture)? else {
@@ -773,6 +845,34 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 actions,
                 &mut commands.planes,
             )?;
+            // A resolve into a one-plane extended-range surface fills its
+            // working image, all of which the pass's end encodes.
+            if let Some((_, resolve)) = attached.resolve
+                && self.has_extended_planes(resolve.texture)
+            {
+                let view = AttachmentView {
+                    texture: (),
+                    view_type: resolve.view_type,
+                    range: resolve.range,
+                };
+                let actions = super::resources::PlaneActions {
+                    loads: false,
+                    stores: true,
+                    settled: false,
+                    surface: None,
+                };
+                let planes = self.extended_pass_planes(
+                    resolve.texture,
+                    view,
+                    plan.extent,
+                    actions,
+                    &mut commands.planes,
+                )?;
+                plan.inputs.extended_planes[index] = planes.map(|planes| pass::ExtendedPlanes {
+                    resolved: true,
+                    ..planes
+                });
+            }
         }
         // Framebuffer reads access each color attachment's raw texels, of
         // the attachment or, where no view of it reads them or the backend
@@ -781,9 +881,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             for (index, color) in plan.color.iter().enumerate() {
                 let Some(color) = color else { continue };
                 let texture = self.texture_descriptor(color.view.texture)?;
-                if !texture
-                    .usage
-                    .contains(crate::metal::abi::TextureUsage::RENDER_TARGET)
+                // Unknown usage admits rendering, as the pass's plan does.
+                if !texture.usage.is_empty()
+                    && !texture
+                        .usage
+                        .contains(crate::metal::abi::TextureUsage::RENDER_TARGET)
                 {
                     continue;
                 }
@@ -958,6 +1060,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     clear: attachment.clear,
                     store_action: attachment.store_action,
                     memoryless: attachment.memoryless,
+                    zeroed: attachment.zeroed,
                     averaged: attachment.averaged,
                     follows_depth: attachment.follows_depth,
                 })
@@ -1447,7 +1550,24 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// command buffer's segments before its first wait nothing promises yet
     /// are submitted; the rest, and work whose arguments are unread, hold
     /// only their queue's later work.
+    ///
+    /// Work the kernel driver never saw goes first, and while it still does
+    /// not take it the rest stays held, in order.
     fn advance(&mut self) -> Result<()> {
+        while let Some(unsent) = self.queue.unsent.pop_front() {
+            if self.lost {
+                return Err(Error::DeviceLost);
+            }
+            match self.send(unsent) {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(Error::DeviceLost) => return Err(Error::DeviceLost),
+                // Settled with its own command buffer
+                // ([`Self::take_submit_failure`]): it is no answer to
+                // whichever later call sent it again.
+                Err(_) => {}
+            }
+        }
         let mut blocked: Vec<[u64; 2]> = Vec::new();
         let mut index = 0;
         while index < self.queue.held.len() {
@@ -1493,6 +1613,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // A refused submission is settled with its command buffer so
             // waits end; only a driver-reported loss loses the device.
             self.submit_and_settle(held)?;
+            if !self.queue.unsent.is_empty() {
+                return Ok(());
+            }
             // What it signals may have readied work passed over.
             if !blocked.is_empty() {
                 blocked.clear();
@@ -1508,6 +1631,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     fn submits_now(&self, held: &Held) -> bool {
         let order = [held.key, held.queue];
         !self.lost
+            && self.queue.unsent.is_empty()
             && held.step == 0
             && !self
                 .queue
@@ -1655,20 +1779,55 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// Drivers with a submit thread name a refused submission by its signals
     /// and still make them; ANV returns an allocation failure from execbuf
     /// without either, so the waits would otherwise never end. A driver that
-    /// reports actual loss still loses the device.
+    /// reports actual loss still loses the device. A submission the kernel
+    /// driver never saw is no failure: [`Self::advance`] makes it again.
     fn submit_and_settle(&mut self, held: Held) -> Result<()> {
         let state = self.submission_state(&held);
-        match self.submit_held(held) {
-            Ok(()) => Ok(()),
-            Err(error) if error == Error::DeviceLost => {
-                self.lost = true;
-                Err(error)
+        match self.prepare_held(held) {
+            Ok(held) => {
+                let tries = 0;
+                let unsent = Unsent { held, state, tries };
+                if self.queue.unsent.is_empty() {
+                    self.send(unsent).map(drop)
+                } else {
+                    self.queue.unsent.push_back(unsent);
+                    Ok(())
+                }
             }
-            Err(error) => {
-                self.refuse_submission(state, error);
-                Err(error)
-            }
+            Err(error) => Err(self.settle(state, error)),
         }
+    }
+
+    /// Submits prepared work; false when the kernel driver never saw it,
+    /// which keeps it first in line. The boot processor, which runs the
+    /// kernel driver, may be held for a second by one firmware method: on a
+    /// TECNO K15S (i5-13420H) each such loss ended WindowServer (stambha
+    /// issue #147).
+    fn send(&mut self, mut unsent: Unsent) -> Result<bool> {
+        match self.backend.submit(&unsent.held.segments) {
+            Ok(()) => {
+                self.share_submitted(unsent.held.serial);
+                Ok(true)
+            }
+            Err(Error::NotTaken) if unsent.tries + 1 < UNSENT_TRIES => {
+                unsent.tries += 1;
+                self.queue.unsent.push_front(unsent);
+                Ok(false)
+            }
+            Err(Error::NotTaken) => Err(self.settle(unsent.state, Error::DeviceLost)),
+            Err(error) => Err(self.settle(unsent.state, error)),
+        }
+    }
+
+    /// Settles a submission that failed with `error`, which it answers: a
+    /// loss loses the device, any other fails its command buffer.
+    fn settle(&mut self, state: SubmissionState, error: Error) -> Error {
+        if error == Error::DeviceLost {
+            self.lost = true;
+        } else {
+            self.refuse_submission(state, error);
+        }
+        error
     }
 
     /// The flight's counts, completion and named signals before `held` is
@@ -1732,7 +1891,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 flight.track = Track::Done;
             }
         }
-        self.queue.timeline_serial = state.timeline_serial;
+        // Work tracked behind it may signal the timeline past that.
+        if self.queue.unsent.is_empty() {
+            self.queue.timeline_serial = state.timeline_serial;
+        }
         for (semaphore, value) in signals {
             self.note_reached_event(semaphore, value);
         }
@@ -1750,11 +1912,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     }
 
     /// Makes held segments' binds, reading indirect regions from the copies
-    /// of their arguments, and submits the segments. Metal leaves regions
+    /// of their arguments, and tracks the segments as submitted, for
+    /// [`Self::send`] to submit next. Metal leaves regions
     /// outside a texture undefined, as it does textures destroyed while in
     /// use, and counts past the buffer's end; none maps anything. A count
     /// past [`MAP_INDIRECT_MAPPINGS`] maps that many and is reported.
-    fn submit_held(&mut self, mut held: Held) -> Result<()> {
+    fn prepare_held(&mut self, mut held: Held) -> Result<Held> {
         for (segment, mapping) in core::mem::take(&mut held.mappings) {
             let request = match mapping {
                 Mapping::Request(request) => request,
@@ -1823,16 +1986,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 .is_some_and(|segment| !segment.signals.is_empty()),
             "a submission ends with a signal"
         );
-        self.backend.submit(&held.segments)?;
-        self.share_submitted(held.serial);
-        Ok(())
+        Ok(held)
     }
 
     /// Waits for the held work through `serial` whose arguments are being
-    /// copied to be submitted; `false` when a step's wait times out. Work
-    /// waiting for an event stays held: only a signal readies it.
+    /// copied to be submitted; `false` when a step's wait times out, or
+    /// while the kernel driver takes no submission. Work waiting for an
+    /// event stays held: only a signal readies it.
     fn submit_held_through(&mut self, serial: u64, timeout: u64) -> Result<bool> {
         self.advance()?;
+        if !self.queue.unsent.is_empty() {
+            return Ok(false);
+        }
         let steps = self.queue.steps;
         while let Some(step) = self
             .queue
@@ -1850,6 +2015,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 return Ok(false);
             }
             self.advance()?;
+            if !self.queue.unsent.is_empty() {
+                return Ok(false);
+            }
         }
         Ok(true)
     }
@@ -1974,7 +2142,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     ///
     /// [`fault_dump::MAX_PROGRESS`]: crate::metal::fault_dump::MAX_PROGRESS
     pub(super) fn unfinished_progress(&mut self) -> Vec<(u64, crate::metal::fault_dump::Progress)> {
-        use crate::metal::fault_dump::{MAX_PROGRESS, Progress};
+        use crate::metal::fault_dump::MAX_PROGRESS;
         let mut progress = Vec::new();
         let unfinished = self
             .queue
@@ -1985,39 +2153,37 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             let Some((pool, marks)) = &flight.times else {
                 continue;
             };
-            let count = marks.spans.len();
-            let mut stamps = alloc::vec![None; count + 1];
-            let found = match self.backend.query_progress(*pool, 0, &mut stamps) {
-                Err(error) => Progress::Unreadable(format!("{error:?}")),
-                Ok(()) => match stamps.iter().take_while(|stamp| stamp.is_some()).count() {
-                    0 => Progress::NotStarted,
-                    written if written > count => Progress::Ended { count },
-                    written => {
-                        let index = written - 1;
-                        let pipelines = marks.spans[index]
-                            .iter()
-                            .filter_map(|&bound| flight.pipelines.get(usize::from(bound)))
-                            .map(|&pipeline| {
-                                let label = match pipeline {
-                                    BoundPipeline::Render(id) => format!("render {id}"),
-                                    BoundPipeline::Compute(id) => format!("compute {id}"),
-                                };
-                                let entries = self.pipelines.entries(pipeline).unwrap_or_default();
-                                format!("{label} ({})", super::gpu_times::names(entries))
-                            })
-                            .collect();
-                        Progress::Stopped {
-                            index,
-                            count,
-                            shape: marks.shapes[index].hang_detail(),
-                            pipelines,
-                        }
-                    }
-                },
-            };
+            let found = span_progress(
+                &mut self.backend,
+                &self.pipelines,
+                *pool,
+                marks,
+                &flight.pipelines,
+            );
             progress.push((flight.serial, found));
         }
         progress
+    }
+
+    /// The command buffer the driver reported complete though the GPU never
+    /// ended it, and where it stopped, while none after it ended whole.
+    pub(super) fn ended_by_reset(&self) -> Option<&(u64, crate::metal::fault_dump::Progress)> {
+        self.queue.ended_by_reset.as_ref()
+    }
+
+    /// Notes command buffer `serial`, reported complete with timestamps
+    /// missing, where they show a span begun and never ended.
+    fn note_ended_by_reset(
+        &mut self,
+        serial: u64,
+        pool: QueryPool,
+        marks: &Marks,
+        bound: &[BoundPipeline],
+    ) {
+        let progress = span_progress(&mut self.backend, &self.pipelines, pool, marks, bound);
+        if matches!(progress, crate::metal::fault_dump::Progress::Stopped { .. }) {
+            self.queue.ended_by_reset = Some((serial, progress));
+        }
     }
 
     /// Submits ready held work, retires completed command buffers and
@@ -2074,15 +2240,22 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 .any(|flight| flight.serial == serial && flight.track != Track::Done)
     }
 
+    /// Whether a submission the kernel driver never saw waits to go again.
+    pub fn unsent(&self) -> bool {
+        !self.queue.unsent.is_empty()
+    }
+
     /// Whether some connection's completion differs from the device's:
-    /// work is held, or completes on the late timeline.
+    /// work is held, or completes on the late timeline. Work the kernel
+    /// driver never saw is held too: only a poll submits it again.
     pub fn holds(&self) -> bool {
-        self.queue.in_flight.iter().any(|flight| {
-            matches!(
-                flight.track,
-                Track::Held | Track::Started(_) | Track::Late(_)
-            )
-        })
+        !self.queue.unsent.is_empty()
+            || self.queue.in_flight.iter().any(|flight| {
+                matches!(
+                    flight.track,
+                    Track::Held | Track::Started(_) | Track::Late(_)
+                )
+            })
     }
 
     /// The connections with command buffers held for an event, oldest
@@ -2433,6 +2606,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     Ok(true) => {
                         let times = [read[0], read[read.len() - 1]];
                         self.keep_times(flight.serial, Some(times));
+                        self.queue
+                            .ended_by_reset
+                            .take_if(|(serial, _)| *serial < flight.serial);
                         let frequency = u128::from(self.capabilities.timestamp_frequency);
                         let ns =
                             |ticks: u64| (u128::from(ticks) * 1_000_000_000 / frequency) as u64;
@@ -2505,9 +2681,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                             spans,
                         );
                     }
-                    Ok(false) => self.keep_times(flight.serial, None),
+                    Ok(false) => {
+                        self.keep_times(flight.serial, None);
+                        self.note_ended_by_reset(flight.serial, pool, &marks, &flight.pipelines);
+                    }
                     Err(error) => {
                         self.keep_times(flight.serial, None);
+                        self.note_ended_by_reset(flight.serial, pool, &marks, &flight.pipelines);
                         outcome = outcome.and(Err(error));
                     }
                 }

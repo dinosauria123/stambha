@@ -90,6 +90,8 @@ option_set! {
         /// Framebuffer reads reach single-sample attachments alone
         /// (`Capabilities::single_sample_storage`).
         const SINGLE_SAMPLE_STORAGE = 1 << 40;
+        /// `supportsExtendedXR10Formats`.
+        const EXTENDED_RANGE_SURFACES = 1 << 41;
     }
 }
 
@@ -382,6 +384,7 @@ impl Block {
             fragment_tests: has(Flags::FRAGMENT_TESTS),
             stencil_export: has(Flags::STENCIL_EXPORT),
             stencil_follows_depth: has(Flags::STENCIL_FOLLOWS_DEPTH),
+            extended_range_surfaces: has(Flags::EXTENDED_RANGE_SURFACES),
             counter_sampling,
             sparse_volumes: has(Flags::SPARSE_VOLUMES),
             sparse_samples: formats(
@@ -640,6 +643,7 @@ impl Capabilities {
             .with(Flags::FRAGMENT_TESTS, self.fragment_tests)
             .with(Flags::STENCIL_EXPORT, self.stencil_export)
             .with(Flags::STENCIL_FOLLOWS_DEPTH, self.stencil_follows_depth)
+            .with(Flags::EXTENDED_RANGE_SURFACES, self.extended_range_surfaces)
             .with(Flags::SPARSE_VOLUMES, self.sparse_volumes)
             .with(
                 Flags::SINGLE_TEXEL_ALIGNMENT,

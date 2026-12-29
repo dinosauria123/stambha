@@ -187,6 +187,45 @@ fn an_alc256_laptop_plays_on_its_speaker_unless_headphones_are_in() {
     );
 }
 
+/// A Conexant speaker pin with EAPD, as on the CX11880/SN6140 laptops whose
+/// route was refused (pin 0x17), is routed without naming EAPD, which the
+/// codec's setup switches; an ALC256's and a plain codec's still name it.
+#[test]
+fn a_pins_eapd_is_named_only_where_the_codec_does_not_switch_it_itself() {
+    const OUT: u32 = 1 << 4;
+    const HEADPHONE: u32 = 1 << 3;
+    const EAPD: u32 = 1 << 16;
+    let conexant = CodecSetup::Conexant(hda::ConexantReport {
+        codec_id: 0x14f1_5098,
+        revision_id: 0x0010_0100,
+        subsystem_id: 0,
+        function_group: 1,
+        eapd_mode: hda::ConexantEapdMode::Global,
+        eapd: alloc::vec![(0x17, 2)],
+        single_adc_amplifier: false,
+    });
+    let options = |headphone, eapd| PinOptions::Playback { headphone, eapd };
+    for (role, caps, headphone) in [
+        (OutputRole::Speaker, OUT | EAPD, false),
+        (OutputRole::Headphone, OUT | HEADPHONE | EAPD, true),
+    ] {
+        assert_eq!(
+            playback_options(&conexant, role, caps),
+            options(headphone, None)
+        );
+        for setup in [alc256(None, Some(0x14)), CodecSetup::Standard] {
+            assert_eq!(
+                playback_options(&setup, role, caps),
+                options(headphone, Some(true))
+            );
+        }
+    }
+    assert_eq!(
+        playback_options(&CodecSetup::Standard, OutputRole::Speaker, OUT | HEADPHONE),
+        options(false, None)
+    );
+}
+
 #[test]
 fn a_desktop_plays_on_its_line_out_and_a_plugged_headphone_first() {
     let pins = hda::OutputPins {

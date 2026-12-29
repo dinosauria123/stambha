@@ -528,6 +528,11 @@ pub fn info(text: &str) {
     with(|state| state.line(Mark::Info, text));
 }
 
+/// A line of its own for something that went well, with no step to end.
+pub fn passed(text: &str) {
+    with(|state| state.line(Mark::Ok, text));
+}
+
 /// A warning line of its own, with no step to end, as for what an earlier
 /// start left.
 pub fn warning(text: &str) {

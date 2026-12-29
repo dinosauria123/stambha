@@ -11,6 +11,8 @@ use crate::wifi::{
 };
 use core::mem::ManuallyDrop;
 const OS_MCC_SOURCE: u8 = 9;
+/// `MCC_RESP_ILLEGAL`: the firmware did not take the country asked for.
+const ILLEGAL: u32 = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CountryIoError {
     Unavailable,
@@ -432,23 +434,35 @@ impl<Q: BootIo, B: BiosIo, O: CountryIo> Ax200Country<'_, Q, B, O> {
                     .channel_observations(inventory)
                     .map_err(Ax200CountryError::Inventory)?;
                 let requested = self.request.unwrap().country;
-                // The CNVi bring-up takes the world domain as the firmware's own
-                // answer, whichever country was asked for and whatever the
-                // status says of it (PR #48; a 8086:a0f0 answers "IN" with
-                // "00"). The channels are then the firmware's world channels.
-                let world_fallback = self.cnvi_bring_up()
-                    && profile.country == *b"00"
-                    && (requested != *b"00" || profile.status == 4);
+                // The world domain is the firmware's own answer, whichever
+                // country was asked for and whatever the status says of it
+                // (PR #48; a 8086:a0f0 answers "IN" with "00"). The channels
+                // are then the firmware's world channels.
+                let world_fallback =
+                    profile.country == *b"00" && (requested != *b"00" || profile.status == ILLEGAL);
+                // The firmware kept the country it had, as an AX200 asked for
+                // the country it already reports does. Linux's
+                // `iwl_mvm_update_mcc` reads no status: the profile that came
+                // back stands.
+                let kept = profile.status == ILLEGAL && profile.country == requested;
+                // MCC_UPDATE can come back with no channels: status 1 (profile
+                // unchanged), or status 4 (the country asked for was not
+                // taken), as the AX210's world fallback has.
+                // Reuse the channels from the init-time MCC response so the
+                // scan plan isn't empty.
+                if self.channels.is_empty() && (profile.status == 1 || world_fallback || kept) {
+                    self.channels = self.board.scan.mcc.channels().to_vec();
+                }
                 if profile.country != requested && !world_fallback {
                     return Err(Ax200CountryError::CountryMismatch {
                         requested,
                         returned: profile.country,
                     });
                 }
-                if !matches!(profile.status, 0 | 1) && !world_fallback {
+                if !matches!(profile.status, 0 | 1) && !world_fallback && !kept {
                     return Err(Ax200CountryError::Rejected(profile.status));
                 }
-                if !world_fallback && profile.source != OS_MCC_SOURCE {
+                if !world_fallback && !kept && profile.source != OS_MCC_SOURCE {
                     return Err(Ax200CountryError::SourceMismatch(profile.source));
                 }
                 self.check_selection()?;

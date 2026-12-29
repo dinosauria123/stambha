@@ -70,6 +70,35 @@ fn first_exhaustion_reports_once_without_allocating() {
     assert!(capture(&heap, layout).is_none());
 }
 
+/// The page arenas do without a block the heap cannot give, so the stop's
+/// first failure named their 32 MiB on unknown001723's PC and never what
+/// stopped it.
+#[test]
+fn the_last_failure_is_kept_beside_the_first() {
+    let heap = Heap::new();
+    let mut ram = Ram([0; 32768]);
+    // SAFETY: fresh exclusive aligned stack storage outlives this heap.
+    unsafe { heap.initialize(ram.0.as_mut_ptr(), ram.0.len()) };
+    assert_eq!(heap.last_failure(), None);
+    let arena = Layout::from_size_align(32 << 20, 4 << 20).unwrap();
+    let ends = Layout::from_size_align(65_536, 16).unwrap();
+    // SAFETY: valid nonzero layouts, neither of which this heap can hold.
+    unsafe {
+        assert!(heap.alloc(arena).is_null());
+        assert!(heap.alloc(ends).is_null());
+    }
+    let first = heap.first_failure().unwrap();
+    assert_eq!((first.bytes, first.align), (32 << 20, 4 << 20));
+    let last = heap.last_failure().unwrap();
+    assert_eq!((last.bytes, last.align), (65_536, 16));
+    let mut text = Text::new();
+    write!(&mut text, "{last}").unwrap();
+    assert_eq!(
+        text.as_str(),
+        " (the last one it had no room for: 65536 bytes aligned to 16)"
+    );
+}
+
 #[test]
 fn held_metadata_reports_unavailable_once() {
     let heap = Heap::new();

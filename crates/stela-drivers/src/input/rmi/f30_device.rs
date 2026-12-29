@@ -48,11 +48,6 @@ impl<X: Transport, A: Attention, T: Timer> Device<X, A, T> {
             }
             let address = Self::register(self.f01.ok_or(Error::MissingF01)?.control, 1)?;
             self.transport.write(address, &mask)?;
-            let mut actual = buffer(mask.len())?;
-            self.transport.read(address, &mut actual)?;
-            if actual != mask {
-                return Err(Error::ConfigurationRejected);
-            }
             self.irq_mask = mask;
             self.f30 = engines;
             Ok(())

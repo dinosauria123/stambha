@@ -12,6 +12,17 @@ use alloc::{string::String, vec::Vec};
 use core::ops::BitOr;
 use stela_driver_core::firmware::smbios::{Observation, SystemIdentity};
 
+/// Whether the boot turned APST off on every NVMe controller
+/// ([`Quirks::for_boot`]).
+static APST_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Turn APST off on every NVMe controller attached from here on, as Linux's
+/// `nvme_core.default_ps_max_latency_us=0` does; set by the boot before its
+/// disks start.
+pub fn set_apst_off(off: bool) {
+    APST_OFF.store(off, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// A set of Linux `NVME_QUIRK_*` flags this driver acts on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Quirks(u16);
@@ -64,6 +75,18 @@ impl Quirks {
 
     pub fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    /// `NO_APST` on every controller where the boot turned APST off
+    /// ([`set_apst_off`]): `--nvme-apst-off`, or a start after one whose
+    /// NVMe disk fell off PCIe, as Linux's
+    /// `nvme_core.default_ps_max_latency_us=0`.
+    pub fn for_boot() -> Self {
+        if APST_OFF.load(core::sync::atomic::Ordering::Relaxed) {
+            Self::NO_APST
+        } else {
+            Self::NONE
+        }
     }
 
     /// The quirks `nvme_id_table` gives a PCI ID. As there, the first entry

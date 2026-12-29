@@ -2367,7 +2367,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     self.release_sparse(image)?;
                     self.defer(Object::Image(image));
                 }
-                if let Some(image) = texture.second_plane {
+                // A one-plane extended-range surface's second view is of its
+                // one image.
+                if let Some(image) = texture.second_plane
+                    && texture.image != Some(image)
+                {
                     self.defer(Object::Image(image));
                 }
                 if let Some(copy) = texture.cpu_copy {

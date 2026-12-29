@@ -131,6 +131,53 @@ pub fn adopt(recorded: bool, found: &[bool]) -> Adopted {
     }
 }
 
+/// Why the menu offers no macOS on a PC whose disks do hold a macOS
+/// partition of Stela's. The menu says so in place of "no disk is chosen":
+/// a PC with a whole macOS then showed only Install macOS, which erases it,
+/// and not a word about the partition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotOffered {
+    /// Several partitions start macOS and the USB records none.
+    Several,
+    /// The USB records another disk or partition, which is not there.
+    OtherDisk,
+    /// The partition's install did not finish, or its NVRAM holds it in
+    /// recovery mode.
+    Unfinished,
+    /// The partition holds no installed system.
+    NoSystem,
+    /// What the partition holds could not be read.
+    Unread,
+}
+
+impl NotOffered {
+    /// The two lines the menu shows.
+    pub fn screen(self) -> &'static str {
+        match self {
+            Self::Several => {
+                "This PC has more than one macOS, and this USB does not know which one to \
+                 start.\nIf they are on separate disks, disconnect the other one and start again."
+            }
+            Self::OtherDisk => {
+                "This PC has a macOS partition, but this USB is set up for another one.\nMaking \
+                 the USB again with Stambha lets it find the macOS on this PC."
+            }
+            Self::Unfinished => {
+                "This PC has a macOS partition, but its install did not finish.\nInstall macOS \
+                 can install it again."
+            }
+            Self::NoSystem => {
+                "This PC has a macOS partition, but no installed macOS was found on it.\nInstall \
+                 macOS can install it again."
+            }
+            Self::Unread => {
+                "This PC has a macOS partition, but it could not be read.\nInstall macOS would \
+                 erase it: save the log with `stambha log` and ask for help first."
+            }
+        }
+    }
+}
+
 /// The disk a startup choice takes: `disk` as the record names it, or as
 /// it was `found` on the PC's disks. A found partition is the macOS
 /// choice's alone (`mac`), so no other choice, an update among them,
@@ -324,6 +371,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_macos_partition_that_is_not_offered_says_why_in_two_short_lines() {
+        for why in [
+            NotOffered::Several,
+            NotOffered::OtherDisk,
+            NotOffered::Unfinished,
+            NotOffered::NoSystem,
+            NotOffered::Unread,
+        ] {
+            let lines: alloc::vec::Vec<_> = why.screen().lines().collect();
+            assert_eq!(lines.len(), 2, "{why:?}");
+            assert!(lines[0].starts_with("This PC has "), "{why:?}");
+            assert!(lines.iter().all(|line| line.len() <= 90), "{lines:?}");
+        }
+    }
 
     #[test]
     fn a_slow_disk_is_marked_but_not_refused() {

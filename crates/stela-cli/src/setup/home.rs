@@ -178,6 +178,25 @@ pub(super) fn sticks(environment: &Environment<'_>) -> Result<Vec<Stick>> {
     Ok(sticks)
 }
 
+/// Why a disk the user may have plugged in is not among the sticks: those
+/// this computer reports as built in, which setup never offers, whatever
+/// they are. `None` without one.
+fn built_in(environment: &Environment<'_>) -> Result<Option<String>> {
+    let names: Vec<String> = environment
+        .host
+        .disks()?
+        .into_iter()
+        .filter(|disk| !disk.erasable() && disk.bytes != 0)
+        .map(|disk| format!("{} ({})", disk.name, host::bytes_text(disk.bytes)))
+        .collect();
+    Ok((!names.is_empty()).then(|| {
+        format!(
+            "Never offered, because this computer reports them as built in, not as USB: {}.",
+            names.join(", ")
+        )
+    }))
+}
+
 /// What `disk` holds. A record that cannot be read, and an EFI partition
 /// that cannot be mounted to look for one, are told apart from no record.
 fn classify(environment: &Environment<'_>, disk: host::Disk) -> Stick {
@@ -341,6 +360,11 @@ pub(super) fn run(environment: &Environment<'_>, request: Request) -> Result<()>
         let sticks = sticks(environment)?;
         let (text, due) = report(&sticks);
         print!("{text}");
+        if sticks.is_empty()
+            && let Some(others) = built_in(environment)?
+        {
+            println!("{others}");
+        }
         if !due {
             return Ok(());
         }
@@ -374,6 +398,9 @@ fn look(environment: &Environment<'_>, request: Request) -> Result<()> {
             break sticks;
         }
         ui.warning("No USB stick found. Plug in a stick of 8 GB or more.")?;
+        if let Some(others) = built_in(environment)? {
+            ui.info(&others)?;
+        }
         let rows = super::ui::rows(&[("Look again", ""), ("Quit", "")]);
         if ui.select("Look again?", &rows, 0)? == 1 {
             return quit(ui);

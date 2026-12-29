@@ -81,6 +81,12 @@ impl<L: Link, C: Clock> Stack<L, C> {
     pub(super) fn ipv6_native_ready(&self) -> bool {
         self.ipv6_admitted(|address| !unique_local(address) && !transition(address))
     }
+    /// Whether the interface has an address that reaches past its link: an
+    /// IPv4 lease or address set by hand, or an admitted IPv6 one with a
+    /// default route.
+    pub fn addressed(&self) -> bool {
+        self.config.is_some() || self.ipv6_ready()
+    }
     /// Lines for the adapter's log once [`Self::automatic`] gave it an
     /// address: the DHCPv4 exchange when it has no IPv4 lease, so a log of
     /// an IPv6-only start says whether any offer came; and, when the
@@ -201,9 +207,21 @@ impl<L: Link, C: Clock> Stack<L, C> {
             self.probe_nonce = self.probe_nonce.wrapping_add(1);
             let mut nonce = [0; 6];
             nonce.copy_from_slice(&self.probe_nonce.to_le_bytes()[..6]);
-            self.phy
+            // A link with one transfer in flight (a phone's USB tethering:
+            // RNDIS, NCM or ECM) refuses the next frame as busy while the
+            // DHCP discover is still going out. The address stays a
+            // candidate and its probe goes out at a later poll, as a full
+            // queue's frame would; failing here failed the whole adapter
+            // with "transmit ring full" before any DHCP reply.
+            match self
+                .phy
                 .link
-                .transmit(&dad::solicitation(self.phy.link.mac().0, address, nonce))?;
+                .transmit(&dad::solicitation(self.phy.link.mac().0, address, nonce))
+            {
+                Ok(()) => {}
+                Err(LinkError::Busy) => break,
+                Err(error) => return Err(error.into()),
+            }
             // DAD is asynchronous: every normal poll still services DHCP,
             // DNS/TCP, router lifetimes and unrelated received frames.
             let until = self.now()?.saturating_add(1_000_000);
@@ -473,6 +491,73 @@ pub(super) mod tests {
         stack.probe_ipv6().unwrap();
         assert!(stack.phy.approved_ipv6.is_empty());
         now.set(3_000_000);
+        stack.probe_ipv6().unwrap();
+        assert_eq!(stack.phy.approved_ipv6, [stack.phy.local_ipv6]);
+        assert_eq!(stack.phy.link.transmissions, 1);
+    }
+    /// mariesolace's Samsung phone over USB tethering (RNDIS, 0.6.7 beta 1):
+    /// the USB link holds one transfer in flight, so the DAD probe sent
+    /// right after the DHCP discover was refused as busy and failed the
+    /// adapter ("transmit ring full; frames sent=1"). A busy link only
+    /// delays the probe to the next poll; its DAD interval starts when it
+    /// goes out.
+    #[test]
+    fn a_busy_link_delays_the_dad_probe_instead_of_failing() {
+        use alloc::rc::Rc;
+        use core::cell::Cell;
+        struct LogicalClock(Rc<Cell<u64>>);
+        impl Clock for LogicalClock {
+            fn now_us(&self) -> Result<u64, ClockError> {
+                Ok(self.0.get())
+            }
+        }
+        struct OneInFlight {
+            busy: usize,
+            refused: usize,
+            transmissions: usize,
+        }
+        impl Link for OneInFlight {
+            fn mac(&self) -> stela_drivers::net::Mac {
+                stela_drivers::net::Mac([2, 0, 0, 0, 0, 2])
+            }
+            fn transmit(&mut self, frame: &[u8]) -> Result<(), LinkError> {
+                assert_eq!(frame[54], 135);
+                if self.busy > 0 {
+                    self.busy -= 1;
+                    self.refused += 1;
+                    return Err(LinkError::Busy);
+                }
+                self.transmissions += 1;
+                Ok(())
+            }
+            fn receive(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
+                Ok(None)
+            }
+        }
+        let now = Rc::new(Cell::new(0));
+        let mut stack = Stack::new(
+            OneInFlight {
+                busy: 2,
+                refused: 0,
+                transmissions: 0,
+            },
+            LogicalClock(now.clone()),
+            7,
+        )
+        .unwrap();
+        stack.probe_ipv6().unwrap();
+        stack.probe_ipv6().unwrap();
+        assert!(stack.phy.probes.is_empty());
+        now.set(500_000);
+        stack.probe_ipv6().unwrap();
+        assert_eq!(
+            (stack.phy.link.refused, stack.phy.link.transmissions),
+            (2, 1)
+        );
+        now.set(1_499_999);
+        stack.probe_ipv6().unwrap();
+        assert!(stack.phy.approved_ipv6.is_empty());
+        now.set(1_500_000);
         stack.probe_ipv6().unwrap();
         assert_eq!(stack.phy.approved_ipv6, [stack.phy.local_ipv6]);
         assert_eq!(stack.phy.link.transmissions, 1);

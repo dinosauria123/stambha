@@ -2,6 +2,20 @@
 //! gpio behavior tests.
 use super::*;
 
+/// SigmaTel's setup owns EAPD too, so its routes leave it out, and there is
+/// nothing left to switch once one is configured.
+#[test]
+fn the_setup_owns_eapd_and_leaves_no_output_to_switch() {
+    let mut fixture = Fixture::new();
+    let model = device(0x8384_7690);
+    let mut controller = create(&model, &mut fixture, config()).unwrap();
+    let graph = controller.enumerate_codec(0).unwrap();
+    assert!(controller.initialize_codec(&graph).unwrap().owns_eapd());
+    let before = access_counts(&model);
+    controller.enable_codec_outputs(&graph).unwrap();
+    assert_eq!(access_counts(&model), before);
+}
+
 #[test]
 fn startup_gpio_and_duplex() {
     for id in [

@@ -195,6 +195,29 @@ fn all_original_modern_profiles_preserve_gpio_numbering_and_community_boundaries
     assert!(Profile::from_acpi("INT33FC", None).is_none());
 }
 
+/// The 800 series chipset of Arrow Lake-S and -HX, Linux's Meteor Point-S:
+/// its groups start 32 GPIOs apart, whatever their size.
+#[test]
+fn an_800_series_chipsets_gpios_are_meteor_point_s_pads() {
+    let profile = Profile::from_acpi("INTC1084", None).unwrap();
+    assert_eq!(profile.name(), "mtps_soc_data");
+    for (gpio, pad) in [
+        (0, Some(0)),
+        (24, Some(24)),   // the last of GPP_D
+        (25, None),       // no pad before GPP_R
+        (32, Some(25)),   // GPP_R
+        (192, Some(115)), // GPP_B_0
+        (448, Some(241)), // GPP_E_0
+        (470, Some(263)),
+        (471, None),
+        (512, Some(278)), // GPP_F
+        (591, Some(338)), // the last of the CPU's JTAG pads
+        (592, None),
+    ] {
+        assert_eq!(profile.gpio_to_pad(gpio), pad, "GPIO {gpio}");
+    }
+}
+
 #[test]
 fn gpio_direction_latch_input_and_preserved_firmware_gpio_request() {
     let (mut controller, state, drops) = setup(&[0, 1], 0x94);

@@ -1176,6 +1176,76 @@ fn child_reset_identity_negotiation_input_and_stop_remain_separate_from_parent()
     }
 }
 #[test]
+fn a_reclaimed_mouse_port_starts_the_pointer_behind_the_touchpad_again() {
+    let (mut c, h) = child_target(true, true);
+    c.initialize().unwrap();
+    c.initialize_synaptics_mouse().unwrap();
+    c.hand_mouse_to_companion().unwrap();
+    c.reclaim_mouse().unwrap();
+    assert_eq!(c.synaptics_child_protocol(), Some(MouseProtocol::Explorer));
+    c.poll_synaptics().unwrap();
+    emit(&h, Port::Mouse, &wrapped([0x09, 2, 3, 0x31]));
+    assert!(
+        c.poll_synaptics()
+            .unwrap()
+            .child_inputs
+            .contains(&Input::Motion { dx: 2, dy: -3 })
+    );
+}
+#[test]
+fn a_pointer_that_does_not_start_again_leaves_the_reclaimed_touchpad_working() {
+    let (mut c, h) = child_target(true, true);
+    c.initialize().unwrap();
+    c.initialize_synaptics_mouse().unwrap();
+    c.hand_mouse_to_companion().unwrap();
+    h.borrow_mut()
+        .synaptics
+        .as_mut()
+        .unwrap()
+        .child
+        .as_mut()
+        .unwrap()
+        .bad_bat = Some(0xfc);
+    c.reclaim_mouse().unwrap();
+    assert!(c.is_ready());
+    assert_eq!(c.synaptics_child_protocol(), None);
+    c.poll_synaptics().unwrap();
+    emit(&h, Port::Mouse, &new_packet(2000, 2500, 50, 5, 1));
+    assert!(
+        c.poll_synaptics()
+            .unwrap()
+            .inputs
+            .contains(&Input::MouseButtons(1))
+    );
+}
+#[test]
+fn a_pointer_that_restarts_behind_the_touchpad_leaves_both_working() {
+    let (mut c, h) = child_target(true, true);
+    c.initialize().unwrap();
+    c.initialize_synaptics_mouse().unwrap();
+    c.poll_synaptics().unwrap();
+    emit(&h, Port::Mouse, &wrapped([0xaa, 0, 0, 0]));
+    c.poll_synaptics().unwrap();
+    assert!(c.is_ready());
+    emit(&h, Port::Mouse, &new_packet(2000, 2500, 50, 5, 1));
+    emit(&h, Port::Mouse, &wrapped([0x09, 2, 3, 0x31]));
+    let input = c.poll_synaptics().unwrap();
+    assert!(input.inputs.contains(&Input::MouseButtons(1)));
+    assert!(
+        input
+            .child_inputs
+            .contains(&Input::Motion { dx: 2, dy: -3 })
+    );
+}
+#[test]
+fn a_mouse_port_without_a_started_pointer_is_reclaimed_without_one() {
+    let (mut c, _) = child_target(true, true);
+    c.initialize().unwrap();
+    c.hand_mouse_to_companion().unwrap();
+    c.reclaim_mouse().unwrap();
+    assert_eq!(c.synaptics_child_protocol(), None);
+}
+#[test]
 fn bound_child_blocks_raw_mutations_but_explicit_input_release_preserves_live_routing() {
     let (mut c, h) = child_target(false, false);
     c.initialize().unwrap();

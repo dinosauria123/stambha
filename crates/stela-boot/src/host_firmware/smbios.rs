@@ -4,6 +4,7 @@
 //! DSP0134 §5.2 authorize reading their published tables. Never use this after
 //! root replacement/EBS, or for undescribed/reserved/MMIO/protected memory.
 use crate::paging::PAGE;
+use core::sync::atomic::Ordering;
 use stela_boot_core::host_resources::smbios::{
     Capture, Failure, Span, Stage, capture_with, failure, grant, select,
 };
@@ -109,10 +110,9 @@ fn record_board(capture: &Capture) {
     };
     // The memory devices' sizes, speeds and channels (`HOST MEMORY
     // MODULES`); no serial number, asset tag or part number is read.
-    crate::output::arguments(format_args!(
-        "{}",
-        stela_boot_core::host_speed::memory(&bytes[length..]).line()
-    ));
+    let memory = stela_boot_core::host_speed::memory(&bytes[length..]);
+    crate::output::arguments(format_args!("{}", memory.line()));
+    super::INSTALLED.store(memory.installed().unwrap_or(0), Ordering::Relaxed);
     let Ok(system) = identity(parsed, &bytes[length..]) else {
         return;
     };

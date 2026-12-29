@@ -13,6 +13,17 @@ fn staged(free: u64, cores: usize, runners: usize) -> Result<Sizes> {
     sizes(free, cores, runners, GpuMemory::Own)
 }
 
+/// [`staged`] with the heap rule [`sizes`] gives a host of `free` bytes with
+/// no integrated GPU: the low-memory profile's ([`HeapRule::LOW`]) on small
+/// hosts.
+fn staged_as_sized(free: u64, cores: usize, runners: usize) -> Result<Sizes> {
+    let estimate = estimate_for(free, cores, runners, HeapRule::engine(low_memory(free)))?;
+    if estimate.guest >= GUEST_FLOOR {
+        return Ok(estimate);
+    }
+    sizes(free, cores, runners, GpuMemory::Own)
+}
+
 /// Free RAM a PC of `installed` GiB shows Stela: firmware keeps about 3 %.
 fn free(installed: u64) -> u64 {
     installed * GIB / 32 * 31
@@ -701,7 +712,7 @@ fn the_window_takes_the_code_budget_first_and_the_guest_keeps_its_dram() {
         for runners in [2, 4, 8, 16] {
             let free = free(installed);
             let (Ok(before), Ok(after)) = (
-                staged(free, runners, runners),
+                staged_as_sized(free, runners, runners),
                 sizes(free, runners, runners, GpuMemory::Own),
             ) else {
                 continue;
@@ -739,10 +750,11 @@ fn the_window_takes_the_code_budget_first_and_the_guest_keeps_its_dram() {
 /// Heap, code, pool, guest, GPU share and bound MiB for hosts whose Metal
 /// device is an integrated GPU, at 8 PEs. The bound ([`page_bound`]) is the
 /// share and the heap's slack past what the engine keeps, one pool:
-/// - the 8 GiB VM (`HOST MEMORY free=7354M`) and an 8 GiB host keep the
-///   guest's floor; the heap's floor beside an integrated GPU
-///   ([`SHARED_HEAP_FLOOR`]) leaves the GPU 1356 and 1938 MiB where it had
-///   780 and 1362;
+/// - the 8 GiB VM (`HOST MEMORY free=7354M`) and an 8 GiB host, on the
+///   low-memory profile, take the guest down to its least (2816 MiB) as
+///   their GPU's room is under [`GPU_FLOOR`]; with the heap's floor beside
+///   an integrated GPU ([`SHARED_HEAP_FLOOR`]) that leaves the GPU 1676 and
+///   2258 MiB where the guest's floor left it 1356 and 1938;
 /// - the 12 GiB VM of the AMD port's first run (`free=10842M heap=3300M
 ///   code=688M pool=710M guest=6144M`, where the heap ran out holding the
 ///   GPU's pages) gives it a quarter, 2.6 GiB, and its guest 450 MiB more;
@@ -770,8 +782,8 @@ fn integrated_gpu_hosts_split_as_expected() {
     assert_eq!(
         split,
         [
-            [2048, 496, 382, 3072, 1356, 1356],
-            [2048, 496, 382, 3072, 1938, 1938],
+            [2032, 480, 350, 2816, 1676, 1676],
+            [2032, 480, 350, 2816, 2258, 2258],
             [2160, 640, 592, 4740, 2710, 2710],
             [4224, 1040, 724, 7324, 2560, 3968],
             [4880, 1792, 866, 19374, 4832, 6144],
@@ -851,6 +863,32 @@ fn a_host_short_of_an_integrated_gpus_least_share_is_refused() {
         "this PC has 5.0 GB of RAM free; Stambha needs at least 6 GB free: 2.75 GB for macOS \
          and the rest for its own memory and the graphics built into the processor"
     );
+}
+
+/// A PC short of RAM whose firmware keeps gigabytes for the integrated GPU
+/// is told of it where giving them back is enough, and only there.
+#[test]
+fn a_large_carve_out_is_named_where_it_is_what_lacks() {
+    let refusal = |free: u64, carve_out: u64| {
+        let plan = GpuPlan {
+            carve_out,
+            ..GpuPlan::from(GpuMemory::Shared)
+        };
+        sizes(free, 8, 8, plan).unwrap_err().to_string()
+    };
+    let told = refusal(4750 * MIB, 2 * GIB);
+    assert!(
+        told.contains("keeps 2.0 GB of RAM for the graphics"),
+        "{told}"
+    );
+    for (free, carve_out) in [
+        (4750 * MIB, 0),
+        (4750 * MIB, MEASURED_CARVE_OUT),
+        (3 * GIB, 2 * GIB),
+    ] {
+        let told = refusal(free, carve_out);
+        assert!(!told.contains("BIOS"), "{told}");
+    }
 }
 
 /// The pack never takes from an integrated GPU's bound: what it leaves still
@@ -1079,16 +1117,18 @@ fn a_discrete_gpus_pages_are_held_to_the_heaps_spare() {
 #[test]
 fn small_hosts_move_their_kept_code_into_the_window() {
     for (free, window, heap, kept) in [
-        // From 496 MiB of window and 2800 MiB of heap (394 of it kept code and decoded records).
-        (free(8), 624, 2672, 137),
+        // On the low-memory profile the heap first grows from the guest,
+        // down to the guest's floor, and its kept code with it.
+        (free(8), 672, 3794, 206),
         // The 12 GiB VM with 10808 MiB free: from 672, 3266 and 459.
         (10808 * MIB, 816, 3122, 171),
         // From 992, 4576 and 643.
         (free(16), 1200, 4368, 227),
         // What the 12 GiB VM's parts are sized from beside an integrated
         // GPU's 3280 MiB share and 2 MiB aperture (11528 MiB free with the
-        // pack's 720 MiB lent to the share): from 512, 2816 and 396.
-        (8246 * MIB, 640, 2688, 140),
+        // pack's 720 MiB lent to the share), on the low-memory profile:
+        // its heap grown from the guest first.
+        (8246 * MIB, 704, 3904, 192),
     ] {
         let sizes = sizes(free, 8, 8, GpuMemory::Own).unwrap();
         assert_eq!(
@@ -1108,10 +1148,10 @@ fn small_hosts_move_their_kept_code_into_the_window() {
 #[test]
 fn a_chosen_window_trades_with_the_guest_down_to_its_floor() {
     for (installed, sized, requested, chosen) in [
-        // The 8 GiB host's guest (4112 MiB) has 1040 MiB above its floor:
-        // 512 MiB more window and 512 MiB of records.
-        (8, 624, 2048, 1136),
-        (8, 624, 512, 512),
+        // The 8 GiB host, on the low-memory profile, gave its guest's DRAM
+        // above the floor to the heap: no window past the sized one fits.
+        (8, 672, 2048, 672),
+        (8, 672, 512, 512),
         (16, 1200, 2048, 2048),
         (16, 1200, 768, 768),
         (32, 1776, 2048, 2048),
@@ -1190,11 +1230,27 @@ fn a_pack_read_on_demand_splits_its_room_between_the_window_and_the_guest() {
             grown + CODE_ALIGNMENT > most.min(top.saturating_sub(before.code.window)),
             "{gib} GiB"
         );
+        assert_eq!((after.pool, after.kept), (before.pool, before.kept));
+        if low_memory(free - held - PACK_MARGIN) {
+            // On the low-memory profile the rest goes to the heap, up to its
+            // target at the window, the guest keeping its floor.
+            assert_eq!(
+                after.heap + after.guest,
+                before.heap + before.guest + room - grown,
+                "{gib} GiB"
+            );
+            assert!(after.guest >= GUEST_FLOOR, "{gib} GiB");
+            let target = at_window(HEAP_TARGET, after.code.window);
+            assert!(
+                after.heap == target || after.guest < GUEST_FLOOR + ALIGNMENT,
+                "{gib} GiB: {after:?}"
+            );
+            continue;
+        }
         // The guest gets the rest, never less than it had.
         assert_eq!(after.guest, before.guest + room - 2 * grown);
         assert!(after.guest >= before.guest);
         assert_eq!(after.heap, before.heap + grown);
-        assert_eq!((after.pool, after.kept), (before.pool, before.kept));
     }
     // No room, no change.
     let free = free(12);
@@ -1258,14 +1314,16 @@ fn an_integrated_gpus_share_leaves_the_guest() {
         free(32),
     ]
     .map(split);
-    // heap, share, bound, guest (MiB): the 8 GiB VM and host keep the
-    // guest's floor and give the GPU what is above it; the 12 GiB VM's
+    // heap, share, bound, guest (MiB): the 8 GiB VM and host, on the
+    // low-memory profile, take the guest down to the least, as their GPU's
+    // room is under a desktop's, and give the GPU what is above it; the 12
+    // GiB VM's
     // measured free RAM, a 12 GiB host, 16 and 32 GiB hosts.
     assert_eq!(
         rows,
         [
-            [2048, 1356, 1356, 3072],
-            [2048, 1938, 1938, 3072],
+            [2032, 1676, 1676, 2816],
+            [2032, 2258, 2258, 2816],
             [2160, 2712, 2712, 4750],
             [2208, 2976, 2976, 5362],
             [4224, 2560, 3968, 7324],
@@ -1402,12 +1460,13 @@ fn sizes_of_plan(free: u64, plan: GpuPlan) -> Sizes {
     sizes(free, 8, 8, plan).unwrap()
 }
 
-/// What the room costs the guest, by host: nothing on 16 and 32 GiB PCs,
-/// whose heaps hold it already; on the small hosts the heap's spare past its
+/// What the room costs the guest, by host: nothing on a 16 GiB PC, whose
+/// heap holds it already; a 32 GiB PC has the RAM for a whole desktop's
+/// ([`FALLBACK_DESKTOP`]) and gives it; on the small hosts the heap's spare past its
 /// own need is brought to 768M, as far as the guest's floor allows. A plan
 /// without such a GPU (a release, NVK alone) is unchanged.
 #[test]
-fn the_room_for_an_integrated_gpu_costs_only_small_hosts_guest_ram() {
+fn the_room_for_an_integrated_gpu_costs_the_guest_ram_only_where_there_is_plenty() {
     let cost = |memory, free: u64| {
         let plan = GpuPlan {
             memory,
@@ -1440,20 +1499,77 @@ fn the_room_for_an_integrated_gpu_costs_only_small_hosts_guest_ram() {
     // 12 GiB VM, 16 and 32 GiB PCs.
     let rows = fallback_hosts()
         .map(|(_, free)| [cost(GpuMemory::Own, free), cost(GpuMemory::Display, free)]);
+    // The 8 GiB VM and PC, on the low-memory profile, grow their heap from
+    // the guest to its floor, which holds the 768M with no room taken.
     // The code budget ([`code_budget`]) leaves a smaller heap, so the room
-    // is measured against that heap: the small hosts take more of it, and the
+    // is measured against that heap, and the
     // 12 GiB VM, whose heap held the 768M before the budget, takes 348M of
     // room at no cost to its guest.
     assert_eq!(
         rows,
         [
-            [[584, 464, 768], [328, 264, 768]],
-            [[568, 420, 768], [312, 220, 768]],
+            [[0, 0, 852], [0, 0, 884]],
+            [[0, 0, 1370], [0, 0, 1402]],
             [[348, 0, 780], [92, 0, 780]],
             [[0, 0, 1944], [0, 0, 2184]],
-            [[0, 0, 2456], [0, 0, 2712]],
+            [[2784, 2752, 4096], [2528, 2498, 4096]],
         ]
     );
+}
+
+/// OmAjitJadhav's 32 GB laptop (#149, `HOST MEMORY free=31008M`): the RTX
+/// 5080 the plan gave the Metal device was refused, and the Intel GPU drew
+/// in 2712 MiB of a 5136 MiB heap that ran out. The region now holds a
+/// desktop's pages beside what the engine keeps at its window, the guest
+/// 20 GiB.
+#[test]
+fn a_pc_with_plenty_of_ram_keeps_a_whole_desktop_for_the_integrated_gpu_that_may_draw() {
+    let plan = GpuPlan {
+        memory: GpuMemory::Display,
+        aperture: 2 * MIB,
+        bounded: false,
+        fallback: true,
+        carve_out: 0,
+    };
+    let sizes = sizes(31008 * MIB, 8, 8, plan).unwrap();
+    let region = sizes.heap + sizes.gpu + sizes.fallback;
+    assert_eq!(page_bound(&sizes, plan.memory), FALLBACK_DESKTOP);
+    assert_eq!(
+        region - FALLBACK_DESKTOP,
+        engine_keeps(sizes.code.window),
+        "{}",
+        region / MIB
+    );
+    assert_eq!(
+        [sizes.fallback, sizes.guest].map(|b| b / MIB),
+        [2528, 20668]
+    );
+    let line = plan.describe(&sizes);
+    assert!(
+        line.contains(
+            "the heap takes 2528M more, as this PC has the RAM to hold a whole desktop (4096M)"
+        ),
+        "{line}"
+    );
+    // Its pack's room moves the window and its block records alike.
+    let roomy = sizes_with_room(31008 * MIB, 8, 8, 640 * MIB, plan).unwrap();
+    assert_eq!(page_bound(&roomy, plan.memory), FALLBACK_DESKTOP);
+    // A larger PC's pages never have less than without the room.
+    for installed in [32, 48, 64, 96, 128] {
+        for memory in [GpuMemory::Own, GpuMemory::Display] {
+            let with = GpuPlan { memory, ..plan };
+            let without = GpuPlan {
+                fallback: false,
+                ..with
+            };
+            let bound = |plan| page_bound(&sizes_of_plan(free(installed), plan), memory);
+            assert!(bound(with) >= bound(without), "{installed} GiB, {memory:?}");
+            assert!(
+                bound(with) >= FALLBACK_DESKTOP,
+                "{installed} GiB, {memory:?}"
+            );
+        }
+    }
 }
 
 /// A plan without an integrated GPU that may draw instead, as a release
@@ -1666,7 +1782,7 @@ fn the_plans_line_names_the_room_for_an_integrated_gpu() {
 /// heap follow the host's RAM, not its PEs, so each PE past 8 takes only
 /// its own 2 MiB of code and its share of the pool. A 16 GiB PC keeps
 /// macOS 9538 MiB on 8 PEs, 9522 MiB on 16 and 9488 MiB on 24; an 8 GiB PC
-/// keeps it above its floor on 24. A host too small for macOS's floor is
+/// keeps it at its floor, the heap taking the rest. A host too small for macOS's floor is
 /// refused whatever its PE count, by the same shortfall.
 #[test]
 fn more_pes_take_little_of_the_guest_and_a_host_short_of_its_floor_is_refused() {
@@ -1675,17 +1791,21 @@ fn more_pes_take_little_of_the_guest_and_a_host_short_of_its_floor_is_refused() 
         (16, 12, 9530),
         (16, 16, 9522),
         (16, 24, 9488),
-        (8, 16, 4096),
-        (8, 24, 3824),
+        // On the low-memory profile the guest's DRAM past its floor is the
+        // heap's.
+        (8, 16, 3072),
+        (8, 24, 3072),
     ] {
         let sizes = sizes(free(installed), runners, runners, GpuMemory::Own).unwrap();
         assert_eq!(sizes.guest, guest * MIB, "{installed} GiB, {runners} PEs");
         assert!(sizes.guest >= GUEST_FLOOR);
-        assert_eq!(
-            sizes.code.window,
-            sizes_of_window(installed),
-            "{installed} GiB, {runners} PEs"
-        );
+        if !low_memory(free(installed)) {
+            assert_eq!(
+                sizes.code.window,
+                sizes_of_window(installed),
+                "{installed} GiB, {runners} PEs"
+            );
+        }
     }
     for runners in [8, 16, 24] {
         let refusal = sizes(free(6), runners, runners, GpuMemory::Own)
@@ -1706,7 +1826,6 @@ fn more_pes_take_little_of_the_guest_and_a_host_short_of_its_floor_is_refused() 
 /// finds at every PE count of an `installed` GiB host.
 fn sizes_of_window(installed: u64) -> u64 {
     match installed {
-        8 => 624 * MIB,
         16 => 1200 * MIB,
         _ => unreachable!(),
     }
@@ -1722,8 +1841,9 @@ fn sizes_of_window(installed: u64) -> u64 {
 /// 16 GB PCs 2.4 and 2.6 GiB, as before the heap and the share were one
 /// pool, and their guests 0.5 and 1.15 GiB past [`GUEST_ROOM`], the heap's
 /// slack past its floor holding part of the bound; 8 GB PCs, whose share is
-/// what the guest's floor leaves, tell it 633 and 1069 MiB where they told
-/// it 188 and 637, the heap's lower floor beside an integrated GPU. 32 GB
+/// what the guest's least leaves on the low-memory profile, tell it 873 and
+/// 1309 MiB where the guest's floor left 633 and 1069 (188 and 637 before
+/// the heap's lower floor beside an integrated GPU). 32 GB
 /// PCs stop at the ceiling's 6 GiB, which tells Metal 4.1 GiB.
 #[test]
 fn a_16_gb_pcs_metal_device_works_in_a_quarter_of_its_ram() {
@@ -1750,8 +1870,8 @@ fn a_16_gb_pcs_metal_device_works_in_a_quarter_of_its_ram() {
     assert_eq!(
         rows,
         [
-            [2048, 3072, 1356, 633],
-            [2048, 3072, 1938, 1069],
+            [2032, 2816, 1676, 873],
+            [2032, 2816, 2258, 1309],
             [2160, 4750, 2712, 1650],
             [2208, 5362, 2976, 1848],
             [4160, 6686, 3710, 2398],
@@ -1816,11 +1936,13 @@ fn low_ram_pcs_split_as_expected() {
     assert_eq!(
         rows,
         [
-            // 8 GB: the integrated GPU's bound 1098 MiB where it was 522; the
-            // NVIDIA card's PC as before; a 2 GiB carve-out's bound reaches
-            // its 1 GiB target, and the guest gets the rest.
+            // 8 GB: the integrated GPU's bound 1418 MiB where it was 522,
+            // the guest at its least on the low-memory profile (1098 MiB
+            // at the guest's floor); the NVIDIA card's PC as before; a 2 GiB
+            // carve-out's bound reaches its 1 GiB target, and the guest gets
+            // the rest.
             [
-                [3072, 1098, 1098, 2048],
+                [2816, 1418, 1418, 2032],
                 [3072, 256, 0, 2592],
                 [3136, 1024, 1024, 2048]
             ],
@@ -1831,10 +1953,11 @@ fn low_ram_pcs_split_as_expected() {
                 [7790, 1096, 2504, 4240]
             ],
             // 32 GB: the guest 1.27 GiB past the 17240 MiB it had; beside an
-            // NVIDIA card 0.9 GiB more (22178 MiB before at this free RAM).
+            // NVIDIA card a whole desktop's room for the integrated GPU
+            // ([`FALLBACK_DESKTOP`]), 2498 MiB of the guest's.
             [
                 [18538, 4832, 6144, 4880],
-                [23060, 256, 0, 4880],
+                [20562, 256, 0, 4880],
                 [20056, 3296, 4608, 4880]
             ],
         ]
@@ -1902,15 +2025,21 @@ fn the_heap_floor_follows_the_gpu_stack() {
 #[test]
 fn a_host_short_of_the_floor_boots_macos_with_the_least() {
     let shared = GpuPlan::from(GpuMemory::Shared);
-    let at_floor = plan(6451 * MIB, 8, 8, shared, GUEST_FLOOR).unwrap();
+    let at_floor = plan(6451 * MIB, 8, 8, shared, GUEST_FLOOR, true).unwrap();
     let floor_bound = at_floor.map_or(0, |sizes| page_bound(&sizes, GpuMemory::Shared));
     assert!(floor_bound < GPU_STARVED);
     let acer = sizes(6451 * MIB, 8, 8, shared).unwrap();
     assert!((GUEST_LEAST..GUEST_FLOOR).contains(&acer.guest));
     assert!(page_bound(&acer, GpuMemory::Shared) > floor_bound);
-    // The 8 GB i5-10400 keeps 3 GiB.
+    // The 8 GB i5-10400, on the low-memory profile, gives its GPU the
+    // guest's DRAM down to the least: its room was under a desktop's.
     let i5 = sizes(7098 * MIB, 8, 8, shared).unwrap();
-    assert_eq!(i5.guest, GUEST_FLOOR);
+    assert!((GUEST_LEAST..GUEST_FLOOR).contains(&i5.guest), "{i5:?}");
+    let i5_floor = plan(7098 * MIB, 8, 8, shared, GUEST_FLOOR, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(i5_floor.guest, GUEST_FLOOR);
+    assert!(page_bound(&i5, GpuMemory::Shared) > page_bound(&i5_floor, GpuMemory::Shared));
     // A discrete GPU's host short of the floor boots at the least too, and
     // one under that is refused, naming it.
     let own = (5000..8000)
@@ -1960,4 +2089,195 @@ fn an_amd_carve_out_counts_as_the_gpus_memory() {
             page_bound(&plain, GpuMemory::Shared)
         );
     }
+}
+
+/// A plan with `memory` and an aperture's page tables of `aperture` MiB.
+fn tester_plan(memory: GpuMemory, aperture: u64) -> GpuPlan {
+    GpuPlan {
+        memory,
+        aperture: aperture * MIB,
+        bounded: false,
+        fallback: false,
+        carve_out: 0,
+    }
+}
+
+/// The 8 GB PCs of the 0.6.7 beta 1 reports, as their `HOST MEMORY` lines
+/// give their free RAM and PEs: heap, code, pool, guest, share and bound,
+/// MiB.
+/// - exbms (i5-9400F, Arc B580, `free=7408M`, 6 PEs): LLVM ran out of
+///   memory at 2318 MiB live of a 2624 MiB heap while the guest held 3806
+///   MiB; the heap now grows to 3396 MiB, the guest at its 3072 MiB floor;
+/// - florentinity_ (i3-1315U, UHD, `free=7136M`): WindowServer died with
+///   the GPU's 1136 MiB bound full and the guest at 3072 MiB; the guest goes
+///   to its least and the bound to 1456 MiB;
+/// - enzoredstone7313 (i7-11370H, Iris Xe, `free=6892M`): its guest was at
+///   the least already, so its 1212 MiB bound stays.
+#[test]
+fn eight_gb_testers_take_the_low_memory_profile() {
+    let row = |free: u64, cores: usize, plan: GpuPlan| {
+        let sizes = sizes(free * MIB, cores, cores, plan).unwrap();
+        assert!(low_memory(free * MIB));
+        [
+            sizes.heap,
+            sizes.code.bytes,
+            sizes.pool,
+            sizes.guest,
+            sizes.gpu,
+            page_bound(&sizes, plan.memory),
+        ]
+        .map(|bytes| bytes / MIB)
+    };
+    assert_eq!(
+        row(7408, 6, tester_plan(GpuMemory::Own, 34)),
+        [3396, 620, 286, 3072, 0, 972]
+    );
+    assert_eq!(
+        row(7136, 8, tester_plan(GpuMemory::Shared, 2)),
+        [2032, 480, 350, 2816, 1456, 1456]
+    );
+    assert_eq!(
+        row(6892, 8, tester_plan(GpuMemory::Shared, 2)),
+        [2032, 480, 350, 2816, 1212, 1212]
+    );
+    // Before the profile: the heap the Arc PC ran out of, and the GPU's
+    // bound the UHD PC filled.
+    let arc = budgeted_for(7408 * MIB - 34 * MIB, 6, 6, HeapRule::ENGINE).unwrap();
+    assert_eq!((arc.heap / MIB, arc.guest / MIB), (2624, 3806));
+    let uhd = plan(
+        7136 * MIB,
+        8,
+        8,
+        tester_plan(GpuMemory::Shared, 2),
+        GUEST_FLOOR,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(page_bound(&uhd, GpuMemory::Shared) / MIB, 1136);
+}
+
+/// The profile follows the free RAM alone, and a host past it plans as
+/// before: a 16 GB Meteor Lake laptop (`free=14584M`, 16 PEs) and 12 and 16
+/// GiB hosts are not on it.
+#[test]
+fn only_hosts_under_nine_gib_free_take_the_low_memory_profile() {
+    assert!(low_memory(LOW_MEMORY_FREE - 1));
+    assert!(!low_memory(LOW_MEMORY_FREE));
+    // A 12 GB PC's free RAM, whole and without its pack's sixteenth.
+    assert!(!low_memory(10_842 * MIB) && !low_memory(10_842 * MIB / 16 * 15));
+    for free in [free(12), 14584 * MIB, free(16), free(32)] {
+        assert!(!low_memory(free));
+        for memory in [GpuMemory::Own, GpuMemory::Shared] {
+            let plan = tester_plan(memory, 2);
+            let sized = sizes(free, 8, 8, plan).unwrap();
+            assert!(gpu_room(&sized, plan) >= GPU_STARVED);
+            if memory == GpuMemory::Own {
+                assert_eq!(
+                    sized,
+                    Sizes {
+                        aperture: 2 * MIB,
+                        ..budgeted_for(free - 2 * MIB, 8, 8, HeapRule::ENGINE).unwrap()
+                    }
+                );
+            }
+        }
+    }
+    assert_eq!(starved_under(true), GPU_FLOOR);
+    assert_eq!(starved_under(false), GPU_STARVED);
+}
+
+/// The boot log's `HOST MEMORY PROFILE` line names the profile and why.
+#[test]
+fn the_profile_line_says_which_profile_and_why() {
+    let arc = tester_plan(GpuMemory::Own, 34);
+    let sized = sizes(7408 * MIB, 6, 6, arc).unwrap();
+    assert_eq!(
+        describe_profile(7408 * MIB, &sized, arc),
+        "low memory: 7408M free, under 9216M; the heap is 3396M: it grows toward its 4192M \
+         target from the guest down to the guest's 3072M floor (above low memory, only down to \
+         6144M), and a pack's spare room goes to the heap, as Intel's shader compiler and LLVM \
+         ran 8 GB PCs' heaps out; the guest has 3072M"
+    );
+    let uhd = tester_plan(GpuMemory::Shared, 2);
+    let sized = sizes(7136 * MIB, 8, 8, uhd).unwrap();
+    assert_eq!(
+        describe_profile(7136 * MIB, &sized, uhd),
+        "low memory: 7136M free, under 9216M; the integrated GPU's room is 1456M: the guest \
+         goes down to 2816M wherever that gives the GPU more and its room is under the 2560M a \
+         desktop needs (above low memory, only under 1024M), and a pack's spare room goes to \
+         the GPU, as WindowServer died on 8 GB PCs with the GPU's memory full; the guest has \
+         2816M"
+    );
+    let sized = sizes(14584 * MIB, 16, 16, uhd).unwrap();
+    assert_eq!(
+        describe_profile(14584 * MIB, &sized, uhd),
+        "normal: 14584M free, at least the 9216M under which a PC (8 GB installed) is planned \
+         for low memory"
+    );
+}
+
+/// On the low-memory profile a pack's spare room goes to an integrated
+/// GPU's share up to a desktop's room, else to the heap up to its target;
+/// the guest keeps its floor and the parts still add up.
+#[test]
+fn a_low_memory_hosts_pack_room_goes_where_8_gb_pcs_ran_out() {
+    for (memory, free) in [
+        (GpuMemory::Shared, 7136 * MIB),
+        (GpuMemory::Own, 7408 * MIB),
+    ] {
+        let plan = tester_plan(memory, 2);
+        for room in [0, 64 * MIB, 256 * MIB, 512 * MIB] {
+            let before = sizes(free - room, 8, 8, plan).unwrap();
+            let after = sizes_with_room(free, 8, 8, room, plan).unwrap();
+            let total = |s: &Sizes| s.heap + s.code.bytes + s.pool + s.guest + s.gpu + s.aperture;
+            assert_eq!(total(&after), total(&before) + room, "{memory:?} {room}");
+            assert!(
+                after.guest >= before.guest.min(GUEST_FLOOR),
+                "{memory:?} {room}"
+            );
+            match memory {
+                GpuMemory::Shared => assert!(after.gpu >= before.gpu, "{memory:?} {room}"),
+                _ => assert!(after.heap >= before.heap, "{memory:?} {room}"),
+            }
+        }
+        // The window takes its part first; the rest goes to the GPU or the
+        // heap, not the guest, which stays where the plan put it.
+        let after = sizes_with_room(free, 8, 8, 512 * MIB, plan).unwrap();
+        let before = sizes(free - 512 * MIB, 8, 8, plan).unwrap();
+        let window = after.code.window - before.code.window;
+        assert!(after.guest < before.guest + ALIGNMENT, "{memory:?}");
+        match memory {
+            GpuMemory::Shared => {
+                assert!(after.gpu + 2 * window + ALIGNMENT > before.gpu + 512 * MIB)
+            }
+            _ => assert!(after.heap >= before.heap + window, "{before:?} {after:?}"),
+        }
+    }
+}
+
+/// An integrated GPU's arenas stay arenas up to its share past the
+/// low-memory profile: the 16 GB Meteor Lake laptop keeps its share's
+/// arenas; the 8 GB PCs and a discrete GPU's keep only a spare.
+#[test]
+fn an_integrated_gpus_arenas_stay_arenas_up_to_its_share() {
+    let shared = tester_plan(GpuMemory::Shared, 2);
+    let sized = sizes(14584 * MIB, 16, 16, shared).unwrap();
+    assert_eq!(
+        arena_keep(14584 * MIB, &sized, GpuMemory::Shared),
+        sized.gpu
+    );
+    assert!(sized.gpu >= 2 * GIB);
+    assert!(
+        describe_arena_keep(14584 * MIB, &sized, GpuMemory::Shared).starts_with(&format!(
+            "the integrated GPU's arenas of Linux's pages stay arenas once made, up to its {}M \
+             share",
+            sized.gpu >> 20
+        ))
+    );
+    let small = sizes(7136 * MIB, 8, 8, shared).unwrap();
+    assert_eq!(arena_keep(7136 * MIB, &small, GpuMemory::Shared), 0);
+    assert!(describe_arena_keep(7136 * MIB, &small, GpuMemory::Shared).contains("one pool"));
+    let own = sizes(free(16), 8, 8, GpuMemory::Own).unwrap();
+    assert_eq!(arena_keep(free(16), &own, GpuMemory::Own), 0);
 }

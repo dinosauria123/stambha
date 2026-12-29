@@ -9,9 +9,10 @@
 //! around the resources other functions were found with. This is narrower.
 //! It never moves or resizes a BAR the firmware assigned
 //! ([`unassigned`]), it never sizes another function's BAR (an assigned BAR
-//! counts as large as its alignment allows, [`assigned_extent`]), and it
-//! places nothing it cannot fit with room to spare: any doubt is a
-//! [`Refusal`] the caller reports, never a guess.
+//! counts as large as its alignment allows, [`assigned_extent`], and where
+//! that leaves no room as large as its root bridge's window can hold,
+//! [`Claims::rounds`]), and it places nothing it cannot fit with room to
+//! spare: any doubt is a [`Refusal`] the caller reports, never a guess.
 //!
 //! Everything here is arithmetic on bus addresses and parsing of firmware
 //! tables; nothing reads or writes a device.
@@ -230,6 +231,105 @@ pub fn assigned_extent(base: u64) -> Option<Range<u64>> {
     Some(base..base.saturating_add(most))
 }
 
+/// `extent` ([`assigned_extent`]) cut to what the window of `windows` its
+/// base lies in can hold: a BAR decodes nothing a bridge above it does not
+/// forward, so its size is at most the largest power of two that fits
+/// between its base and the window's end. `windows` are sorted and joined.
+/// A base outside every window keeps its whole extent.
+fn held(extent: &Range<u64>, windows: &[Range<u64>]) -> Range<u64> {
+    let room = windows
+        .iter()
+        .find(|window| window.contains(&extent.start))
+        .map(|window| window.end - extent.start);
+    match room.and_then(u64::checked_ilog2) {
+        Some(bits) => extent.start..extent.end.min(extent.start.saturating_add(1 << bits)),
+        None => extent.clone(),
+    }
+}
+
+/// `extent` ([`assigned_extent`]) of a BAR below a bridge with `windows`,
+/// cut to what the window its base lies in can hold ([`held`]): the bridge
+/// forwards it nothing more. A base outside them, as one below a bridge
+/// that decodes subtractively may be, keeps its whole extent.
+pub fn behind(extent: &Range<u64>, windows: &BridgeWindows) -> Range<u64> {
+    held(extent, &merged(&windows.ranges().collect::<Vec<_>>()))
+}
+
+/// Everything a placement goes around, by how surely each range is taken.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Claims {
+    /// Ranges known as they are: ACPI devices and tables, the memory map,
+    /// bridge windows and spans already reserved.
+    pub exact: Vec<Range<u64>>,
+    /// The extents ([`assigned_extent`]) of the BARs under the function's
+    /// own root bridge, each cut by the bridges above it ([`behind`]).
+    pub beside: Vec<Range<u64>>,
+    /// The extents of the BARs under every other root bridge.
+    pub elsewhere: Vec<Range<u64>>,
+    /// The windows other root bridges declare. No device decodes one as
+    /// such: the devices below that bridge are in the lists above.
+    pub others: Vec<Range<u64>>,
+}
+
+/// The rounds of [`Claims::rounds`].
+pub const ROUNDS: usize = 3;
+
+impl Claims {
+    /// The claims to place around, one list for each round, a later one for
+    /// when the one before leaves no room in the root bridge's own windows
+    /// `own`:
+    ///
+    /// 1. everything, each BAR at its whole extent;
+    /// 2. each BAR as large as its root bridge's window can hold. A BAR at
+    ///    a window's base is often aligned to more than the whole window,
+    ///    so its extent alone fills it: 0x80_0000_0000 counts as 512 GiB in
+    ///    the 128 GiB window of an Arrow Lake-HX PC's second root bridge;
+    /// 3. without the windows other root bridges declare, which may be the
+    ///    same ones as `own`.
+    ///
+    /// No round leaves out a BAR, a bridge window or reserved memory.
+    pub fn rounds(&self, own: &[Range<u64>]) -> [Vec<Range<u64>>; ROUNDS] {
+        let mut all = self.exact.clone();
+        all.extend(self.beside.iter().cloned());
+        all.extend(self.elsewhere.iter().cloned());
+        all.extend(self.others.iter().cloned());
+        let mine = merged(own);
+        // A BAR below another root bridge may lie in a window reaching past
+        // this one's.
+        let mut any = own.to_vec();
+        any.extend(self.others.iter().cloned());
+        let any = merged(&any);
+        let mut without = self.exact.clone();
+        without.extend(self.beside.iter().map(|extent| held(extent, &mine)));
+        without.extend(self.elsewhere.iter().map(|extent| held(extent, &any)));
+        let mut cut = without.clone();
+        cut.extend(self.others.iter().cloned());
+        [all, cut, without]
+    }
+
+    /// The claim that takes the most of `window`, with what made it.
+    pub fn widest(&self, window: &Range<u64>) -> Option<(Range<u64>, &'static str)> {
+        [
+            (&self.exact, "ACPI, the memory map or a PCI bridge"),
+            (&self.beside, "a BAR of the same root bridge, at most"),
+            (&self.elsewhere, "a BAR of another root bridge, at most"),
+            (&self.others, "another root bridge's window"),
+        ]
+        .into_iter()
+        .flat_map(|(ranges, by)| ranges.iter().map(move |range| (range.clone(), by)))
+        .map(|(range, by)| {
+            let taken = range
+                .end
+                .min(window.end)
+                .saturating_sub(range.start.max(window.start));
+            (taken, range, by)
+        })
+        .filter(|(taken, _, _)| *taken != 0)
+        .max_by_key(|(taken, _, _)| *taken)
+        .map(|(_, range, by)| (range, by))
+    }
+}
+
 /// A bridge's memory windows as its Type 1 header gives them.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BridgeWindows {
@@ -331,6 +431,9 @@ pub struct AcpiMemory {
     pub window: Option<Range<u64>>,
     /// The descriptor's bus-to-CPU translation.
     pub translation: u64,
+    /// A producer address descriptor: what a bridge passes on, even one of
+    /// zero length, which opens nothing.
+    pub producer: bool,
 }
 
 /// Why a `_CRS` buffer could not be read for its memory.
@@ -378,6 +481,7 @@ pub fn scan_memory(bytes: &[u8]) -> Result<Vec<AcpiMemory>, ScanError> {
                 .collect(),
             window: None,
             translation: 0,
+            producer: false,
         };
         match tag {
             // 24-bit memory range: minimum and maximum bases and the length
@@ -443,6 +547,7 @@ pub fn scan_memory(bytes: &[u8]) -> Result<Vec<AcpiMemory>, ScanError> {
                     claim,
                     window,
                     translation,
+                    producer,
                 });
             }
             _ => {}
@@ -576,6 +681,9 @@ pub struct Firmware {
     pub windows: Vec<Range<u64>>,
     /// Every other device's `_CRS` memory and the tables' ranges.
     pub claimed: Vec<Range<u64>>,
+    /// The windows the other root bridges' `_CRS` declare, apart from the
+    /// memory those bridges use themselves, which is in `claimed`.
+    pub others: Vec<Range<u64>>,
 }
 
 #[cfg(test)]

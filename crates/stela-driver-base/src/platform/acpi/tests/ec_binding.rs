@@ -85,6 +85,36 @@ mod ec_binding_tests {
         assert!(counts.destroyed.load(Ordering::Acquire));
     }
     #[test]
+    fn an_ec_field_wider_than_64_bits_moves_a_byte_at_a_time() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let (provider, counts) = fixture_ec(false);
+        // SAFETY: the fixture provider's tables and callbacks are valid, and the serial lock keeps
+        // this the only interpreter.
+        let session = unsafe { Session::start(provider, Mode::InterpreterOnly) }.unwrap();
+        let device = Device::discover(session.devices("PNP0C09").unwrap()[0]).unwrap();
+        let binding =
+            // SAFETY: the fixture's simulated EC owns these ports alone, and this test runs in
+            // process context.
+            unsafe { Binding::install(device, ec::Config::default(), Scope::Device) }.unwrap();
+        // A ThinkPad battery's 128-bit name field.
+        let name = *b"LNV-45N1767 SONY";
+        EC.lock().unwrap().as_mut().unwrap().ram[0x20..0x30].copy_from_slice(&name);
+        let mut read = [0; 16];
+        assert_eq!(binding.wide_region_for_test(0, 0x20, &mut read), 0);
+        assert_eq!(read, name);
+        let mut written = *b"0123456789abcdef";
+        assert_eq!(binding.wide_region_for_test(1, 0x40, &mut written), 0);
+        assert_eq!(
+            EC.lock().unwrap().as_ref().unwrap().ram[0x40..0x50],
+            written
+        );
+        // One that runs past the EC's 256 bytes is refused.
+        assert_ne!(binding.wide_region_for_test(0, 0xf8, &mut read), 0);
+        drop(binding);
+        session.shutdown().unwrap();
+        assert!(counts.destroyed.load(Ordering::Acquire));
+    }
+    #[test]
     fn native_installed_ec_each_failed_release_returns_its_own_completed_read() {
         use ec::binding::{Completion, Operation};
         let _serial = TEST_SERIAL.lock().unwrap();

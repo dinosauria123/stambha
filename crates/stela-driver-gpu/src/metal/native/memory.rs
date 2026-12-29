@@ -21,6 +21,9 @@ pub(super) enum Allocation {
     Whole {
         memory: vk::DeviceMemory,
         resource: bool,
+        /// The driver's memory it takes; zero for an import, whose pages
+        /// are another's.
+        bytes: u64,
     },
     Placed(Place),
 }
@@ -38,6 +41,8 @@ pub(super) struct Resolved {
 pub(super) struct Memories {
     entries: BTreeMap<u64, Allocation>,
     next: u64,
+    /// The driver's memory in whole allocations.
+    whole_bytes: u64,
     pub blocks: Blocks<vk::DeviceMemory>,
 }
 
@@ -47,6 +52,7 @@ impl Memories {
         Self {
             entries: BTreeMap::new(),
             next: 1,
+            whole_bytes: 0,
             blocks: Blocks::new(granularity),
         }
     }
@@ -54,12 +60,25 @@ impl Memories {
     pub(super) fn insert(&mut self, allocation: Allocation) -> Memory {
         let value = self.next;
         self.next += 1;
+        if let Allocation::Whole { bytes, .. } = allocation {
+            self.whole_bytes += bytes;
+        }
         self.entries.insert(value, allocation);
         Memory(value)
     }
 
     pub(super) fn remove(&mut self, memory: Memory) -> Option<Allocation> {
-        self.entries.remove(&memory.0)
+        let removed = self.entries.remove(&memory.0);
+        if let Some(Allocation::Whole { bytes, .. }) = removed {
+            self.whole_bytes -= bytes;
+        }
+        removed
+    }
+
+    /// The driver's memory these hold: the blocks, free places included,
+    /// and the whole allocations but for imports.
+    pub(super) fn held(&self) -> u64 {
+        self.blocks.block_total() + self.whole_bytes
     }
 
     pub(super) fn resolve(&self, memory: Memory) -> Option<Resolved> {

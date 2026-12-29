@@ -223,6 +223,7 @@ pub(crate) mod tests {
         let table = Table {
             disk_guid: disk_guid.parse().unwrap(),
             slots: Default::default(),
+            names: Default::default(),
             partitions: partitions.to_vec(),
         };
         for write in shared::encode(geometry(disk.identity()), &table).unwrap() {

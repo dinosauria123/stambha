@@ -98,6 +98,17 @@ void stela_libc_release(void *pointer, size_t size, size_t alignment)
 	(void)alignment;
 }
 
+void *stela_libc_reallocate(void *pointer, size_t old, size_t size, size_t alignment)
+{
+	char *grown = stela_libc_allocate(size, alignment);
+	if (!grown)
+		return NULL;
+	for (size_t at = 0; at < old; at++)
+		grown[at] = ((char *)pointer)[at];
+	stela_libc_release(pointer, old, alignment);
+	return grown;
+}
+
 void stela_libc_log(const char *text, size_t size)
 {
 	linux_call(LINUX_WRITE, 2, (long)text, (long)size, 0, 0, 0);

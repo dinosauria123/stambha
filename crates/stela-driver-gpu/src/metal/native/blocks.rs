@@ -18,6 +18,26 @@ const DEVICE_BLOCK_BYTES: u64 = 64 << 20;
 /// block lives.
 const SYSTEM_BLOCK_BYTES: u64 = 16 << 20;
 
+/// The largest resource placed in a block of a small share's pools
+/// (`small_pools`): a block is freed only once all of it is, and a few
+/// textures scattered over many blocks hold most of a small share. In a
+/// test of Setup's texture sizes, 354 MiB placed leave 350 MiB free in 64
+/// MiB blocks and 318 in 16 MiB ones that take up to half their size, and
+/// 108 so. The larger textures, which leave the holes, take memory of their
+/// own, which goes back whole; the device keeps destroyed ones for reuse (57
+/// 485 of 58 259 textures of an 8 GB PC's Setup were such), so few of them
+/// cost a kernel call.
+const SMALL_PLACED_BYTES: u64 = 4 << 20;
+
+/// The largest resource placed in blocks of `block_bytes`: half a block,
+/// and on a small share no more than [`SMALL_PLACED_BYTES`].
+pub(super) fn placed_bytes(block_bytes: u64, small: bool) -> u64 {
+    match small {
+        true => (block_bytes / 2).min(SMALL_PLACED_BYTES),
+        false => block_bytes / 2,
+    }
+}
+
 /// The size of the blocks of a memory type in a heap of `heap` bytes: at
 /// most an eighth of the heap, so a few blocks never hold most of it; zero
 /// when the heap is too small for blocks.
@@ -61,6 +81,9 @@ pub(super) struct Candidate {
     pub memory_type: u32,
     /// The size of this type's blocks; zero places nothing in blocks.
     pub block_bytes: u64,
+    /// The largest resource placed in a block, at most half a block; a
+    /// larger one takes memory of its own.
+    pub placed_bytes: u64,
     /// What mapped, non-coherent memory flushes and invalidates at a time
     /// (`nonCoherentAtomSize`), which places keep whole so an invalidate
     /// never discards another place's writes; 1 otherwise.
@@ -134,6 +157,10 @@ struct Block<M> {
     pool: Pool,
     memory: M,
     size: u64,
+    /// An outside job made this block for a call that has yet to place
+    /// anything in it. Trimming it before that call retries can send the
+    /// same job out again on every turn.
+    fresh: bool,
     /// The placed ranges by offset, with their sizes and tilings.
     ranges: BTreeMap<u64, (u64, Tiling)>,
 }
@@ -286,6 +313,7 @@ impl<M: Copy> Blocks<M> {
             },
             memory,
             size,
+            fresh: true,
             ranges: BTreeMap::new(),
         };
         self.blocks.insert(self.next, block);
@@ -298,7 +326,7 @@ impl<M: Copy> Blocks<M> {
     }
 
     /// The place `needs` asks of a block of `candidate`'s type; `None` when
-    /// it takes more than half a block.
+    /// it is larger than such a block takes.
     fn request(needs: Needs, candidate: &Candidate) -> Option<Request> {
         let atom = candidate.atom.max(1);
         let request = Request {
@@ -307,7 +335,9 @@ impl<M: Copy> Blocks<M> {
             tiling: needs.tiling,
         };
         let half = candidate.block_bytes / 2;
-        (request.alignment.is_power_of_two() && request.size <= half && request.alignment <= half)
+        (request.alignment.is_power_of_two()
+            && request.size <= half.min(candidate.placed_bytes)
+            && request.alignment <= half)
             .then_some(request)
     }
 
@@ -341,6 +371,7 @@ impl<M: Copy> Blocks<M> {
                     pool,
                     memory,
                     size: candidate.block_bytes,
+                    fresh: false,
                     ranges: BTreeMap::new(),
                 };
                 // A request of at most half a block, aligned to at most
@@ -352,10 +383,9 @@ impl<M: Copy> Blocks<M> {
                 (id, offset)
             }
         };
-        self.blocks
-            .get_mut(&block)?
-            .ranges
-            .insert(offset, (request.size, request.tiling));
+        let placed = self.blocks.get_mut(&block)?;
+        placed.fresh = false;
+        placed.ranges.insert(offset, (request.size, request.tiling));
         Some(Place {
             block,
             offset,
@@ -397,6 +427,23 @@ impl<M: Copy> Blocks<M> {
         self.own = self.own.saturating_sub(1);
     }
 
+    /// Discards each pool's spare before the share is checked again.
+    /// Only ranges released by normal retirement can leave a spare.
+    /// Returns backing bytes, which may stay charged until the driver
+    /// releases their pages.
+    pub(super) fn release_spares<S: Source<Memory = M>>(&mut self, source: &mut S) -> u64 {
+        let mut bytes = 0u64;
+        self.blocks.retain(|_, block| {
+            if block.fresh || !block.ranges.is_empty() {
+                return true;
+            }
+            bytes = bytes.saturating_add(block.size);
+            source.free(block.memory);
+            false
+        });
+        bytes
+    }
+
     /// Frees every empty block; answers how many.
     pub(super) fn release_empty<S: Source<Memory = M>>(&mut self, source: &mut S) -> usize {
         let before = self.blocks.len();
@@ -410,6 +457,11 @@ impl<M: Copy> Blocks<M> {
         before - self.blocks.len()
     }
 
+    /// The bytes of every block, free places included.
+    pub(super) fn block_total(&self) -> u64 {
+        self.blocks.values().map(|block| block.size).sum()
+    }
+
     /// Frees every block, placed resources or not.
     pub(super) fn release_all<S: Source<Memory = M>>(&mut self, source: &mut S) {
         for block in core::mem::take(&mut self.blocks).into_values() {
@@ -420,7 +472,7 @@ impl<M: Copy> Blocks<M> {
     pub(super) fn report(&self) -> MemoryBlocks {
         MemoryBlocks {
             blocks: self.blocks.len(),
-            block_bytes: self.blocks.values().map(|block| block.size).sum(),
+            block_bytes: self.block_total(),
             placed: self.blocks.values().map(|block| block.ranges.len()).sum(),
             placed_bytes: self.blocks.values().map(Block::used).sum(),
             own: self.own,

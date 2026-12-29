@@ -950,3 +950,16 @@ fn a_held_command_is_named_by_kind_first_block_and_blocks() {
         "read/3/2"
     );
 }
+
+/// The first failures' lines may be overwritten by the time a tester saves
+/// the log: a later burst is named too, once in ten seconds.
+#[test]
+fn a_disk_that_fails_again_later_gets_a_line_past_the_first_sixteen() {
+    let mut lines = FailureLines::default();
+    let logged: Vec<u64> = (0..300).filter_map(|_| lines.failed(5)).collect();
+    let expected: Vec<u64> = (1..=16).chain([32, 64, 128, 256]).collect();
+    assert_eq!(logged, expected);
+    assert_eq!(lines.failed(FAILURE_LINE_MICROS + 4), None);
+    assert_eq!(lines.failed(FAILURE_LINE_MICROS + 5), Some(302));
+    assert_eq!(lines.failed(FAILURE_LINE_MICROS + 6), None);
+}

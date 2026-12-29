@@ -167,6 +167,51 @@ fn a_lost_device_says_which_span_of_its_unfinished_work_never_ended() {
     );
 }
 
+/// cjcdzsc2007's Arc laptop: i915 reset the hung context, which reported
+/// its command buffer complete, and the next submission was the first to
+/// say the device was lost. The dump named only that next one, "not
+/// started"; it now names the one that hung, until a later one ends whole.
+#[test]
+fn the_command_buffer_a_reset_ended_is_named_as_the_one_the_gpu_was_running() {
+    let mut device = device();
+    let (id, serial) = dispatched(&mut device);
+    device.backend().queries_ready = false;
+    device.backend().queries_written = Some(1);
+    let timeline = device.timeline;
+    device.backend().complete(timeline, serial);
+    assert_eq!(device.poll(), Ok(serial));
+    let hung = device.ended_by_reset().map(|(serial, _)| *serial);
+    assert_eq!(hung, Some(serial));
+    device.mark_lost();
+    let lines = device.fault_dump(1);
+    assert!(
+        lines[1].starts_with(&format!(
+            "fault dump 1 command buffer {serial} is the one the GPU was running when it stopped"
+        )),
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].contains("span 0 of ") && lines[1].contains(&format!("binding compute {id}")),
+        "{lines:?}"
+    );
+}
+
+/// A command buffer that ended without its timestamps, then one that ended
+/// whole: the GPU went on, so an earlier one is no hang's.
+#[test]
+fn a_later_command_buffer_that_ended_whole_clears_the_one_a_reset_ended() {
+    let mut device = device();
+    let timeline = device.timeline;
+    for (ready, hung) in [(false, true), (true, false)] {
+        let (_, serial) = dispatched(&mut device);
+        device.backend().queries_ready = ready;
+        device.backend().queries_written = Some(1);
+        device.backend().complete(timeline, serial);
+        assert_eq!(device.poll(), Ok(serial));
+        assert_eq!(device.ended_by_reset().is_some(), hung);
+    }
+}
+
 /// Work the GPU finished is not what it was running when it was lost.
 #[test]
 fn finished_work_is_not_named() {

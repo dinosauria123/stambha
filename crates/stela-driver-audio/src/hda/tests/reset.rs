@@ -100,6 +100,54 @@ fn clock_gate_brackets_each_reset() {
     }
 }
 
+/// A clock gate bit that reads back other than written is gone on past and
+/// kept for the log, as Linux's `hda_intel_init_chip` writes CGCTL around
+/// the link reset and never reads it back: Meteor Lake and Arrow Lake
+/// controllers keep it ("PciResetControl { offset: 72 }", no sound).
+#[test]
+fn a_clock_gate_that_keeps_its_bit_is_gone_on_past_and_noted() {
+    // The bit kept clear after the enable. (One kept set through the reset
+    // is what this model refuses for Skylake, where the gate must be off.)
+    {
+        let mut fixture = Fixture::new();
+        let model = Model::new(16);
+        let (mut function, state) = reset_pci(&model);
+        state.borrow_mut().reject_enable = true;
+        let prepared = pci::tests::modern_prepared_model(function.address);
+        let registers =
+            // SAFETY: The PCI and register models are local to this test and have no firmware
+            // or concurrent device owner. A mismatched BDF is rejected before binding.
+            unsafe { prepared.bind_registers(&mut function, ModelRegisters(model.clone())) }
+                .unwrap();
+        let timer = model.borrow().clock.clone();
+        let mut controller =
+            // SAFETY: The adapter and clock use this test's synchronous register model.
+            // fixture keeps unique coherent DMA storage throughout controller use.
+            unsafe { Controller::new(registers, timer, &mut fixture.allocator, modern_config()) }
+                .map_err(|failure| failure.error)
+                .unwrap();
+        // Both writes were made, the reset between them.
+        let writes = state.borrow().writes.clone();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].0 & 0x40, 0);
+        assert_ne!(writes[1].0 & 0x40, 0);
+        let noted: alloc::vec::Vec<_> = controller
+            .registers
+            .control_readbacks()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(noted.len(), 1, "{noted:?}");
+        assert_eq!(noted[0].offset, 0x48);
+        assert_ne!(noted[0].wrote & 0x40, 0);
+        assert_ne!(noted[0].read & 0x40, noted[0].wrote & 0x40);
+        // A later reset notes it once.
+        controller.reinitialize().unwrap();
+        assert_eq!(controller.registers.control_readbacks().iter().count(), 1);
+        controller.verb(verb()).unwrap();
+    }
+}
+
 #[test]
 fn reset_control_failure_attempts_cleanup() {
     for fault in 0..5 {
@@ -107,8 +155,10 @@ fn reset_control_failure_attempts_cleanup() {
         let model = Model::new(16);
         let (mut function, state) = reset_pci(&model);
         match fault {
-            0 => state.borrow_mut().reject_disable = true,
-            1 => state.borrow_mut().reject_enable = true,
+            // The function goes away at the disable's read-back, then at the
+            // enable's.
+            0 => state.borrow_mut().failed_read = 2,
+            1 => state.borrow_mut().vanish_on_enable = true,
             2 => state.borrow_mut().failed_read = 1,
             3 => state.borrow_mut().failed_read = 2,
             _ => state.borrow_mut().failed_read = 3,
@@ -138,7 +188,7 @@ fn reset_control_failure_attempts_cleanup() {
         if fault == 3 {
             assert!(state.borrow().clock_reads >= 3);
         }
-        if fault == 0 || fault == 1 || fault == 4 {
+        if fault == 1 || fault == 4 {
             let writes = &state.borrow().writes;
             assert_eq!(writes.len(), 2);
             assert_eq!(writes[0].0 & 0x40, 0);
@@ -173,7 +223,7 @@ fn failed_reset_keeps_dma_until_recovery() {
         match fault {
             0 => model.borrow_mut().stream_stop_stuck = true,
             1 => model.borrow_mut().reset_exit_stuck = true,
-            _ => state.borrow_mut().reject_enable = true,
+            _ => state.borrow_mut().vanish_on_enable = true,
         }
         let error = controller.reinitialize().unwrap_err();
         if fault == 0 {
@@ -210,7 +260,8 @@ fn failed_reset_keeps_dma_until_recovery() {
             Err(Error::NeedsReset)
         );
         assert_eq!(access_counts(&model), before);
-        state.borrow_mut().reject_enable = false;
+        state.borrow_mut().vanish_on_enable = false;
+        state.borrow_mut().vanished = false;
         model.borrow_mut().reset_exit_stuck = false;
         model.borrow_mut().stream_stop_stuck = false;
         controller.reinitialize().unwrap();

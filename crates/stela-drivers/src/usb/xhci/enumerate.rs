@@ -839,7 +839,15 @@ impl Controller {
     ) -> Connected {
         let mut connected = Connected::default();
         let mut failure = None;
+        let mut tries = 0;
+        // Each device of a controller's start has the start's whole time:
+        // one that answers nothing took every later port with it, and a
+        // budget that passes in a wait ends the controller.
+        crate::budget::renew();
         for attempt in 0..PORT_INIT_TRIES {
+            if attempt > 0 && crate::budget::used_us() > PORT_START_US {
+                break;
+            }
             if let Some(id) = parent_id
                 && let Err(error) = a.with(|c| c.validate_topology_id(id))
             {
@@ -862,7 +870,10 @@ impl Controller {
                 }
                 Err(error) => failure = Some((attachment, scheme, error)),
             }
+            tries += 1;
         }
+        // What follows this device is not on its time.
+        crate::budget::renew();
         if let Some((attachment, scheme, (operation, error))) = failure {
             let portsc = a.with(|c| {
                 let at = c.port_offset(attachment.root_port);
@@ -871,7 +882,7 @@ impl Controller {
             failures.push((
                 format!(
                     "{location} speed={} root-portsc={portsc:#010x} {operation} (last of \
-                     {PORT_INIT_TRIES} tries, {})",
+                     {tries} tries, {})",
                     attachment.speed,
                     scheme.name()
                 ),
@@ -1335,7 +1346,8 @@ impl Controller {
                 "slot {slot} configuration {index} value={} validate",
                 head[5]
             ),
-            if bytes[..9] != head[..9] {
+            // The second read may come back shorter than the first.
+            if bytes.get(..9) != Some(&head[..9]) {
                 Err(BlockError::Unsupported(
                     "USB configuration header changed during enumeration",
                 ))

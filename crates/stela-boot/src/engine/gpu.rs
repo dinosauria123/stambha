@@ -550,6 +550,10 @@ fn call_for_work() {
         PUMPS.wakes_held.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    if may_move() && super::host_core::wake_if_sleeping() {
+        PUMPS.woken.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     if may_move() && call_idle_core() {
         PUMPS.woken.fetch_add(1, Ordering::Relaxed);
         return;
@@ -1095,6 +1099,10 @@ impl Host {
 
     fn report(&self, line: core::fmt::Arguments<'_>) {
         use stela_boot_core::repeated_lines::Verdict;
+        // The integrated GPU's clock, for the heartbeat.
+        if INTEGRATED_I915_DRAWS.load(core::sync::atomic::Ordering::Relaxed) {
+            stela_boot_core::gpu_clock::note(line);
+        }
         // A report made while one is being counted is written as it is.
         let verdict = self
             .repeats
@@ -3691,8 +3699,19 @@ pub(super) fn kexts() -> Vec<stela_loader::aux_kc::Kext<'static>> {
     Vec::new()
 }
 
+/// What sizes the display a GPU takes: `--display-size`'s setting, and the
+/// host's RAM, as a PC with 8 GB or less whose integrated GPU draws takes a
+/// smaller size of its panel ([`stela_boot_core::display_choice::choose`]).
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "nvk"), allow(dead_code))]
+pub(super) struct Sizing {
+    pub(super) setting: stela_boot_core::display_choice::Setting,
+    pub(super) ram: stela_boot_core::display_choice::Ram,
+}
+
 /// Takes the display for the GPUs [`open`] bound, in the monitor's own mode
-/// or else the firmware's `screen` size, and opens their Metal services. `firmware` names the PCI
+/// or else the firmware's `screen` size, or the size `size` gives
+/// ([`Sizing`]), and opens their Metal services. `firmware` names the PCI
 /// function that showed the firmware's picture, `None` when there was a
 /// picture whose function is unknown.
 ///
@@ -3701,7 +3720,7 @@ pub(super) fn kexts() -> Vec<stela_loader::aux_kc::Kext<'static>> {
 pub(super) fn serve(
     #[cfg_attr(not(feature = "nvk"), allow(unused_variables))] screen: Option<(usize, usize)>,
     #[cfg_attr(not(feature = "nvk"), allow(unused_variables))] firmware: Option<&str>,
-    #[cfg_attr(not(feature = "nvk"), allow(unused_variables))] size: Option<(u32, u32)>,
+    #[cfg_attr(not(feature = "nvk"), allow(unused_variables))] size: Sizing,
     #[cfg_attr(not(feature = "nvk"), allow(unused_variables))] fallback: &mut Fallback,
 ) {
     #[cfg(feature = "nvk")]
@@ -3726,6 +3745,11 @@ pub(super) fn serve(
                 display::take_from(from, wanted, shown, size);
             })
         });
+        // The display was sized for the GPU that was to draw; an integrated
+        // one that draws in its place may need a smaller one.
+        if let Some(drawing) = gate::served_gpu(0) {
+            super::storage::in_gpu_start(|| display::resize_for(drawing, wanted, size));
+        }
         report_drawer(&errors);
         super::storage::in_gpu_start(|| release_unshown(&errors));
     }
@@ -4033,6 +4057,14 @@ pub(super) fn panel_brightness(
             return;
         }
         report_backlight();
+        if acpi.is_some_and(|acpi| acpi.wmi_ec_backlight()) {
+            output::arguments(format_args!(
+                "BACKLIGHT keys: the EC's backlight behind NVIDIA's WMI method takes the \
+                 brightness keys (its HOST NVIDIA WMI-EC backlight line), so the GPU's own is \
+                 left as it is\n"
+            ));
+            return;
+        }
         let props = client::backlight_props().ok();
         let raw = props.as_ref().map(|props| panel_backlight::Raw {
             name: props.name(),
@@ -5130,6 +5162,7 @@ fn wait_for_child(
     let began_ns = time.now_ns().map_err(environment_error)?;
     let mut steps = 0u64;
     let mut reports = 0u64;
+    let mut parked_told = false;
     loop {
         // SAFETY: runtime is on its dispatcher after real physical return.
         unsafe { threads.dispatcher_step() }.map_err(Error::Threads)?;
@@ -5141,8 +5174,17 @@ fn wait_for_child(
         }
         let now = time.now_ns().map_err(environment_error)?;
         let waited_ms = output::millis_since(began);
+        // Where Linux's tasks wait, once the stage is long past its usual
+        // time and again when it is given up: before a PC that resets in the
+        // hang (cjcdzsc2007's Arrow Lake on battery, after 18-38 s) takes
+        // the answer with it. The report below stores the log.
+        if !parked_told && waited_ms >= PARKED_AFTER_SECONDS * 1000 {
+            parked_told = true;
+            tell_parked(runtime, stage, waited_ms);
+        }
         // The counter bounds the wait too, when Linux's clock stands still.
         if now >= deadline || waited_ms >= START_SECONDS * 1000 {
+            tell_parked(runtime, stage, waited_ms);
             super::storage::store_usb_log_in_gpu_start();
             // A probe left running is no longer the one a stop comes in.
             PROBING.try_with(|probing| *probing = None);
@@ -5159,6 +5201,58 @@ fn wait_for_child(
         }
         runtime.step_or_idle().map_err(environment_error)?;
         steps += 1;
+    }
+}
+
+/// How long a stage of the start waits before the log says where Linux's
+/// tasks wait ([`tell_parked`]): a GPU's probe takes 0.5-1 s on the PCs in
+/// the logs.
+const PARKED_AFTER_SECONDS: u64 = 4;
+
+/// Say where each of Linux's tasks that left its stack to wait waits: the
+/// words of its stack, from where it left it, that lie in this image,
+/// innermost first, which the build's symbols turn into the functions it
+/// waits in (a probe that waits for a completion, a lock or a firmware
+/// answer that never comes). Read between the dispatcher's steps, when no
+/// task runs.
+fn tell_parked(
+    runtime: Pin<&stela_drivers::platform::work::Runtime<SLOTS>>,
+    stage: &str,
+    waited_ms: u64,
+) {
+    const MOST: usize = 16;
+    let parked = match runtime.parked_stacks::<MOST>() {
+        Ok(parked) => parked,
+        Err(error) => {
+            output::arguments(format_args!(
+                "GPU START PARKED after {waited_ms} ms waiting for {stage}: Linux's tasks could \
+                 not be read: {error:?}\n"
+            ));
+            return;
+        }
+    };
+    let mut told = 0;
+    for task in parked.iter().flatten() {
+        // SAFETY: the task's own stack, mapped for the boot, from the
+        // pointer it left at to its end; the task is stopped while the
+        // dispatcher reads it.
+        let offsets =
+            unsafe { output::image_offsets_between(task.stack_pointer, task.stack_end, 40) };
+        output::arguments(format_args!(
+            "GPU START PARKED after {waited_ms} ms waiting for {stage}: task {} ({}) sp={:#x}, \
+             image offsets on its stack, innermost first (symbolize with the build's symbols): \
+             {offsets}\n",
+            task.context_id,
+            if task.runnable { "woken" } else { "blocked" },
+            task.stack_pointer,
+        ));
+        told += 1;
+    }
+    if told == 0 {
+        output::arguments(format_args!(
+            "GPU START PARKED after {waited_ms} ms waiting for {stage}: no Linux task is waiting \
+             on its stack\n"
+        ));
     }
 }
 
@@ -5431,6 +5525,13 @@ pub(super) fn pump_due(calm: Calm) -> bool {
     let Some(since) = ready_since(gpu, now) else {
         return false;
     };
+    // Another core already holds `TURN` and is running Linux right now:
+    // forcing PE 0 out of guest execution would only bounce off
+    // `TURN.try_take()` into `turn_busy`.
+    if TURN.holder().is_some() {
+        PUMPS.deferred.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
     let waited = now.saturating_sub(since);
     let limits = Limits {
         unmasked: gpu.tsc_after(DEFER_UNMASKED_NS),
@@ -6201,7 +6302,7 @@ pub(super) fn slice(ticks: u64) -> u64 {
     };
     let now = host::rdtsc();
     let end = match ready_since(gpu, now) {
-        Some(since) => {
+        Some(since) if TURN.holder().is_none() => {
             let unmasked = since.saturating_add(gpu.tsc_after(DEFER_UNMASKED_NS));
             let longest = since.saturating_add(gpu.tsc_after(DEFER_LONGEST_NS));
             // Every recheck, so that a boot PE that reaches EL0 or waits
@@ -6215,6 +6316,10 @@ pub(super) fn slice(ticks: u64) -> u64 {
                 recheck.min(longest)
             }
         }
+        // Another core is already pumping Linux; recheck at `RECHECK_NS`
+        // rather than clamping to `longest <= now` (which would cut PE 0 to
+        // 1-tick slices while `TURN` is held).
+        Some(_) => now.saturating_add(gpu.tsc_after(RECHECK_NS)),
         None => gpu.next.load(Ordering::Relaxed),
     };
     let left = end.saturating_sub(now);

@@ -191,6 +191,9 @@ pub struct Device<B: Backend, C: Compiler> {
     /// An integrated GPU's share of RAM: the platform's probe of it, and
     /// what the device saw at its first allocation ([`share`]).
     share: Option<share::Budget>,
+    /// A discrete GPU's probe of the RAM it may take past its VRAM
+    /// ([`share::spills`]).
+    spill: Option<share::SpillProbe>,
     resources: resources::Resources,
     pipelines: pipelines::Pipelines,
     execution_sets: execution_sets::ExecutionSets,
@@ -415,6 +418,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             host_calls: None,
             memory_cap: crate::metal::vulkan::physical::VRAM_CAP,
             share: share::budget(share::probe(), unified),
+            spill: share::spill_probe(unified),
             resources: resources::Resources::default(),
             pipelines: pipelines::Pipelines::default(),
             execution_sets: execution_sets::ExecutionSets::default(),

@@ -27,10 +27,10 @@ pub(crate) const AFTER_BOOT: &str =
 pub(crate) const AFTER_BOOT_IPHONE: &str = "plugged in after macOS started, so its Personal \
      Hotspot is not used: plug the iPhone in before the next boot";
 
-/// Why an Android phone's USB tethering (RNDIS) that arrived after boot is
-/// not started, said so its owner knows what to do about it.
+/// Why a phone's USB tethering that arrived after boot is not started where
+/// the work cannot run in steps ([`bind_after_boot_with`] starts it).
 pub(crate) const AFTER_BOOT_TETHERING: &str = "USB tethering turned on after macOS started, so it \
-     is not used: keep the phone plugged in with USB tethering on and restart";
+     is not used: turn USB tethering off and on again, or restart with it on";
 
 /// Why an iPhone's tethering interface is not started when the boot line
 /// turned it off (`--no-iphone-tethering`); every other boot starts it.
@@ -279,7 +279,8 @@ pub(crate) fn bind_with_provider(
 }
 
 /// [`bind_with_provider`] for a device that arrived after boot, in steps:
-/// only its input interfaces start, each request a step's control transfer,
+/// its input interfaces start, and a phone's USB tethering or another CDC
+/// Ethernet function, each request a step's control transfer,
 /// and the storage device of a disk in use (`kept`) that left the bus and
 /// came back ([`storage::resume`]); every other interface is reported unused.
 pub(super) async fn bind_after_boot_with(
@@ -311,6 +312,7 @@ pub(super) async fn bind_after_boot_with(
     let all = interfaces(&device.configuration);
     let mut endpoints = Vec::new();
     let mut inputs = Vec::new();
+    let mut links = Vec::new();
     for interface in all.iter().filter(|i| configuration::primary(i)) {
         let plan =
             a.with(|c| configuration::plan_with_controller(device, interface, &all, Some(c)));
@@ -324,9 +326,10 @@ pub(super) async fn bind_after_boot_with(
                 format!("{location} (Apple USB Ethernet)"),
                 AFTER_BOOT_IPHONE,
             )),
-            Ok(Plan::Ethernet(binding)) if binding.rndis() => found
-                .unused
-                .push((format!("{location} (USB tethering)"), AFTER_BOOT_TETHERING)),
+            Ok(Plan::Ethernet(binding)) => {
+                endpoints.extend(binding.endpoints());
+                links.push((location, binding));
+            }
             Ok(_) => found.unused.push((location, AFTER_BOOT)),
             Err(_) if ethernet::listed(&device.descriptor) => {
                 found.unused.push((location, AFTER_BOOT))
@@ -340,7 +343,7 @@ pub(super) async fn bind_after_boot_with(
             )),
         }
     }
-    if inputs.is_empty() {
+    if inputs.is_empty() && links.is_empty() {
         return;
     }
     let configured = async {
@@ -368,6 +371,12 @@ pub(super) async fn bind_after_boot_with(
             error,
         ));
         return;
+    }
+    for (location, binding) in links {
+        match cdc::UsbNet::start(a, shared.clone(), device, binding, true).await {
+            Ok(link) => found.links.push(link),
+            Err(error) => found.failures.push((location, error)),
+        }
     }
     let mut hid_inputs = Vec::new();
     for (interface, endpoint) in inputs {

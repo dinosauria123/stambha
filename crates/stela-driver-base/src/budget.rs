@@ -200,6 +200,29 @@ impl Drop for Budget {
     }
 }
 
+/// Give this processor's armed budget its whole time again from now, as a
+/// start reaches another independent part of its device: the next disk of a
+/// SATA controller, the next device of a USB one. A part that used the time
+/// up then ends alone. Nothing while no budget is armed.
+pub fn renew() {
+    let mut current = state::get();
+    if current.ticks != 0 && current.owner == state::processor() {
+        (current.start, current.at) = (Clock::ticks(), None);
+        state::set(current);
+    }
+}
+
+/// The microseconds of this processor's armed budget used so far, zero
+/// while none is armed.
+pub fn used_us() -> u64 {
+    let current = state::get();
+    if current.ticks == 0 || current.owner != state::processor() {
+        return 0;
+    }
+    let elapsed = Clock::ticks().wrapping_sub(current.start) as i64;
+    elapsed.max(0) as u64 / current.ticks_per_microsecond.max(1)
+}
+
 /// Whether this processor's armed budget has passed at `counter`. The
 /// first wait to see it passed is kept as the step the device stopped at.
 #[inline]
@@ -309,6 +332,29 @@ mod tests {
         assert!(CLOCK.wait(60_000_000, || true));
         drop(budget);
         assert!(!CLOCK.deadline(5_000_000).passed());
+    }
+
+    #[test]
+    fn a_renewed_budget_has_its_whole_time_again() {
+        let _virtual = test_clock::virtualize();
+        renew();
+        assert_eq!((used_us(), is_expired()), (0, false));
+        let budget = Budget::start(CLOCK, 1_000).unwrap();
+        assert!(!CLOCK.wait(60_000_000, || false));
+        assert!(budget.expired().is_some() && used_us() >= 1_000);
+        renew();
+        assert!(budget.expired().is_none() && used_us() < 1_000);
+        // The next part meets its own end, not the first one's.
+        let started = Clock::ticks();
+        assert!(!CLOCK.wait(60_000_000, || false));
+        assert!(Clock::ticks() - started < 2_000);
+        assert_eq!(budget.expired().unwrap().budget_us, 1_000);
+        // Another processor's renewal leaves it.
+        act_as(1);
+        renew();
+        assert_eq!(used_us(), 0);
+        act_as(0);
+        assert!(budget.expired().is_some());
     }
 
     struct Instant;

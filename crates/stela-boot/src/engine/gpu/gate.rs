@@ -331,6 +331,30 @@ pub(super) fn defer_for_wait() -> bool {
         .is_some_and(|service| service.defer_for_wait())
 }
 
+/// Whether this stack runs a turn of a service: a guest's GPU call, whose
+/// PE stays reachable while it runs (`Machine::run_gate_call`).
+pub(super) fn serving_guest_call() -> bool {
+    let pointer = stack::pointer();
+    shared().iter().any(|service| {
+        let top = service.stack();
+        pointer < top && top - pointer < STACK_BYTES as u64
+    })
+}
+
+/// Whether the guest call served on this stack would be made again if it
+/// failed for a host call no task took ([`defer_for_wait`]), asked without
+/// marking it.
+pub(super) fn may_defer_for_wait() -> bool {
+    let pointer = stack::pointer();
+    shared()
+        .iter()
+        .find(|service| {
+            let top = service.stack();
+            pointer < top && top - pointer < STACK_BYTES as u64
+        })
+        .is_some_and(|service| service.may_defer_for_wait())
+}
+
 /// The C library's core for the jobs on the compile stack at `top`: one
 /// past every processor's from the top of the processors' range, one for
 /// each compile stack, so that a job keeps its thread-local values on

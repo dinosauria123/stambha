@@ -358,6 +358,12 @@ impl CompileLock {
         again
     }
 
+    /// Whether the call served now may be made again, as
+    /// [`Self::defer_for_wait`] answers, without marking a withdrawal.
+    pub fn may_defer(&self) -> bool {
+        self.may_defer.load(Ordering::Acquire)
+    }
+
     /// Whether a host call of the call served now was withdrawn while it
     /// could be made again.
     pub fn waited(&self) -> bool {

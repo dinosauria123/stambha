@@ -65,7 +65,6 @@ pub enum Error {
     FunctionLimit,
     InterruptLimit,
     DeviceStatus(u8),
-    ConfigurationRejected,
     UnsupportedPowerControl,
     UnsupportedControl(u16),
     IdentityChanged,
@@ -315,11 +314,12 @@ impl<X: Transport, A: Attention, T: i2c::Timer> Device<X, A, T> {
         self.transport.read(address, &mut byte)?;
         Ok(byte[0])
     }
+    /// Written as Linux's `rmi_f01_probe` writes it, and like every control
+    /// here not read back to be compared: a ThinkPad's touchpad kept a bit of
+    /// its own, was refused for it and stayed a plain PS/2 mouse, its
+    /// TrackPoint's buttons dead.
     fn write_control(&mut self, f01: Function, value: u8) -> Result<(), Error> {
         self.transport.write(f01.control, &[value])?;
-        if self.byte(f01.control)? != value {
-            return Err(Error::ConfigurationRejected);
-        }
         Ok(())
     }
     fn delay(&self) {
@@ -471,9 +471,6 @@ impl<X: Transport, A: Attention, T: i2c::Timer> Device<X, A, T> {
             ] {
                 if let Some(value) = setting {
                     self.transport.write(address, &[value])?;
-                    if self.byte(address)? != value {
-                        return Err(Error::ConfigurationRejected);
-                    }
                 } else {
                     self.byte(address)?;
                 }
@@ -486,9 +483,6 @@ impl<X: Transport, A: Attention, T: i2c::Timer> Device<X, A, T> {
         if capabilities & 0x40 != 0 {
             if let Some(value) = self.configuration.doze_holdoff {
                 self.transport.write(address, &[value])?;
-                if self.byte(address)? != value {
-                    return Err(Error::ConfigurationRejected);
-                }
             } else {
                 self.byte(address)?;
             }

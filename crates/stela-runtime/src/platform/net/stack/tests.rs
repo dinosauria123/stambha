@@ -816,9 +816,12 @@ impl Clock for Stepping {
 
 /// A DHCP server on the link: it answers each DISCOVER with an OFFER and
 /// each REQUEST with an ACK of 10.0.2.15/24 while `answering`, the OFFER
-/// without a server identifier unless `identified`.
+/// without a server identifier unless `identified`. An OFFER goes out only
+/// once `late` more DISCOVERs came.
 struct Dhcpd {
     queue: VecDeque<Vec<u8>>,
+    held: VecDeque<Vec<u8>>,
+    late: usize,
     answering: Rc<Cell<bool>>,
     identified: bool,
 }
@@ -849,9 +852,15 @@ impl Link for Dhcpd {
             3 => 5,
             _ => return Ok(()),
         };
-        self.queue.push_back(dhcp::tests::frame(
-            67, 68, reply, xid, CLIENT.0, false, &options,
-        ));
+        let frame = dhcp::tests::frame(67, 68, reply, xid, CLIENT.0, false, &options);
+        if reply == 2 {
+            self.held.push_back(frame);
+            if self.held.len() > self.late {
+                self.queue.extend(self.held.pop_front());
+            }
+        } else {
+            self.queue.push_back(frame);
+        }
         Ok(())
     }
     fn receive(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
@@ -864,6 +873,8 @@ fn dhcpd(identified: bool) -> (Stack<Dhcpd, Stepping>, Rc<Cell<bool>>, Stepping)
     let clock = Stepping(Rc::default(), 100_000);
     let link = Dhcpd {
         queue: VecDeque::new(),
+        held: VecDeque::new(),
+        late: 0,
         answering: answering.clone(),
         identified,
     };
@@ -895,6 +906,19 @@ fn a_dhcp_wait_that_ends_without_a_lease_says_what_came_and_why_it_was_not_taken
     );
     assert!(summary.contains("(broadcast=0 unicast="), "{summary}");
     assert!(summary.ends_with("lease=unseen"), "{summary}");
+}
+
+/// A server slower than the client's retry is still taken: every DISCOVER
+/// of one discovery keeps its transaction. A tester's RTL8168H install
+/// got six OFFERs in 60 s and refused each ("not taken: ... xid=6").
+#[test]
+fn an_offer_slower_than_the_next_discover_is_taken() {
+    let (mut stack, _, _) = dhcpd(true);
+    stack.link_mut().late = 2;
+    stack.dhcp().unwrap();
+    let summary = stack.dhcp_summary().unwrap();
+    assert!(summary.starts_with("sent discover=3 "), "{summary}");
+    assert!(summary.contains(" xid=0 "), "{summary}");
 }
 
 /// LOG-2: a lease is noted with its time, server, mask and router, and its
@@ -975,4 +999,46 @@ fn a_lookup_waits_for_a_lost_lease_and_then_uses_the_cached_address() {
             && line.contains("usable=false (ipv4 config present=false, ipv6 global ready=false, lease lost 60 s ago)")),
         "{notes:?}"
     );
+}
+
+/// GitHub #162: a Wi-Fi link that came back on another network asks for an
+/// address there; until it has one the stack says it has none.
+#[test]
+fn a_link_on_another_network_asks_for_a_new_lease() {
+    let (mut stack, answering, _) = dhcpd(true);
+    assert!(!stack.addressed());
+    stack.dhcp().unwrap();
+    assert!(stack.addressed());
+    let address = IpAddress::Ipv4(SERVER_IP);
+    let now = stack.now().unwrap();
+    stack
+        .resolved
+        .push((String::from("gs.example"), address, now));
+    answering.set(false);
+    stack.renew();
+    stack.poll().unwrap();
+    assert!(!stack.addressed());
+    assert!(stack.resolved.is_empty());
+    answering.set(true);
+    while !stack.addressed() {
+        stack.poll().unwrap();
+    }
+    assert!(stack.config().is_some());
+}
+
+/// GitHub #162: polling alone, with no request, renews a lease before it
+/// ends, over an hour's lease and more.
+#[test]
+fn polling_alone_keeps_the_lease() {
+    let (mut stack, _, clock) = dhcpd(true);
+    stack.dhcp().unwrap();
+    stack.take_notes();
+    let end = clock.0.get() + 2 * 3_600_000_000;
+    while clock.0.get() < end {
+        clock.0.set(clock.0.get() + 1_000_000);
+        stack.poll().unwrap();
+        assert!(stack.addressed());
+    }
+    let notes = stack.take_notes();
+    assert!(!notes.iter().any(|note| note.contains("lost")), "{notes:?}");
 }

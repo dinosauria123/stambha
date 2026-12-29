@@ -157,6 +157,11 @@ unsafe extern "C" fn stitch(
     true
 }
 
+std::thread_local! {
+    /// The kind of refusal every compilation meets, if any.
+    static REFUSING: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
 /// Each compilation's NIR is at its own address.
 unsafe extern "C" fn compile(
     _: *const c_void,
@@ -165,10 +170,18 @@ unsafe extern "C" fn compile(
     _: *const ffi::Target,
     _: *const ffi::Specialization,
     _: *const ffi::Reflection,
-    _: *mut ffi::AirError,
+    error: *mut ffi::AirError,
 ) -> *mut c_void {
     let (reflected, compiled, released) = CALLS.get();
     CALLS.set((reflected, compiled + 1, released));
+    if let Some(kind) = REFUSING.get() {
+        // SAFETY: the compiler passes its error record.
+        let error = unsafe { &mut *error };
+        error.kind = kind;
+        error.instruction = 9;
+        error.detail[..6].copy_from_slice(b"a call");
+        return ptr::null_mut();
+    }
     ptr::without_provenance_mut(0x1000 * (compiled as usize + 1))
 }
 
@@ -456,6 +469,112 @@ fn a_deferred_stitch_runs_outside_and_the_call_finds_it_with_its_functions() {
     assert_eq!(compiler.stitch(&sources, &graphs).unwrap(), STITCHED_AIR);
     assert_eq!(compiler.functions(STITCHED_AIR), Ok(Vec::new()));
     assert_eq!(STITCHES.get(), (2, 2));
+}
+
+/// A commit that draws with a refused shader comes again with every frame:
+/// each is told the refusal, and the service runs for the first alone.
+#[test]
+fn a_refused_compilation_is_answered_again_without_the_service() {
+    let (mut compiler, library) = caching();
+    let shapes = [32, 64].map(|width| Specialization {
+        workgroup_size: Some([width, 1, 1]),
+        ..Specialization::default()
+    });
+    REFUSING.set(Some(ffi::kind::INSTRUCTION));
+    // A process loads the library again: the refusal is of its content.
+    let again = compiler.add_library(fixture(false)).unwrap();
+    for library in [library, again, library] {
+        assert_eq!(
+            compiler.compile(library, "kernel", &shapes[0]),
+            Err(Error::Unsupported("AIR instructions"))
+        );
+        assert_eq!(
+            compiler.take_refusal(),
+            Some(Refusal {
+                entry: String::from("kernel"),
+                instruction: 9,
+                detail: String::from("a call"),
+            })
+        );
+        compiler.end_call();
+    }
+    assert_eq!(calls().1, 1);
+    // Another shape is another compilation, which may be served.
+    REFUSING.set(None);
+    let shader = compiler.compile(library, "kernel", &shapes[1]).unwrap();
+    compiler.release(shader.code);
+    assert_eq!(calls().1, 2);
+}
+
+/// A job's refusal is the answer of the call's next run, which leaves no
+/// other job and does not compile in its turn.
+#[test]
+fn a_refusal_a_job_met_is_the_calls_next_answer() {
+    let (mut compiler, library) = caching();
+    let lock = compiler.compile_lock(core::hint::spin_loop);
+    let specialization = Specialization::default();
+    REFUSING.set(Some(ffi::kind::CONTROL_FLOW));
+    compiler.set_deferring(true);
+    assert_eq!(
+        compiler.compile(library, "kernel", &specialization),
+        Err(DEFERRED)
+    );
+    let job = compiler.take_job().unwrap();
+    compiler.end_call();
+    compiler.adopt_job(job.run(&lock.hold(core::hint::spin_loop)));
+    for _ in 0..2 {
+        compiler.set_deferring(true);
+        assert_eq!(
+            compiler.compile(library, "kernel", &specialization),
+            Err(Error::Unsupported("AIR control flow"))
+        );
+        assert_eq!(compiler.take_refusal().unwrap().detail, "a call");
+        assert!(!compiler.deferred() && compiler.take_job().is_none());
+        compiler.end_call();
+    }
+    // In a call that left a job, which runs again, it is no answer yet.
+    compiler.set_deferring(true);
+    let other = Specialization {
+        workgroup_size: Some([32, 1, 1]),
+        ..Specialization::default()
+    };
+    assert_eq!(compiler.compile(library, "kernel", &other), Err(DEFERRED));
+    assert_eq!(
+        compiler.compile(library, "kernel", &specialization),
+        Err(DEFERRED)
+    );
+    compiler.end_call();
+    assert_eq!(calls().1, 1);
+    REFUSING.set(None);
+}
+
+#[test]
+fn a_compilation_that_ran_out_of_memory_is_tried_again() {
+    let (mut compiler, library) = caching();
+    let lock = compiler.compile_lock(core::hint::spin_loop);
+    let specialization = Specialization::default();
+    REFUSING.set(Some(ffi::kind::ALLOCATION));
+    assert_eq!(
+        compiler.compile(library, "kernel", &specialization),
+        Err(Error::OutOfMemory)
+    );
+    compiler.set_deferring(true);
+    assert_eq!(
+        compiler.compile(library, "kernel", &specialization),
+        Err(DEFERRED)
+    );
+    let job = compiler.take_job().unwrap();
+    compiler.end_call();
+    compiler.adopt_job(job.run(&lock.hold(core::hint::spin_loop)));
+    REFUSING.set(None);
+    // The call's own try, in its turn.
+    compiler.set_deferring(true);
+    let shader = compiler
+        .compile(library, "kernel", &specialization)
+        .unwrap();
+    compiler.release(shader.code);
+    compiler.end_call();
+    assert_eq!(calls().1, 3);
 }
 
 #[test]

@@ -44,7 +44,7 @@ impl Fixture {
             shut_down: false,
             command_id: 0,
             // Exercise a real finite deadline with a short captured test
-            // policy; native attachment keeps its thirty-second policy.
+            // policy; native attachment keeps its ten-second policy.
             clock: Clock {
                 ticks_per_microsecond: 1000,
             },
@@ -692,7 +692,10 @@ fn bus_mastering_is_enabled_only_once_the_controller_stopped() {
             c.registers.read32(STATUS).unwrap(),
         )
     };
-    let started = start_after_stop(&mut c, |c| {
+    let answers = || -> Result<LinkEnd, ConfigError> {
+        panic!("a controller that answers had its link read")
+    };
+    let started = start_after_stop(&mut c, answers, |c| {
         seen = Some(observe(c));
         Ok(false)
     });
@@ -700,7 +703,7 @@ fn bus_mastering_is_enabled_only_once_the_controller_stopped() {
     assert_eq!(started, Err(BlockError::Timeout.at(DISABLE_WAIT)));
 
     c.registers.write32(STATUS, 0).unwrap();
-    let started = start_after_stop(&mut c, |c| {
+    let started = start_after_stop(&mut c, answers, |c| {
         seen = Some(observe(c));
         Ok(true)
     });
@@ -709,6 +712,119 @@ fn bus_mastering_is_enabled_only_once_the_controller_stopped() {
     assert_eq!(started, Err(BlockError::Timeout.at(ENABLE_WAIT)));
     assert_eq!(c.registers.read32(CONFIGURATION).unwrap() & ENABLE, ENABLE);
     assert!(c.signalled);
+}
+
+/// Start a controller whose registers read all ones once it is told to
+/// stop. At each look at its configuration space, `at` gets the
+/// microseconds since the start, may change the registers and gives the
+/// Vendor ID read. What the start gave, whether bus mastering was
+/// asked for, and how long it took.
+fn start_silent(
+    mut at: impl FnMut(&Mmio, u64) -> u16,
+) -> (Result<Option<Silence>, BlockError>, bool, u64) {
+    let _clock = crate::test_clock::virtualize();
+    let fixture = Fixture::new();
+    let mut c = fixture.disk.controller.borrow_mut();
+    let RegisterIo::Legacy(registers) = c.registers else {
+        panic!("the fixture's registers are plain memory");
+    };
+    c.clock = Clock {
+        ticks_per_microsecond: 1,
+    };
+    // MQES 15, CAP.TO one second, the NVM command set.
+    registers.write64(CAPABILITIES, 15 | 2 << 24 | 1 << 37);
+    registers.write32(CONFIGURATION, CONFIGURATION_VALUE);
+    registers.write32(STATUS, REMOVED);
+    let (clock, began) = (c.clock, Clock::ticks());
+    let mut mastered = false;
+    let link = || {
+        let vendor = at(&registers, clock.try_elapsed_us(began).unwrap());
+        Ok(LinkEnd {
+            vendor,
+            command: 0x402,
+            ..LinkEnd::default()
+        })
+    };
+    let started = start_after_stop(&mut c, link, |_| {
+        mastered = true;
+        Ok(false)
+    });
+    (started, mastered, clock.try_elapsed_us(began).unwrap())
+}
+
+/// Registers that read all ones after the stop, on a function that still
+/// answers in configuration space, are left alone for 2.3 s and then looked
+/// at; the controller is started once it reads stopped.
+#[test]
+fn a_silent_controller_that_answers_in_configuration_space_is_waited_for() {
+    let (started, mastered, took) = start_silent(|registers, now| {
+        if now >= 2_600_000 {
+            registers.write32(STATUS, 0);
+        }
+        0x1179
+    });
+    // It went on to the enable, which the fixture never answers.
+    assert_eq!(started, Err(BlockError::Timeout.at(ENABLE_WAIT)));
+    assert!(mastered);
+    assert!(took >= 2_600_000, "{took}");
+
+    // Back at once: still nothing reads CSTS before the delay ended.
+    let (_, mastered, took) = start_silent(|registers, _| {
+        registers.write32(STATUS, 0);
+        0x1179
+    });
+    assert!(mastered);
+    assert!(took >= quirks::READY_CHECK_DELAY_US, "{took}");
+}
+
+/// A function gone from configuration space too is given up at once, and
+/// one that stays silent at the ready timeout, neither with bus mastering;
+/// the error names the Vendor ID.
+#[test]
+fn a_controller_that_stays_silent_or_left_the_bus_is_never_started() {
+    let (started, mastered, took) = start_silent(|_, _| u16::MAX);
+    let error = format!("{}", started.unwrap_err());
+    assert!(error.starts_with(silence::GONE), "{error}");
+    assert!(error.contains(" vendor=0xffff"), "{error}");
+    assert!(!mastered);
+    assert!(took < 1_000_000, "{took}");
+
+    let (started, mastered, took) = start_silent(|_, _| 0x1179);
+    let error = format!("{}", started.unwrap_err());
+    assert!(error.starts_with(silence::STAYED_SILENT), "{error}");
+    assert!(
+        error.contains("CSTS=0xffffffff vendor=0x1179 command=0x402"),
+        "{error}"
+    );
+    assert!(!mastered);
+    assert!((3_300_000..4_000_000).contains(&took), "{took}");
+}
+
+/// Registers that answer again without a stopped controller behind them are
+/// not success: still ready, fatal, enabled again, or another CAP.
+#[test]
+fn a_controller_back_in_another_state_is_never_started() {
+    let changes: [fn(&Mmio); 4] = [
+        |registers| registers.write32(STATUS, READY),
+        |registers| registers.write32(STATUS, FATAL),
+        |registers| {
+            registers.write32(STATUS, 0);
+            registers.write32(CONFIGURATION, CONFIGURATION_VALUE);
+        },
+        |registers| {
+            registers.write32(STATUS, 0);
+            registers.write64(CAPABILITIES, 0);
+        },
+    ];
+    for change in changes {
+        let (started, mastered, _) = start_silent(|registers, _| {
+            change(registers);
+            0x1179
+        });
+        let error = format!("{}", started.unwrap_err());
+        assert!(error.starts_with(silence::STAYED_SILENT), "{error}");
+        assert!(!mastered);
+    }
 }
 
 #[test]
@@ -1081,7 +1197,7 @@ fn taking_a_ready_result_leaves_live_deadlines_to_their_poll() {
         controller.advance();
         controller.clock
     };
-    crate::test_clock::advance(clock, 1000);
+    crate::test_clock::advance(clock, 1000 * LONG_COMMANDS);
 
     assert_eq!(disk.finish(done), Some(Ok(None)));
     assert!(disk.controller.borrow().aborts.is_empty());
@@ -1268,6 +1384,197 @@ fn a_command_past_its_deadline_is_aborted_then_resets_the_controller_and_runs_ag
     assert_eq!(disk.finish(read), Some(Ok(Some(vec![0x5a; 512]))));
 }
 
+/// The TUF A16's shape: the host SSD stopped answering every command, and
+/// the guest's IONVMeController panicked about 35 s later, before Linux's
+/// 30 s abort and 60 s reset came. Now a command that passes its 10 s
+/// deadline is aborted, the unanswered abort resets the controller 5 s
+/// later, and the reset's commands run again; each step leaves a note for
+/// the boot log.
+#[test]
+fn a_disk_that_stops_answering_is_reset_well_before_macos_gives_up() {
+    let _clock = crate::test_clock::virtualize();
+    let mut fixture = Fixture::new();
+    let disk = &mut fixture.disk;
+    {
+        let mut controller = disk.controller.borrow_mut();
+        controller.command_timeout_us = COMMAND_TIMEOUT_US;
+        // Attached: its bring-up queued the first scan.
+        controller.scans = 1;
+    }
+    let _ = parts::take_recoveries();
+    let clock = disk.controller.borrow().clock;
+    let read = disk
+        .start(Command::Read {
+            lba: 77,
+            bytes: 512,
+        })
+        .unwrap();
+    let mut waited = 0;
+    crate::test_clock::advance(clock, COMMAND_TIMEOUT_US - 1);
+    waited += COMMAND_TIMEOUT_US - 1;
+    assert_eq!(disk.finish(read), None);
+    assert!(disk.controller.borrow().aborts.is_empty(), "not yet due");
+    crate::test_clock::advance(clock, 1);
+    waited += 1;
+    assert_eq!(disk.finish(read), None);
+    assert_eq!(disk.controller.borrow().aborts.len(), 1, "aborted at 10 s");
+    // Nothing answers the abort: 5 s on, the controller is disabled.
+    crate::test_clock::advance(clock, ABORT_TIMEOUT_US);
+    waited += ABORT_TIMEOUT_US;
+    assert_eq!(disk.finish(read), None);
+    {
+        let controller = disk.controller.borrow();
+        assert!(matches!(controller.recovery, Some(Recovery::Disabling(..))));
+        assert_eq!(controller.registers.read32(CONFIGURATION).unwrap(), 0);
+    }
+    assert!(waited <= 15_000_000, "reset after {waited} us");
+    // Disabled, enabled again and brought up, as any reset.
+    assert_eq!(disk.finish(read), None);
+    disk.controller
+        .borrow()
+        .registers
+        .write32(STATUS, READY)
+        .unwrap();
+    for _ in 0..4 {
+        assert_eq!(disk.finish(read), None);
+        let mut controller = disk.controller.borrow_mut();
+        let Some(Recovery::Admin { id, .. }) = controller.recovery else {
+            panic!("no bring-up command");
+        };
+        post_admin(&mut controller, id, 0);
+    }
+    assert_eq!(disk.finish(read), None);
+    {
+        let mut controller = disk.controller.borrow_mut();
+        assert!(controller.recovery.is_none());
+        let id = running_id(&controller, read);
+        controller.tag_page(read as usize, 0).bytes_mut()[..512].fill(0x77);
+        post(&mut controller, id, 0);
+    }
+    assert_eq!(disk.finish(read), Some(Ok(Some(vec![0x77; 512]))));
+    let (notes, _) = parts::take_recoveries();
+    for expected in [
+        parts::Recovery::TimedOut {
+            opcode: IO_READ,
+            lba: 77,
+            status: 0,
+            aborted: true,
+        },
+        parts::Recovery::AbortUnanswered {
+            opcode: IO_READ,
+            status: 0,
+        },
+        parts::Recovery::Restarted { commands: 1 },
+    ] {
+        assert!(notes.contains(&expected), "{expected:?} in {notes:?}");
+    }
+}
+
+/// One large discard on a cheap SSD, or a flush of a full cache, may take
+/// longer than a read ever does: neither is aborted before Linux's 30 s,
+/// where a write beside them still is at 10 s.
+#[test]
+fn a_slow_discard_or_flush_keeps_thirty_seconds_and_a_write_ten() {
+    let _clock = crate::test_clock::virtualize();
+    for command in [
+        Command::Flush,
+        Command::Discard {
+            extents: vec![crate::block::Extent {
+                lba: 0,
+                blocks: 1024,
+            }],
+        },
+    ] {
+        let mut fixture = Fixture::new();
+        let disk = &mut fixture.disk;
+        disk.controller.borrow_mut().command_timeout_us = COMMAND_TIMEOUT_US;
+        let clock = disk.controller.borrow().clock;
+        let slow = disk.start(command).unwrap();
+        crate::test_clock::advance(clock, 30_000_000 - 1);
+        assert_eq!(disk.finish(slow), None);
+        assert!(disk.controller.borrow().aborts.is_empty(), "not yet due");
+        crate::test_clock::advance(clock, 1);
+        assert_eq!(disk.finish(slow), None);
+        assert_eq!(disk.controller.borrow().aborts.len(), 1);
+    }
+    let mut fixture = Fixture::new();
+    let disk = &mut fixture.disk;
+    disk.controller.borrow_mut().command_timeout_us = COMMAND_TIMEOUT_US;
+    let clock = disk.controller.borrow().clock;
+    let write = disk
+        .start(Command::Write {
+            lba: 0,
+            data: vec![0; 512],
+            fua: false,
+        })
+        .unwrap();
+    crate::test_clock::advance(clock, COMMAND_TIMEOUT_US);
+    assert_eq!(disk.finish(write), None);
+    assert_eq!(disk.controller.borrow().aborts.len(), 1);
+}
+
+/// A cheap SSD serves nothing while it erases: a write behind a discard is
+/// not aborted at its own 10 s, and both are once the discard's 30 s end.
+#[test]
+fn a_write_behind_a_discard_waits_for_the_discard_s_own_deadline() {
+    let _clock = crate::test_clock::virtualize();
+    let mut fixture = Fixture::new();
+    let disk = &mut fixture.disk;
+    disk.controller.borrow_mut().command_timeout_us = COMMAND_TIMEOUT_US;
+    let clock = disk.controller.borrow().clock;
+    let erase = disk
+        .start(Command::Discard {
+            extents: vec![crate::block::Extent {
+                lba: 0,
+                blocks: 1024,
+            }],
+        })
+        .unwrap();
+    let write = disk
+        .start(Command::Write {
+            lba: 0,
+            data: vec![0; 512],
+            fua: false,
+        })
+        .unwrap();
+    // The virtual counter also moves a little at each read of it.
+    crate::test_clock::advance(clock, 30_000_000 - 1000);
+    assert_eq!(disk.finish(write), None);
+    assert!(disk.controller.borrow().aborts.is_empty(), "still erasing");
+    crate::test_clock::advance(clock, 1000);
+    assert_eq!(disk.finish(erase), None);
+    assert_eq!(disk.controller.borrow().aborts.len(), 2);
+}
+
+/// Every kind of recovery note comes back from its two words with its
+/// fields, extremes included; an unwritten slot is no note.
+#[test]
+fn recovery_notes_keep_their_fields() {
+    let notes = [
+        parts::Recovery::TimedOut {
+            opcode: IO_WRITE,
+            lba: u64::MAX,
+            status: 0xffff_fffe,
+            aborted: false,
+        },
+        parts::Recovery::AbortAnswered {
+            result: 1,
+            status: 0x371,
+        },
+        parts::Recovery::AbortUnanswered {
+            opcode: IO_FLUSH,
+            status: 3,
+        },
+        parts::Recovery::Restarted { commands: 63 },
+        parts::Recovery::Failed { status: u32::MAX },
+    ];
+    for note in notes {
+        let [head, value] = note.encode();
+        assert_eq!(parts::Recovery::decode([head, value]), Some(note));
+    }
+    assert_eq!(parts::Recovery::decode([0, 0]), None);
+}
+
 #[test]
 fn errors_without_do_not_retry_run_again_after_their_retry_delay() {
     let _clock = crate::test_clock::virtualize();
@@ -1326,7 +1633,10 @@ fn due_retries_publish_before_expired_commands_abort_in_tag_order() {
         Tag::Delayed { .. }
     ));
 
-    crate::test_clock::advance(controller.clock, controller.command_timeout_us);
+    crate::test_clock::advance(
+        controller.clock,
+        controller.command_timeout_us * LONG_COMMANDS,
+    );
     post(&mut controller, ready_id, 0x82);
     controller.advance();
     let retry_id = running_id(&controller, ready);

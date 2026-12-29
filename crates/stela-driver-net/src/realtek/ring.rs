@@ -111,6 +111,13 @@ impl Ring {
     pub fn stride(&self) -> usize {
         self.stride
     }
+    /// Every slot as at the start, after the chip stopped: what the ring
+    /// held is gone.
+    pub fn restart(&mut self, receive: bool) {
+        self.next = 0;
+        self.ahead = None;
+        self.initialize(receive);
+    }
     pub fn initialize(&mut self, receive: bool) {
         for index in 0..DESCRIPTORS {
             let offset = index * DESCRIPTOR;

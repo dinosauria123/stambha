@@ -1259,6 +1259,10 @@ output_type(const struct stela_air_stage_io *io)
    case STELA_AIR_VARYING: case STELA_AIR_RENDER_TARGET: return stage_varying(io->primitive);
    case STELA_AIR_POINT_SIZE: case STELA_AIR_DEPTH: case STELA_AIR_CLIP_DISTANCE:
       return io->primitive == STELA_AIR_FLOAT && scalar;
+   /* Indices of any width, which the output widens: VFX's particle meshes,
+    * Weather's among them, write them as uchar. */
+   case STELA_AIR_LAYER: case STELA_AIR_VIEWPORT:
+      return scalar && io->primitive >= STELA_AIR_CHAR && io->primitive <= STELA_AIR_UINT;
    case STELA_AIR_PRIMITIVE_CULLED:
       return io->type_name_bytes == strlen("bool") && !memcmp(io->type_name, "bool", strlen("bool"));
    default: return integer && scalar; /* Indices, the primitive ID, masks and stencil. */
@@ -2474,8 +2478,15 @@ metadata_arguments(struct stela_air_metadata *t, LLVMValueRef fn, LLVMValueRef a
          bool typed = builtin == STELA_AIR_FRONT_FACING ? width == 1 :
                       builtin == STELA_AIR_POINT_COORD ? LLVMGetTypeKind(type) == LLVMFloatTypeKind :
                       width == 16 || width == 32;
-         if (components > lanes || (vector && components < 2) || !typed)
-            return fail(t, STELA_AIR_ARGUMENT, "unsupported builtin type at %u", index);
+         if (components > lanes || (vector && components < 2) || !typed) {
+            unsigned length = 0;
+            const char *text = LLVMGetMDString(fields[1], &length);
+            /* An integer's width, or zero and the LLVM type kind. */
+            return fail(t, STELA_AIR_ARGUMENT,
+                        "unsupported builtin type at %u: %.*s of %u lanes of i%u (kind %u)", index,
+                        (int)length, text ? text : "", components, width,
+                        (unsigned)LLVMGetTypeKind(type));
+         }
       }
       if (io) {
          io->buffer = desc; io->primitive = primitive; io->argument_buffer = indirect;

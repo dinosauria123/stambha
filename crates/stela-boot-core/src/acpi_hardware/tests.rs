@@ -340,3 +340,68 @@ fn repeated_queries_are_logged_up_to_a_bound_of_each_kind() {
     }
     assert!(!ec.repeated(1));
 }
+
+#[test]
+fn a_query_that_holds_the_boot_processor_is_named_up_to_a_bound() {
+    let mut ec = EcGovernor::new(0);
+    assert!(!ec.held(HELD_MS - 1), "an ordinary query");
+    for _ in 0..LOGGED_HOLDS {
+        assert!(ec.held(1_001));
+    }
+    assert!(!ec.held(1_001));
+    let line = held_line(0x0b, 1_001, 1_000);
+    assert!(line.contains("_Q0B held the boot processor 1001 ms, 1000 ms of them in AML's Sleep"));
+}
+
+#[test]
+fn a_processors_notification_does_not_refresh_the_power_objects() {
+    let processors = [String::from("\\_PR_.CP00"), String::from("\\_PR_.CP01")];
+    // Coreboot's PNOT notifies each processor when _PSR is read.
+    assert!(!may_change_power(Some("\\_PR_.CP00"), &processors));
+    assert!(!may_change_power(Some("\\_PR_.CP01"), &processors));
+    // A battery, the AC adapter, the lid and an unnamed object still do.
+    for path in ["\\_SB_.EC__.BAT0", "\\_SB_.EC__.AC__", "\\_SB_.LID_"] {
+        assert!(may_change_power(Some(path), &processors), "{path}");
+    }
+    assert!(may_change_power(None, &processors));
+    // Where the processors cannot be read, every notification does.
+    assert!(may_change_power(Some("\\_PR_.CP00"), &[]));
+}
+
+#[test]
+fn an_ec_that_fails_again_soon_is_tried_less_often_and_one_that_works_starts_over() {
+    let mut recovery = EcRecovery::default();
+    assert!(recovery.due(0));
+    assert_eq!(recovery.tried(0), 5);
+    // It fails at each reading after it came back.
+    let mut now = 0;
+    let mut waits = Vec::new();
+    for _ in 0..8 {
+        let wait = (1..).find(|&s| recovery.due(now + s * 1000)).unwrap();
+        now += wait * 1000;
+        waits.push(recovery.tried(now));
+    }
+    assert_eq!(waits, [10, 20, 40, 80, 160, 300, 300, 300]);
+    // A ThinkPad T480's fails every few minutes and works in between.
+    now += 300_000 + 60_000;
+    assert_eq!(recovery.tried(now), 5);
+    assert_eq!(recovery.tried(now + 170_000), 5);
+}
+
+#[test]
+fn ec_events_go_on_after_a_recovery_only_where_they_were_stopped() {
+    let mut governor = EcGovernor::new(0);
+    assert!(governor.first(0x14));
+    assert!(!governor.resume(), "nothing stopped");
+    for _ in 1..EC_FAILURES {
+        assert!(!governor.failed());
+    }
+    assert!(governor.failed());
+    assert_eq!(governor.admit(1), Admit::Stopped);
+    assert!(governor.resume());
+    assert!(!governor.resume(), "once");
+    assert_eq!(governor.admit(2), Admit::Take);
+    // Its failures count anew, and what the boot named stays named.
+    assert!(!governor.failed());
+    assert!(!governor.first(0x14));
+}

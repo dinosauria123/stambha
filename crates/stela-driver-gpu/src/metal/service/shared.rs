@@ -794,6 +794,12 @@ impl<B: Backend, C: Compiler> Drop for Turn<'_, B, C> {
             (self.0.host.run)(self.0.host.stack, &mut || completed |= (**self).signaled());
         }
         let refusing = self.0.refusals.load(Ordering::Acquire) != 0;
+        // Only a look sends work the kernel driver never saw again, and no
+        // waiter asks for one while it is held: ask for it here, or a still
+        // picture would stay until another call came.
+        if !self.device().is_lost() && self.device().unsent() {
+            self.0.stale.store(true, Ordering::SeqCst);
+        }
         let device = self.device();
         let submitted = device.submitted_serial();
         let serial = device.completed_serial();
@@ -1176,6 +1182,12 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     /// rather than failing for a wait.
     pub fn defer_for_wait(&self) -> bool {
         self.job_lock.lock.defer_for_wait()
+    }
+
+    /// Whether [`Self::defer_for_wait`] would have the call served now made
+    /// again, asked without marking a withdrawal.
+    pub fn may_defer_for_wait(&self) -> bool {
+        self.job_lock.lock.may_defer()
     }
 
     /// Runs jobs in slices that `slicer` starts on the compile stack
@@ -2270,9 +2282,15 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     /// holds the service, once it leaves.
     pub fn interrupted(&self) {
         self.stale.store(true, Ordering::SeqCst);
-        if let Some(mut turn) = self.try_turn() {
-            turn.look();
-        }
+        let Some(mut turn) = self.try_turn() else {
+            // The call may be this processor's own, waiting in the driver
+            // for the Linux work that led here: ANV submits holding the
+            // device's mutex, which the upkeep's frees take. The look the
+            // call asks for as it leaves runs the upkeep.
+            return;
+        };
+        turn.look();
+        drop(turn);
         // The platform looks where a host kernel call costs least, which is
         // where the work after the turns costs least too.
         if self.upkeep_asked.load(Ordering::Acquire) {

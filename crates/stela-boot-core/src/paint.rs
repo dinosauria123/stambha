@@ -57,6 +57,8 @@ pub struct Paint {
     pixels: Vec<u32>,
     /// The sky, once [`Self::backdrop`] worked it out.
     sky: Option<Vec<u32>>,
+    /// The pillar wears the holidays' snow and star ([`crate::festive`]).
+    festive: bool,
 }
 
 /// A rectangle in page units: left, top, width, height.
@@ -73,6 +75,28 @@ impl Paint {
             scale: scale.max(1),
             pixels: vec![BACKGROUND; width * height],
             sky: None,
+            festive: false,
+        }
+    }
+
+    /// Whether the pillar wears the holidays' snow and star.
+    pub fn set_festive(&mut self, festive: bool) {
+        self.festive = festive;
+    }
+
+    pub fn festive(&self) -> bool {
+        self.festive
+    }
+
+    /// Screen pixels a page unit takes.
+    pub fn unit(&self) -> usize {
+        self.scale
+    }
+
+    /// The pixel at `at` of [`Self::pixels`], if the page has it.
+    pub(crate) fn set_pixel(&mut self, at: usize, pixel: u32) {
+        if let Some(place) = self.pixels.get_mut(at) {
+            *place = pixel;
         }
     }
 
@@ -111,7 +135,7 @@ impl Paint {
     }
 
     /// `colour` over device pixel (`x`, `y`) by `alpha` of [`SUB`].
-    fn blend(&mut self, x: usize, y: usize, colour: u32, alpha: i64) {
+    pub(crate) fn blend(&mut self, x: usize, y: usize, colour: u32, alpha: i64) {
         if x >= self.width || y >= self.height || alpha <= 0 {
             return;
         }
@@ -467,12 +491,18 @@ impl Paint {
 
     /// The logo, `size` units square from (`x`, `y`).
     pub fn logo(&mut self, x: usize, y: usize, size: usize) {
-        self.sampled(x, y, size, crate::screen::logo_pixel);
+        match self.festive {
+            true => self.sampled(x, y, size, crate::screen::festive_logo_pixel),
+            false => self.sampled(x, y, size, crate::screen::logo_pixel),
+        }
     }
 
     /// The logo's pillar alone, `size` units square from (`x`, `y`).
     pub fn pillar(&mut self, x: usize, y: usize, size: usize) {
-        self.sampled(x, y, size, crate::screen::pillar_pixel);
+        match self.festive {
+            true => self.sampled(x, y, size, crate::screen::festive_pillar_pixel),
+            false => self.sampled(x, y, size, crate::screen::pillar_pixel),
+        }
     }
 
     /// The first and last glyph rows any character of `text` sets.

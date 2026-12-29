@@ -49,11 +49,6 @@ impl<X: Transport, A: Attention, T: i2c::Timer> Device<X, A, T> {
             let f01 = self.f01.ok_or(Error::MissingF01)?;
             let address = Self::register(f01.control, 1)?;
             self.transport.write(address, &irq_mask)?;
-            let mut actual = buffer(irq_mask.len())?;
-            self.transport.read(address, &mut actual)?;
-            if actual != irq_mask {
-                return Err(Error::ConfigurationRejected);
-            }
             self.irq_mask = irq_mask;
             self.f12 = engines;
             Ok(())

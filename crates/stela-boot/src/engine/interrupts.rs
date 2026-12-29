@@ -962,7 +962,7 @@ pub fn fatal(frame: &Frame) -> ! {
     output::fatal(format_args!(
         "unexpected x86 exception in the system engine: vector={} error={:#x} rip={:#x} \
          (image+{:#x}) code={} rax={:#x} cr2={:#x} cr3={:#x} drivers={drivers} \
-         stack={callers}{machine_check}",
+         stack={callers}{machine_check}{}",
         frame.vector,
         frame.error,
         frame.rip,
@@ -970,7 +970,8 @@ pub fn fatal(frame: &Frame) -> ! {
         output::Code::at(frame.rip),
         frame.rax,
         cr2(),
-        cr3()
+        cr3(),
+        output::allocation_failure()
     ))
 }
 

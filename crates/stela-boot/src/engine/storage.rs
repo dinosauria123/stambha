@@ -676,8 +676,8 @@ struct Service {
     /// commands without one is polled, and said so once.
     heard: staged_disk::SignalWatch,
     /// Host commands that failed, which the guest sees only as its
-    /// controller's error status.
-    failures: u64,
+    /// controller's error status, and which of them are logged.
+    failures: staged_disk::FailureLines,
     /// The commands started and not finished, by tag, to name one whose
     /// finish held its processor ([`HELD`]).
     started: Vec<(u32, staged_disk::CommandName)>,
@@ -688,8 +688,8 @@ struct Service {
 static HELD: staged_disk::HeldCalls = staged_disk::HeldCalls::new();
 
 impl Service {
-    /// Logs a failed host command: the first few, then each power-of-two
-    /// count, so a failing disk stays visible without flooding the log.
+    /// Logs a failed host command, where it gets a line
+    /// ([`staged_disk::FailureLines`]).
     fn failed<T>(
         &mut self,
         operation: &str,
@@ -699,12 +699,11 @@ impl Service {
         if let Err(error) = &result {
             // What the USB storage recovery did for it comes first.
             report_usb_recoveries();
-            self.failures += 1;
-            if self.failures <= 16 || self.failures.is_power_of_two() {
+            let now = super::host::fresh_counter() / (super::host::COUNTER_HZ / 1_000_000);
+            if let Some(failures) = self.failures.failed(now) {
                 output::arguments(format_args!(
-                    "HOST DISK ERROR serial={} {operation}={at}: {error} failures={}\n",
-                    stela_contracts::masked::Tail(&self.inner.identity().serial),
-                    self.failures
+                    "HOST DISK ERROR serial={} {operation}={at}: {error} failures={failures}\n",
+                    stela_contracts::masked::Tail(&self.inner.identity().serial)
                 ));
             }
         }
@@ -714,7 +713,8 @@ impl Service {
 
 /// One line per USB storage command the recovery ladder ran for since the
 /// last call (`stela_drivers::usb::storage::take_recoveries`): what failed
-/// it, the furthest step that ran, and whether it completed.
+/// it, the furthest step that ran, and whether it completed. Then where a
+/// port reset failed, and the commands run again after a unit's sense.
 fn report_usb_recoveries() {
     let (recoveries, replaced) = stela_drivers::usb::storage::take_recoveries();
     for recovery in &recoveries {
@@ -723,6 +723,19 @@ fn report_usb_recoveries() {
     if replaced != 0 {
         output::arguments(format_args!(
             "HOST USB DISK RECOVERY {replaced} more commands recovered or failed since the last report\n"
+        ));
+    }
+    if let Some(failure) = stela_drivers::usb::storage::take_reset_failure() {
+        output::arguments(format_args!("HOST USB DISK RESET FAILED {failure}\n"));
+    }
+    let (retried, sense) = stela_drivers::usb::storage::take_sense_retries();
+    if retried != 0
+        && let Some(sense) = sense
+    {
+        output::arguments(format_args!(
+            "HOST USB DISK queued commands run again after the unit's sense: {retried}, the last \
+             {:02x}/{:02x}/{:02x}\n",
+            sense.key, sense.asc, sense.ascq
         ));
     }
     let (changed, sense) = stela_drivers::usb::storage::take_media_changes();
@@ -845,6 +858,58 @@ impl Service {
         self.looked.set(staged_disk::LookGate::default());
         // Reported with the loader's root and interrupts restored.
         self.failed("start lba", lba, started)
+    }
+}
+
+/// `HOST NVME RECOVERY` lines: what an NVMe controller's timeout handling
+/// did since the last report (`stela_drivers::storage::nvme::parts`). A
+/// host disk that stops answering every command shows only a busy count
+/// otherwise, until macOS's own NVMe timeout panics.
+pub(super) fn nvme_recovery_lines() {
+    use stela_drivers::storage::nvme::parts::{Recovery, take_recoveries};
+    let (notes, lost) = take_recoveries();
+    for note in notes {
+        match note {
+            Recovery::TimedOut {
+                opcode,
+                lba,
+                status,
+                aborted,
+            } => output::arguments(format_args!(
+                "HOST NVME RECOVERY command opcode={opcode:#04x} lba={lba} passed its \
+                 deadline; CSTS={status:#010x}{}\n",
+                if aborted {
+                    ": aborted, and the controller is reset if the abort goes unanswered"
+                } else {
+                    ": the controller is removed or fatally failed (CFS), reset at once"
+                },
+            )),
+            Recovery::AbortAnswered { result, status } => output::arguments(format_args!(
+                "HOST NVME RECOVERY abort answered result={result:#x} status={status:#x}: the \
+                 command {}\n",
+                if result & 1 == 0 {
+                    "was aborted and runs again"
+                } else {
+                    "was not aborted and keeps its deadline"
+                },
+            )),
+            Recovery::AbortUnanswered { opcode, status } => output::arguments(format_args!(
+                "HOST NVME RECOVERY abort unanswered for opcode={opcode:#04x}; CSTS={status:#010x}: \
+                 resetting the controller (disable, enable, queues again)\n"
+            )),
+            Recovery::Restarted { commands } => output::arguments(format_args!(
+                "HOST NVME RECOVERY controller reset done: {commands} commands run again\n"
+            )),
+            Recovery::Failed { status } => output::arguments(format_args!(
+                "HOST NVME RECOVERY controller reset FAILED status={status:#x}: every command \
+                 on this disk fails from now on\n"
+            )),
+        }
+    }
+    if lost != 0 {
+        output::arguments(format_args!(
+            "HOST NVME RECOVERY {lost} older notes left out\n"
+        ));
     }
 }
 
@@ -1186,7 +1251,7 @@ impl stela_drivers::probe::Observer for Observer {
             signals: Cell::new(None),
             looked: Cell::new(staged_disk::LookGate::default()),
             heard: staged_disk::SignalWatch::default(),
-            failures: 0,
+            failures: staged_disk::FailureLines::default(),
             started: Vec::new(),
         });
         self.resumed = between_drivers(|| crate::log_file::resume_quietly(Box::new(log)));
@@ -1196,6 +1261,10 @@ impl stela_drivers::probe::Observer for Observer {
         &mut self,
         identity: &stela_drivers::bus::pci::Identity,
     ) -> stela_drivers::probe::Start {
+        // Each device's start has the step watchdog's whole time: without
+        // this the starts of one pass shared it, and a disk that took its
+        // time after others that did froze the boot.
+        super::step_watchdog::progress();
         let function = device_starts::Function::from(identity);
         let is_first = self.first == Some(function.address);
         if !self.resumed && !is_first && !core::mem::replace(&mut self.told_unrecorded, true) {
@@ -1674,6 +1743,7 @@ impl HostDisks {
             }
             output::arguments(format_args!("{line}\n"));
         }
+        nvme_recovery_lines();
         // The longest of each part of a host disk call: the drivers' lock
         // and root change for any caller, a disk's calls inside them, and a
         // staged disk's step.
@@ -1799,6 +1869,9 @@ pub struct Selection<'a> {
     pub preboot: Option<&'a Target>,
     /// The translation store, by its GUID; left out when it cannot open.
     pub store: Option<Guid>,
+    /// With `--store-esp`, admit the translation and pipeline store on an EFI
+    /// system partition (`Named::Host`); off by default (`Named::Unique`).
+    pub store_esp: bool,
     /// The USB's boot log, by its GUID; left out when it cannot open.
     pub log: Option<Guid>,
     /// Required host-owned durable FDR file volume, when explicitly staged.
@@ -1828,6 +1901,8 @@ pub struct Selection<'a> {
     /// `--audio`: the HD Audio controllers are bound and one analog output
     /// started for the guest's sound (`super::audio`).
     pub audio: bool,
+    /// `--usb-audio`: a USB audio interface plays before HD Audio.
+    pub usb_audio: bool,
 }
 
 /// Open the explicitly selected partitions in the loader's identity root
@@ -1857,6 +1932,7 @@ pub unsafe fn open(
         medium,
         preboot,
         store,
+        store_esp,
         log,
         fdr,
         journal,
@@ -1868,6 +1944,7 @@ pub unsafe fn open(
         device_skips,
         device_needs,
         audio,
+        usb_audio,
     } = *selection;
     if let Some(serial) = usb_disks
         .iter()
@@ -1930,8 +2007,12 @@ pub unsafe fn open(
         }
         for readback in host.control_readbacks.iter() {
             output::arguments(format_args!(
-                "HOST HD AUDIO {location}: {readback:?}, gone on past as Linux's azx_init_pci \
-                 does\n"
+                "HOST HD AUDIO {location}: {readback:?}, gone on past as Linux's {} does\n",
+                if readback.offset == 0x48 {
+                    "hda_intel_init_chip (the clock gate around the link reset)"
+                } else {
+                    "azx_init_pci"
+                }
             ));
         }
         for codec in &host.codecs {
@@ -1960,10 +2041,13 @@ pub unsafe fn open(
         }
     }
     // HD Audio controllers stay attached for the boot. Only `--audio` binds
-    // them (`Observer::host_audio`); then the first one that starts an
-    // analog output plays the guest's sound (`super::audio`).
+    // them (`Observer::host_audio`); then the first HD Audio controller that
+    // starts an analog output plays the guest's sound, or, with
+    // `--usb-audio`, a USB audio interface that starts a stream before them
+    // (`super::audio`).
     super::audio::hda_controllers(devices.hda_hosts.len());
-    if audio {
+    let usb = audio && usb_audio && super::audio::start_usb_output(&mut devices.audio, root);
+    if audio && !usb {
         super::audio::start_hda_output(&mut devices.hda_hosts, root);
     }
     Vec::leak(core::mem::take(&mut devices.hda_hosts));
@@ -1999,7 +2083,7 @@ pub unsafe fn open(
             signals: Cell::new(None),
             looked: Cell::new(staged_disk::LookGate::default()),
             heard: staged_disk::SignalWatch::default(),
-            failures: 0,
+            failures: staged_disk::FailureLines::default(),
             started: Vec::new(),
         })
     };
@@ -2108,6 +2192,12 @@ pub unsafe fn open(
                 targets.first().copied(),
                 early_log || log.is_some(),
             );
+            // Not for a check that ended or a disk that refused the plan.
+            let missing = format!("{refusal}").contains(&format!("{}", LocateError::NoDisk));
+            let refusal = match missing {
+                true => with_vmd_advice(refusal, &devices),
+                false => refusal,
+            };
             return Err(Refused { refusal, log });
         }
     };
@@ -2192,6 +2282,9 @@ pub unsafe fn open(
     for (address, warning) in &devices.warnings {
         output::arguments(format_args!("HOST WARNING pci={address}: {warning}\n"));
     }
+    for (location, setup) in devices.bluetooth_rom_setups() {
+        output::arguments(format_args!("BLUETOOTH ROM {location}: {setup}\n"));
+    }
     for (location, error) in devices.bluetooth_failures() {
         output::arguments(format_args!("BLUETOOTH FAILED {location}: {error}\n"));
     }
@@ -2234,6 +2327,15 @@ pub unsafe fn open(
     for line in &network_account {
         output::arguments(format_args!("HOST NETWORK not started: {line}\n"));
     }
+    for address in devices.wifi_ownership_refused() {
+        output::arguments(format_args!(
+            "WIFI {address} did not start: its MediaTek chip refused the driver through every \
+             request and reset; the cause is not known, and turning the PC fully off and on \
+             helped on some PCs and not on others\n"
+        ));
+        crate::status::warning(WIFI_REFUSED);
+    }
+    WIFI_ROOT.store(root, core::sync::atomic::Ordering::Release);
     let inputs = Inputs {
         devices: core::mem::take(&mut devices.inputs),
         root,
@@ -2294,7 +2396,10 @@ pub unsafe fn open(
         .collect();
     let required = named.len();
     let mut optional: Vec<(Named, Optional)> = store
-        .map(|guid| (Named::Unique(guid), Optional::Store))
+        // By default `Optional::Store` uses `Named::Unique` so an internal ESP
+        // shared with another OS is not written unasked; `--store-esp` opts
+        // into `Named::Host`, like `log` and `fdr`.
+        .map(|guid| (Named::store(guid, store_esp), Optional::Store))
         .into_iter()
         .chain(log.map(|guid| (Named::Host(guid), Optional::Log)))
         .collect();
@@ -2359,11 +2464,19 @@ pub unsafe fn open(
             }
             Err((at, error)) => {
                 let role = role_of(at, targets.len(), medium.is_some(), preboot.is_some());
+                let missing = matches!(
+                    (&named[at], &error),
+                    (Named::Disk(_), storage::StorageError::NoDisk { .. })
+                );
                 let refusal = describe(&named[at], error);
                 // The USB's log, when its disk is here though a required
                 // partition is not, keeps this step's lines and the account.
                 let log = boot_log(&mut devices.disks);
                 let refusal = refuse!("{role}: {refusal}", role, %refusal);
+                let refusal = match missing {
+                    true => with_vmd_advice(refusal, &devices),
+                    false => refusal,
+                };
                 // Without it the stop that follows leaves these lines, its
                 // newest, in the PC's firmware (`stop_record`).
                 account(
@@ -2464,7 +2577,7 @@ pub unsafe fn open(
                 signals: Cell::new(None),
                 looked: Cell::new(staged_disk::LookGate::default()),
                 heard: staged_disk::SignalWatch::default(),
-                failures: 0,
+                failures: staged_disk::FailureLines::default(),
                 started: Vec::new(),
             }) as Box<dyn BlockDevice>
         })
@@ -2640,11 +2753,22 @@ fn prepare(
     }
 }
 
+/// Whether this boot's install check passed ([`check`]).
+static CHECK_PASSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether [`open`] refused because its install check passed: the boot was
+/// asked for nothing more, so its end is no failure.
+pub fn check_passed() -> bool {
+    CHECK_PASSED.load(Ordering::Acquire)
+}
+
 /// Check the plan on `disk` with Stela's own driver, writing nothing
 /// (`disk_plan::Plan::check`, which is given the disk only to read), each
 /// step an `INSTALL CHECK` line of the log, the last its `RESULT`. The
 /// refusal that ends the boot there, as a check ends whatever it found:
-/// nothing after it writes the disk, or the firmware's `BootNext`.
+/// nothing after it writes the disk, or the firmware's `BootNext`. One that
+/// passed says so to the caller ([`check_passed`]), which ends the boot as
+/// done and not as failed.
 fn check(plan: &Plan, disk: &mut dyn BlockDevice, name: &str) -> crate::Refusal {
     let mut say = |line: &str| output::arguments(format_args!("INSTALL CHECK {line}\n"));
     match plan.check(&mut ReadOnly::new(disk), &mut say) {
@@ -2654,6 +2778,7 @@ fn check(plan: &Plan, disk: &mut dyn BlockDevice, name: &str) -> crate::Refusal 
                  table, no zeroes, no TRIM, no BootNext",
             );
             crate::status::done("PASS. Nothing was installed: this was only a check");
+            CHECK_PASSED.store(true, Ordering::Release);
             refuse!(
                 "Install check PASSED on {name}. Nothing was installed: this was only a check. \
                  Choose Install macOS to install: turn the PC off, start Stambha again, choose \
@@ -2868,6 +2993,29 @@ fn account(
     }
 }
 
+/// What a person can do when Stambha could not start the Intel VMD host
+/// this PC's disks lie behind (elixirbuddy's Arrow Lake-HX laptop, whose
+/// disk was found once it was off). Windows' boot drivers are those of the
+/// setting it was installed with, and the change can make BitLocker ask for
+/// its key.
+const VMD_ADVICE: &str = "This PC's disks lie behind Intel VMD (also called RST or RAID), which \
+     Stambha could not start here. In the PC's BIOS setup, turn VMD or RAID off, so that the \
+     disks run as AHCI or NVMe, and start again. Careful: a Windows that was installed with it \
+     on may not start until you turn it back on, and may ask for its BitLocker recovery key, so \
+     have that key first";
+
+/// `refusal`, that this boot's disk is not found, with what a person can do
+/// about it where a VMD host that could hold it did not start.
+fn with_vmd_advice(
+    refusal: crate::Refusal,
+    devices: &stela_drivers::probe::Devices,
+) -> crate::Refusal {
+    match devices.vmd_refused.is_empty() {
+        true => refusal,
+        false => refuse!("{refusal}. {advice}", %refusal, advice = VMD_ADVICE),
+    }
+}
+
 /// Why [`open`] stopped, and the USB's boot log when its disk was found, so
 /// the caller keeps the step's lines before it stops.
 pub struct Refused {
@@ -2943,4 +3091,60 @@ pub struct Opened {
 pub struct Inputs {
     pub devices: alloc::vec::Vec<InputDevice>,
     pub root: u64,
+}
+
+/// The screen's line for a MediaTek Wi-Fi chip that refused the driver
+/// (`stela_drivers::probe::Devices::wifi_ownership_refused`).
+const WIFI_REFUSED: &str = "Wi-Fi did not start: its MediaTek chip refused the driver. Turning \
+     the PC fully off and on helped on some PCs, not on all";
+
+/// The loader root the probe's devices are reached in, for the Wi-Fi
+/// hand-back at the stop ([`hand_back_wifi`]).
+static WIFI_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Hand every MediaTek Wi-Fi function that started, or failed to, back as Linux's
+/// `mt7921_pci_shutdown` and `mt7925_pci_shutdown` do before a reboot or
+/// power-off (driver own, WFDMA stopped, WLAN subsystem reset), so the next
+/// boot does not find this one's firmware running: an RZ616 left running
+/// through a restart that kept the PC powered refused the driver at the
+/// next boot (klangfan's boots 9 and 10, 2026-12-06), though whether the
+/// running firmware was the reason is not known. `before` names the
+/// transition for the boot log.
+pub(super) fn hand_back_wifi(before: &str) {
+    let functions = stela_drivers::probe::hand_back::take();
+    if functions.is_empty() {
+        return;
+    }
+    let root = WIFI_ROOT.load(core::sync::atomic::Ordering::Acquire);
+    super::network::in_loader_root(root, || {
+        for (location, function) in functions {
+            let chip = alloc::format!("{:?}", function.chip()).to_uppercase();
+            // SAFETY: the stop runs last: the PC restarts or powers off
+            // next, the guest's network no longer runs, and nothing drives
+            // the function's registers or uses its station again.
+            match unsafe { function.run() } {
+                Ok(done) => {
+                    let said = |step: Result<(), _>, ok: &str| match step {
+                        Ok(()) => alloc::string::String::from(ok),
+                        Err(error) => alloc::format!("{ok} failed ({error:?})"),
+                    };
+                    let owned = match done.owned {
+                        Ok(requests) => alloc::format!("driver own after {requests} request(s)"),
+                        Err(error) => alloc::format!("driver own failed ({error:?})"),
+                    };
+                    output::arguments(format_args!(
+                        "WIFI {chip} {location} handed back before {before}, as Linux's shutdown \
+                         does: {owned}, {}, {}{}\n",
+                        said(done.dma, "DMA stopped"),
+                        said(done.reset, "WLAN subsystem reset"),
+                        if done.complete() { "" } else { " (incomplete)" },
+                    ));
+                }
+                Err(error) => output::arguments(format_args!(
+                    "WIFI {chip} {location} not handed back before {before}: {error}\n"
+                )),
+            }
+        }
+    });
+    output::flush_log();
 }

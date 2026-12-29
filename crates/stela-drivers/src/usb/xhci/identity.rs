@@ -124,7 +124,7 @@ impl Controller {
         })
     }
 
-    pub(super) fn validate_id(&self, id: SlotId) -> Result<u8, BlockError> {
+    pub(in crate::usb) fn validate_id(&self, id: SlotId) -> Result<u8, BlockError> {
         // Reject the consumer's own retired identity before walking the current
         // replacement's topology. This pure, permanent refusal must also win
         // over a suspended replacement and any absent or foreign parent grant.
@@ -141,6 +141,15 @@ impl Controller {
             ));
         }
         Ok(id.slot)
+    }
+
+    /// Whether the device `id` names left the bus for good: its slot is being
+    /// retired or is another device's. One only fenced for a while is not.
+    pub(in crate::usb) fn departed(&self, id: SlotId) -> bool {
+        !self.known_id(id)
+            || self.slots[usize::from(id.slot)]
+                .as_ref()
+                .is_none_or(|state| state.retiring)
     }
 
     pub(super) fn known_id(&self, id: SlotId) -> bool {
@@ -362,6 +371,7 @@ impl DeviceAccess<'_> {
     }
 
     /// Read a standard string descriptor for this exact addressed generation.
+    #[cfg(test)]
     pub(crate) fn string(&mut self, language: u16, index: u8) -> Option<String> {
         let slot = self.slot().ok()?;
         self.controller.string_owned(slot, language, index)

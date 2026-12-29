@@ -304,20 +304,15 @@ fn l1ss_absence_skips_missing_controls_and_malformed_capabilities_still_refuse()
     disable_l1_2_with(&mut older_endpoint, core::slice::from_mut(&mut parent)).unwrap();
     assert_eq!(*writes.borrow(), [(parent.address, 0x188, 0xb)]);
     writes.borrow_mut().clear();
-    for invalid in 0..8 {
+    for invalid in 0..6 {
         let mut broken = device(address(0, 4, 1), Some((8, 8)), &writes);
         add_l1ss(&mut broken, 0x180, 0xf);
         match invalid {
             0 => broken.config.words[0x180 / 4] |= 0x180 << 20, // loop
             1 => broken.config.words[0x180 / 4] |= 0x183 << 20, // misalignment
             2 => broken.config.words[0x180 / 4] |= 0x080 << 20, // below extended space
-            3 => broken.config.words[0x180 / 4] = 0x0002_001e,  // unknown L1SS version
+            3 => broken.config.words[0x184 / 4] = 0,            // support absent
             4 => {
-                broken.config.words[0x180 / 4] |= 0x200 << 20;
-                broken.config.words[0x200 / 4] = 0x0001_001e;
-            }
-            5 => broken.config.words[0x184 / 4] = 0, // support absent
-            6 => {
                 broken.config.words[0x184 / 4] = 0x10;
             } // enabled unsupported L1.2
             _ => {
@@ -330,6 +325,31 @@ fn l1ss_absence_skips_missing_controls_and_malformed_capabilities_still_refuse()
             "invalid {invalid}"
         );
         assert!(writes.borrow().is_empty());
+    }
+}
+
+/// OmAjitJadhav's Arrow Lake-HX (#149): the port above his I226 reports an L1
+/// PM Substates capability of a version this once refused.
+#[test]
+fn an_l1ss_capability_of_any_version_is_used_and_the_first_of_two_counts() {
+    for version in [1u32, 2, 3, 15] {
+        let writes = Writes::default();
+        let mut endpoint = device(address(0, 8, 0), None, &writes);
+        let mut parent = device(address(0, 4, 1), Some((8, 8)), &writes);
+        add_l1ss(&mut endpoint, 0x180, 0xf);
+        add_l1ss(&mut parent, 0x180, 0xf);
+        // The first capability of that version, then a second at 0x200.
+        parent.config.words[0x180 / 4] = 0x200 << 20 | version << 16 | 0x1e;
+        parent.config.words[0x200 / 4] = 0x0001_001e;
+        parent.config.words[0x204 / 4] = 0x1f;
+        parent.config.words[0x208 / 4] = 0xf;
+        disable_l1_2_with(&mut endpoint, core::slice::from_mut(&mut parent)).unwrap();
+        assert_eq!(
+            *writes.borrow(),
+            [(endpoint.address, 0x188, 0xb), (parent.address, 0x188, 0xb)],
+            "version {version}"
+        );
+        assert_eq!(parent.config.words[0x208 / 4], 0xf);
     }
 }
 

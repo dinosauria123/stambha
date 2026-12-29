@@ -11,7 +11,7 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
         now: u64,
     ) -> Result<(), Error> {
         Self::abort_channel(s)?;
-        let token = s.roc_token.checked_add(1).ok_or(Error::NeedsDrain)?;
+        let token = crate::wifi::mediatek::bootstrap::client::radio::next_roc_token(s.roc_token);
         let codec = s.six_ghz.as_ref().ok_or(Error::WrongPhase)?.codec();
         let request = codec.roc(token, 1000).map_err(Error::Codec)?;
         let abort = codec.abort_roc(token).map_err(Error::Codec)?;

@@ -99,7 +99,7 @@ fn on(option: &str) -> bool {
     value(option) == "on"
 }
 
-fn forks() -> [Fork; 28] {
+fn forks() -> [Fork; 32] {
     [
         Fork {
             valid: &["--acpi-hardware"],
@@ -161,6 +161,18 @@ fn forks() -> [Fork; 28] {
         Fork {
             valid: &["--no-intel-wifi-wide"],
             set: |o, _| o.no_intel_wifi_wide = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
+            valid: &["--intel-bluetooth-rom"],
+            set: |o, _| o.intel_bluetooth_rom = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
+            valid: &["--intel-wifi-7000"],
+            set: |o, _| o.intel_wifi_7000 = true,
             bad: &[],
             duplicate: None,
         },
@@ -340,6 +352,18 @@ fn forks() -> [Fork; 28] {
             bad: &[],
             duplicate: None,
         },
+        Fork {
+            valid: &["--store-esp"],
+            set: |o, _| o.store_esp = true,
+            bad: &[],
+            duplicate: None,
+        },
+        Fork {
+            valid: &["--io-cstates"],
+            set: |o, _| o.io_cstates = true,
+            bad: &[],
+            duplicate: None,
+        },
     ]
 }
 
@@ -402,6 +426,8 @@ fn setup_lines_and_the_stick_s_choices_mean_what_they_meant() {
         // No line setup or the stick writes gives the guest a speaker;
         // the boot's defaults do (apply_feature_defaults).
         assert!(!options.audio && !options.no_audio && !options.no_bluetooth_lend);
+        assert!(!options.store_esp);
+        assert!(!options.io_cstates);
     }
 }
 

@@ -125,12 +125,21 @@ void *realloc(void *pointer, size_t size)
 	size_t old = block->size - header;
 	if (size <= old)
 		return pointer;
-	void *grown = aligned_alloc(block->alignment, size);
-	if (grown) {
-		memcpy(grown, pointer, old);
-		free(pointer);
+	if (size > SIZE_MAX - header) {
+		errno = ENOMEM;
+		return NULL;
 	}
-	return grown;
+	/* The host grows the block where it is when the memory after it is free:
+	 * a copy needs the old and the new block at once. */
+	char *base = stela_libc_reallocate((char *)pointer - header, block->size, header + size,
+					   block->alignment);
+	if (!base) {
+		errno = ENOMEM;
+		return NULL;
+	}
+	block = (struct block *)(base + header) - 1;
+	block->size = header + size;
+	return base + header;
 }
 
 int posix_memalign(void **pointer, size_t alignment, size_t size)

@@ -48,6 +48,7 @@ fn modelled_as(
         signalled,
         events: Events::default(),
         fetch_left: false,
+        jam: Jam::default(),
     }
 }
 

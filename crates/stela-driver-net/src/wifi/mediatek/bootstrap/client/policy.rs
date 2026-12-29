@@ -747,6 +747,14 @@ impl<I: BarIo, Q: QueueIo, C: 'static> ManagedClient<I, Q, C> {
     pub fn transmit_detail(&self) -> alloc::string::String {
         self.client.transmit_detail()
     }
+    /// [`Client::join_end`].
+    pub fn join_end(&self) -> Option<(alloc::string::String, bool)> {
+        self.client.join_end()
+    }
+    /// [`Client::is_mt7925`].
+    pub fn is_mt7925(&self) -> bool {
+        self.client.is_mt7925()
+    }
     pub fn country(&self) -> [u8; 2] {
         self.country.alpha2()
     }

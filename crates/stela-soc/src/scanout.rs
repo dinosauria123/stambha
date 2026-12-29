@@ -51,6 +51,10 @@ pub enum PixelFormat {
     /// them (an sRGB view encodes through the curve as it writes), so each
     /// shows its value clamped to the display's [0, 1]: [`XR10_DISPLAY`].
     Xr10A8 { alpha: u64, alpha_stride: u32 },
+    /// `'w30r'`, the guest's Metal `BGR10_XR` (CoreVideo's
+    /// `30RGBLEPackedWideGamut`), a CAMetalLayer's drawable: the color words
+    /// of [`Self::Xr10A8`] alone, opaque whatever their top two bits hold.
+    Xr10,
 }
 
 /// The 8-bit display value of each extended-range code: its value
@@ -117,14 +121,15 @@ impl PixelFormat {
             PixelFormat::Rgba8888 => u32::from_be_bytes(*b"RGBA"),
             PixelFormat::Argb2101010 => u32::from_be_bytes(*b"l10r"),
             PixelFormat::Xr10A8 { .. } => u32::from_be_bytes(*b"&b38"),
+            PixelFormat::Xr10 => u32::from_be_bytes(*b"w30r"),
         }
     }
 
-    /// The format of the rows [`Layer::read_row`] returns: two-plane
-    /// extended-range rows arrive as BGRA8.
+    /// The format of the rows [`Layer::read_row`] returns: extended-range
+    /// rows arrive as BGRA8.
     const fn row_format(self) -> Self {
         match self {
-            PixelFormat::Xr10A8 { .. } => PixelFormat::Bgra8888,
+            PixelFormat::Xr10A8 { .. } | PixelFormat::Xr10 => PixelFormat::Bgra8888,
             format => format,
         }
     }
@@ -136,6 +141,7 @@ impl PixelFormat {
             PixelFormat::Bgra8888,
             PixelFormat::Rgba8888,
             PixelFormat::Argb2101010,
+            PixelFormat::Xr10,
         ]
         .into_iter()
         .find(|format| format.fourcc() == code)
@@ -600,8 +606,8 @@ impl Layer {
     }
 
     /// Reads source row `from_y` from its pixel `skip` into `out`, in
-    /// [`PixelFormat::row_format`]: a two-plane extended-range row is
-    /// converted, its alpha read from its plane unless `opaque` (a
+    /// [`PixelFormat::row_format`]: an extended-range row is converted, a
+    /// two-plane one's alpha read from its plane unless `opaque` (a
     /// premultiplied bottom layer, which shows over black whatever its
     /// alpha).
     fn read_row(
@@ -621,6 +627,10 @@ impl Layer {
             .ok_or(refuse!("layer row address overflows"))?;
         if !read(iova, out) {
             return Err(refuse!("surface row is not reachable through its DART"));
+        }
+        if self.surface.format == PixelFormat::Xr10 {
+            xr10_row(out);
+            return Ok(());
         }
         let PixelFormat::Xr10A8 {
             alpha,
@@ -732,7 +742,7 @@ impl PixelFormat {
         match self {
             PixelFormat::Bgra8888 => Some((2, 0)),
             PixelFormat::Rgba8888 => Some((0, 2)),
-            PixelFormat::Argb2101010 | PixelFormat::Xr10A8 { .. } => None,
+            PixelFormat::Argb2101010 | PixelFormat::Xr10A8 { .. } | PixelFormat::Xr10 => None,
         }
     }
 
@@ -748,7 +758,9 @@ impl PixelFormat {
                 [ten(20), ten(10), ten(0), (value >> 30) as u8 * 85]
             }
             // Its rows are read as BGRA8 (`row_format`).
-            PixelFormat::Xr10A8 { .. } => [pixel[2], pixel[1], pixel[0], pixel[3]],
+            PixelFormat::Xr10A8 { .. } | PixelFormat::Xr10 => {
+                [pixel[2], pixel[1], pixel[0], pixel[3]]
+            }
         }
     }
 }
@@ -1313,7 +1325,7 @@ impl<'a> Rows<'a> {
                 continue;
             }
             let (surface, source, destination) = (layer.surface, layer.source, layer.destination);
-            // Two-plane extended-range rows arrive as BGRA8.
+            // Extended-range rows arrive as BGRA8.
             let surface = Surface {
                 format: surface.format.row_format(),
                 ..surface
@@ -1500,11 +1512,12 @@ mod tests {
     }
 
     #[test]
-    fn fourcc_round_trips_the_two_known_formats() {
+    fn fourcc_round_trips_the_known_formats() {
         for format in [
             PixelFormat::Bgra8888,
             PixelFormat::Rgba8888,
             PixelFormat::Argb2101010,
+            PixelFormat::Xr10,
         ] {
             assert_eq!(PixelFormat::from_fourcc(format.fourcc()), Some(format));
         }
@@ -1576,6 +1589,45 @@ mod tests {
                 alpha_stride: 1280,
             },
             iova: 0,
+        }
+    }
+
+    /// A `w30r` surface shows its codes' values and is opaque: premultiplied
+    /// or straight, at the bottom or scaled over another layer, with its
+    /// words' top two bits zeros or ones.
+    #[test]
+    fn opaque_extended_range_surfaces_show_their_codes() {
+        let mut memory = alloc::vec![0u8; 5_251_264];
+        let surface = Surface {
+            format: PixelFormat::Xr10,
+            ..extended_surface(&mut memory)
+        };
+        // Apple's encoder writes ones above the codes; the CPU may not.
+        for word in memory[..5120 * 400].as_chunks_mut::<4>().0 {
+            word[3] |= 0xc0;
+        }
+        let mode = Mode {
+            width: 1280,
+            height: 800,
+            format: PixelFormat::Bgra8888,
+        };
+        let whole = Rect::whole(1280, 800);
+        let display = |code: usize| XR10_DISPLAY[code % 1024];
+        let shown = |x: usize, y: usize| [display(x), display(y), display(x + y), 0xff];
+        for premultiplied in [false, true] {
+            let layer = Layer::new(surface, whole, whole, premultiplied).unwrap();
+            let frame = compose(&[layer], mode, reader(&memory)).unwrap();
+            for (x, y) in [(0, 0), (700, 1), (1279, 799), (383, 400)] {
+                let at = (y * 1280 + x) * 4;
+                assert_eq!(frame[at..at + 4], shown(x, y), "{x} {y}");
+            }
+            let source = Rect::whole(640, 400);
+            let scaled = Layer::new(surface, source, whole, premultiplied).unwrap();
+            let frame = compose(&[layer, scaled], mode, reader(&memory)).unwrap();
+            for (x, y) in [(0, 0), (700, 1), (1279, 799), (383, 400)] {
+                let at = (y * 1280 + x) * 4;
+                assert_eq!(frame[at..at + 4], shown(x / 2, y / 2), "{x} {y}");
+            }
         }
     }
 

@@ -62,6 +62,10 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
         if s.phase != Phase::Idle || s.authentication_end.is_some() {
             return Err(Error::Busy);
         }
+        // An SAE exchange's association goes on with the exchange's counts.
+        if s.station.external_authentication().is_none() {
+            Self::join_begins(s);
+        }
         if Some(profile.interface) != s.interface.registered_context()
             || profile.peer != join.bssid
             || profile.channel != join.channel

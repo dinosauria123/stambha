@@ -209,6 +209,12 @@ pub(super) fn wait_point() -> bool {
     true
 }
 
+/// Whether another job than the one this processor runs a slice of waits
+/// between its slices.
+pub(super) fn others_wait() -> bool {
+    BETWEEN.load(Ordering::Relaxed) != 0
+}
+
 /// Whether a slice that waits here can give its processor back.
 pub(super) fn can_end() -> bool {
     may_end().is_some()

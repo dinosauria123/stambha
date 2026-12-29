@@ -250,11 +250,6 @@ impl Engine {
         }
         // Initialize the real control bank, never the read-only query bank.
         transport.write(function.control, &controls)?;
-        let mut actual = [0; 12];
-        transport.read(function.control, &mut actual)?;
-        if actual != controls {
-            return Err(Error::ConfigurationRejected);
-        }
         let state_bytes = fingers.div_ceil(4);
         let relative_offset = state_bytes + if has_absolute { fingers * 5 } else { 0 };
         let mut packet_size = relative_offset + if has_relative { fingers * 2 } else { 0 };

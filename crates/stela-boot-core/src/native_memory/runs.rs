@@ -311,6 +311,62 @@ mod tests {
         drop(small);
     }
 
+    /// Arenas within what `retain_arenas` keeps stay arenas when wholly
+    /// free, so the heap's own blocks never take their place; past it one
+    /// spare is kept, as before. The kept arenas serve the next runs with
+    /// no new arena.
+    #[test]
+    fn retained_arenas_stay_arenas_when_wholly_free() {
+        use crate::{
+            heap::Heap,
+            native_memory::{NativeMemory, PAGE},
+        };
+        use core::alloc::Layout;
+        static HEAP: Heap = Heap::new();
+        static SOURCE: NativeMemory = NativeMemory::new(&HEAP, |_, _, _, _| Ok(()));
+        let arena = ARENA_PAGES * PAGE;
+        let bytes = 6 * arena + (16 << 20);
+        let layout = Layout::from_size_align(bytes, 4 << 20).unwrap();
+        // SAFETY: test RAM kept for the whole test; its PA relation is a model.
+        let ram = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!ram.is_null());
+        // SAFETY: one dedicated extent, no users before initialization.
+        unsafe {
+            HEAP.initialize(ram, bytes);
+            SOURCE.initialize(ram as usize, 0x1_0000_0000, bytes, 0);
+        }
+        SOURCE.retain_arenas(2 * arena);
+        let runs_per_arena = ARENA_PAGES >> MAX_RUN_ORDER;
+        let fill = |count: usize| -> Vec<_> {
+            (0..count * runs_per_arena)
+                .map(|_| SOURCE.allocate_run(MAX_RUN_ORDER).unwrap())
+                .collect()
+        };
+        let mut runs = fill(4);
+        assert_eq!(SOURCE.run_usage().arenas, 4);
+        runs.clear();
+        // The two kept stay, and serve as the spare: the others go back.
+        let usage = SOURCE.run_usage();
+        assert_eq!((usage.arenas, usage.used), (2, 0));
+        // The kept arenas serve the next runs: no new arena, no fallback.
+        let again = fill(2);
+        let usage = SOURCE.run_usage();
+        assert_eq!((usage.arenas, usage.fallbacks), (2, 0));
+        drop(again);
+        assert_eq!(SOURCE.run_usage().arenas, 2);
+        // The heap holds the two arenas and their bitmaps alone.
+        let live = HEAP.usage().live;
+        assert!(
+            (2 * arena..2 * arena + (64 << 10)).contains(&live),
+            "{live}"
+        );
+        // Keeping none again gives every free arena but the spare back.
+        SOURCE.retain_arenas(0);
+        let one = SOURCE.allocate_run(0).unwrap();
+        drop(one);
+        assert_eq!(SOURCE.run_usage().arenas, 1);
+    }
+
     #[test]
     fn mixed_orders_split_the_smallest_run_and_rejoin_in_any_order() {
         let mut buddy = Buddy::new().unwrap();

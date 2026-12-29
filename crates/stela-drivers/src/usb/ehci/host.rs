@@ -196,7 +196,9 @@ fn string(controller: &mut Controller, id: &DeviceId, index: u8) -> Option<Strin
     let language = u16::from_le_bytes([*languages.get(2)?, *languages.get(3)?]);
     let bytes = read(controller, index, language)?;
     let length = usize::from(bytes[0]).min(bytes.len());
-    let units = bytes[2..length]
+    // A device may state a length shorter than the header itself.
+    let units = bytes
+        .get(2..length)?
         .as_chunks::<2>()
         .0
         .iter()

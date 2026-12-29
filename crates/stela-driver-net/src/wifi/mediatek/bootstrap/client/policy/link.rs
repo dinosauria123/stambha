@@ -309,6 +309,14 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> ManagedLink<I, Q
             self.state().client.station().wrong_peer_detail()
         )
     }
+    /// [`super::Client::join_end`].
+    pub fn join_end(&self) -> Option<(alloc::string::String, bool)> {
+        self.state().client.join_end()
+    }
+    /// [`super::Client::is_mt7925`].
+    pub fn is_mt7925(&self) -> bool {
+        self.state().client.is_mt7925()
+    }
     pub fn country(&self) -> [u8; 2] {
         self.state().client.country()
     }

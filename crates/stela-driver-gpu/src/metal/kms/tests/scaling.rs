@@ -296,3 +296,135 @@ fn a_scaled_output_reconnected_to_a_monitor_with_the_size_runs_it_unscaled() {
         [(41, SCALE_ASPECT), (41, SCALE_ASPECT), (41, SCALE_NONE)]
     );
 }
+
+/// A size smaller than the panel that it lists no mode of
+/// (`--display-size`, a 3120x2080 laptop panel asked for 1560x1040): the
+/// panel gets a mode of that size in its native timing, which its scaler
+/// fills, with "Full aspect" set before it is lit; the picture is that
+/// size, at the panel's refresh.
+#[test]
+fn a_smaller_size_the_panel_lists_no_mode_of_is_scaled_into_its_native_mode() {
+    let native = ModeInfo {
+        clock: 600,
+        timing_h: [9, 10, 100, 0],
+        timing_v: [7, 8, 100, 0],
+        ..at(8, 6, PREFERRED, 60)
+    };
+    let mut card = Card::new(vec![native]);
+    card.scaler = true;
+    let front;
+    {
+        let display =
+            Display::take_fitting(&mut card, Wanted::Size((4, 3)), &|_, _, _| true).unwrap();
+        assert_eq!(display.size(), (4, 3));
+        assert_eq!(display.refresh_millihertz(), 60_000);
+        assert_eq!(
+            display.scaled_first(),
+            Some(Scaled {
+                native: (8, 6),
+                picture: (8, 6)
+            })
+        );
+        // Made, as a slowed panel's mode is, but not slowed.
+        assert_eq!(display.slowed().count(), 0);
+        front = display.buffers[0].framebuffer;
+    }
+    let (set, framebuffer) = card.set.unwrap();
+    assert_eq!(framebuffer, front);
+    assert_eq!(size_of_mode(&set), (4, 3));
+    assert_eq!(
+        (set.clock, set.timing_h, set.timing_v),
+        (600, [9, 10, 100, 0], [7, 8, 100, 0])
+    );
+    assert_eq!(set.kind, USER_DEFINED);
+    assert_eq!(&set.name[0][..4], b"4x3\0");
+    assert_eq!(card.scalings, [(51, SCALE_ASPECT)]);
+
+    // With no scaler, or a size past the panel's, the panel's own mode.
+    for (scaler, wanted) in [(false, (4, 3)), (true, (16, 12)), (true, (8, 7))] {
+        let mut card = Card::new(vec![native]);
+        card.scaler = scaler;
+        {
+            let display =
+                Display::take_fitting(&mut card, Wanted::Size(wanted), &|_, _, _| true).unwrap();
+            assert_eq!(display.size(), (8, 6), "{scaler} {wanted:?}");
+            assert_eq!(display.scaled_first(), None);
+        }
+        assert!(card.scalings.is_empty());
+    }
+
+    // A size the panel lists runs that mode, unscaled.
+    let mut listed = Card::new(vec![native, at(4, 3, 0, 60)]);
+    listed.scaler = true;
+    {
+        let display =
+            Display::take_fitting(&mut listed, Wanted::Size((4, 3)), &|_, _, _| true).unwrap();
+        assert_eq!((display.size(), display.scaled_first()), ((4, 3), None));
+    }
+    assert!(listed.scalings.is_empty());
+}
+
+/// A driver that refuses the made mode leaves no display, not the panel's
+/// own mode, so whoever chose the size on its own takes the native mode
+/// after it, which the refused take left free to set.
+#[test]
+fn a_refused_made_mode_fails_the_take_and_the_native_mode_can_follow() {
+    let native = at(8, 6, PREFERRED, 60);
+    let mut card = Card::new(vec![native]);
+    card.scaler = true;
+    card.set_error = Some(-22);
+    let refused = Display::take_fitting(&mut card, Wanted::Size((4, 3)), &|_, _, _| true)
+        .map(|display| display.size());
+    assert_eq!(refused, Err(Error::Request(-22)));
+    let own = Display::take_fitting(&mut card, Wanted::Native((8, 6)), &|_, _, _| true)
+        .map(|display| (display.size(), display.scaled_first()));
+    assert_eq!(own, Ok(((8, 6), None)));
+    assert_eq!(card.set.map(|(mode, _)| mode), Some(native));
+}
+
+/// A laptop panel on i915, whose scaling mode offers no "None", runs the
+/// smaller picture again when it is detected again.
+#[test]
+fn a_panel_that_always_scales_shows_the_smaller_picture_again_when_it_returns() {
+    let mut card = Card::new(vec![at(8, 6, PREFERRED, 60)]);
+    card.scaler = true;
+    card.always_scales = true;
+    let mut display =
+        Display::take_fitting(&mut card, Wanted::Size((4, 3)), &|_, _, _| true).unwrap();
+    assert_eq!(display.size(), (4, 3));
+    display.drm.connected = false;
+    let lost = Watched {
+        lost: 1,
+        ..Watched::default()
+    };
+    assert_eq!(display.watch(), lost);
+    display.drm.connected = true;
+    let restored = Watched {
+        restored: 1,
+        scaled: 1,
+        ..Watched::default()
+    };
+    assert_eq!(display.watch(), restored);
+    assert_eq!(display.scaled().count(), 1);
+}
+
+#[test]
+fn a_scaled_mode_keeps_the_native_timing_and_names_its_size() {
+    let native = ModeInfo {
+        clock: 593_450,
+        hdisplay: 3120,
+        timing_h: [3168, 3200, 3280, 0],
+        vdisplay: 2080,
+        timing_v: [2083, 2093, 2112, 0],
+        kind: PREFERRED,
+        ..ModeInfo::default()
+    };
+    let half = scaled_mode(&native, (1560, 1040)).unwrap();
+    assert_eq!(size_of_mode(&half), (1560, 1040));
+    assert_eq!(refresh(&half), refresh(&native));
+    assert_eq!(&half.name[0][..], b"1560x104");
+    assert_eq!(&half.name[1][..2], b"0\0");
+    assert_eq!(scaled_mode(&native, (3120, 2080)), None);
+    assert_eq!(scaled_mode(&native, (3840, 2160)), None);
+    assert_eq!(scaled_mode(&native, (0, 1040)), None);
+}

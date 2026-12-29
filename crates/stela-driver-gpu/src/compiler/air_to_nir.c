@@ -170,8 +170,10 @@ struct translator {
    /* The first air.imageblock_data call, which stands for the origin of
     * every pointer into the imageblock. */
    LLVMValueRef imageblock_root;
-   /* An amplified vertex function's layer and viewport outputs. */
+   /* An amplified vertex function's layer and viewport outputs, and its
+    * STELA_AIR_VIEW_MAPPING, which every return adds to them. */
    nir_variable *layer, *viewport;
+   nir_def *view_mapping;
    /* A post-tessellation vertex function's STELA_AIR_PATCH_IDS. */
    nir_def *patch_ids;
    /* A fragment function's storage attachments (stela_air_attachment_access):
@@ -4727,6 +4729,10 @@ stage_arguments(struct translator *t, LLVMValueRef fn)
          return false;
       if (!t->viewport && !(t->viewport = view_output(t, VARYING_SLOT_VIEWPORT, "air.view_viewport")))
          return false;
+      /* A return lies past the prelude, where no device value loads, once
+       * the function branches. */
+      if (!(t->view_mapping = device_value(t, STELA_AIR_VIEW_MAPPING)))
+         return false;
    }
    return true;
 }
@@ -4804,9 +4810,7 @@ stage_return(struct translator *t, LLVMValueRef inst)
       }
    }
    if (t->stage_options->amplified) {
-      nir_def *mapping = device_value(t, STELA_AIR_VIEW_MAPPING);
-      if (!mapping)
-         return false;
+      nir_def *mapping = t->view_mapping;
       nir_def *zero = nir_imm_int(&t->b, 0);
       nir_store_var(&t->b, t->layer, nir_iadd(&t->b, layer ? layer : zero, nir_ushr_imm(&t->b, mapping, 16)), 1);
       nir_store_var(&t->b, t->viewport,

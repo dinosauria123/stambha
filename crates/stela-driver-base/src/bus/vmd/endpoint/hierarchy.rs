@@ -37,12 +37,16 @@ impl Bridge {
     fn contains_bus(self, bus: u8) -> bool {
         (self.secondary()..=self.subordinate()).contains(&bus)
     }
-    fn routes(self, base: u64, bytes: u64, prefetch: bool) -> Result<(), Error> {
+    /// Whether this bridge, at `at`, forwards `base..base + bytes`.
+    fn routes(self, at: Address, base: u64, bytes: u64, prefetch: bool) -> Result<(), Error> {
         let (first, last) = if prefetch {
             let low = self.prefetch as u16;
             let high = (self.prefetch >> 16) as u16;
             if low & 15 != high & 15 || !matches!(low & 15, 0 | 1) {
-                return Err(Error::InvalidResource);
+                return Err(at.unroutable(
+                    "this bridge's prefetchable window is of no known kind (window word)",
+                    [self.prefetch.into(), 0, 0],
+                ));
             }
             let (upper_base, upper_limit) = if low & 15 == 1 {
                 (
@@ -58,7 +62,10 @@ impl Bridge {
             )
         } else {
             if self.memory & 0x000f_000f != 0 {
-                return Err(Error::InvalidResource);
+                return Err(at.unroutable(
+                    "this bridge's memory window is of no known kind (window word)",
+                    [self.memory.into(), 0, 0],
+                ));
             }
             (
                 u64::from(self.memory & 0xfff0) << 16,
@@ -67,7 +74,19 @@ impl Bridge {
         };
         let end = base.checked_add(bytes).ok_or(Error::Address)?;
         if first > last || base < first || end == 0 || end - 1 > last {
-            return Err(Error::InvalidResource);
+            return Err(at.unroutable(
+                match prefetch {
+                    true => {
+                        "this bridge's prefetchable window does not hold the controller's BAR 0 \
+                         (BAR, window start and end)"
+                    }
+                    false => {
+                        "this bridge's memory window does not hold the controller's BAR 0 (BAR, \
+                         window start and end)"
+                    }
+                },
+                [base, first, last],
+            ));
         }
         Ok(())
     }
@@ -253,26 +272,61 @@ impl Hierarchy {
         // e0, and PCI Express routes by the secondary and subordinate numbers
         // alone. Linux renumbers such a bridge; these numbers stay as found.
         for function in &children {
-            if let Some(bridge) = function.bridge
-                && (bridge.secondary() <= function.child.address.bus
-                    || bridge.secondary() > bridge.subordinate()
-                    || bridge.subordinate() > host.last_bus
-                    || !function.capabilities.is_pcie())
-            {
-                return Err(Error::InvalidResource);
+            let Some(bridge) = function.bridge else {
+                continue;
+            };
+            let at = function.child.address;
+            let buses = [
+                bridge.secondary().into(),
+                bridge.subordinate().into(),
+                host.last_bus.into(),
+            ];
+            if bridge.secondary() <= at.bus {
+                return Err(at.unroutable(
+                    "this bridge's secondary bus is not past its own, as on one the firmware \
+                     never set up (secondary, subordinate, VMD's last bus)",
+                    buses,
+                ));
+            }
+            if bridge.secondary() > bridge.subordinate() {
+                return Err(at.unroutable(
+                    "this bridge's bus range is empty (secondary, subordinate, VMD's last bus)",
+                    buses,
+                ));
+            }
+            if bridge.subordinate() > host.last_bus {
+                return Err(at.unroutable(
+                    "this bridge's buses go past VMD's (secondary, subordinate, VMD's last bus)",
+                    buses,
+                ));
+            }
+            if !function.capabilities.is_pcie() {
+                return Err(at.unroutable(
+                    "this bridge has no PCI Express capability (secondary, subordinate, VMD's \
+                     last bus)",
+                    buses,
+                ));
             }
         }
         // Every enumerated bus must have one real path. This rejects stray
         // unowned functions, overlapping sibling ranges and cycles rather than
         // selecting whichever bridge happened to be enumerated first.
         for (index, function) in children.iter().enumerate() {
-            let ancestors = Self::path(&children, host.first_bus, function.child.address.bus)?;
+            let at = function.child.address;
+            let ancestors = Self::path(&children, host.first_bus, at)?;
             if let Some(bridge) = function.bridge {
                 for ancestor in ancestors {
-                    if bridge.subordinate()
-                        > children[ancestor].bridge.expect("ancestor").subordinate()
-                    {
-                        return Err(Error::InvalidResource);
+                    let above = children[ancestor].bridge.expect("ancestor").subordinate();
+                    if bridge.subordinate() > above {
+                        return Err(at.unroutable(
+                            "this bridge's buses go past the bridge's above it (secondary, \
+                             subordinate, last bus of the one above)",
+                            [
+                                bridge.secondary().into(),
+                                bridge.subordinate().into(),
+                                above.into(),
+                            ],
+                        ));
                     }
                 }
                 if children[..index].iter().any(|other| {
@@ -282,7 +336,11 @@ impl Hierarchy {
                                 && other.secondary() <= bridge.subordinate()
                         })
                 }) {
-                    return Err(Error::InvalidResource);
+                    return Err(at.unroutable(
+                        "this bridge's buses overlap those of another on its bus (secondary, \
+                         subordinate)",
+                        [bridge.secondary().into(), bridge.subordinate().into(), 0],
+                    ));
                 }
             }
         }
@@ -317,7 +375,12 @@ impl Hierarchy {
             .children
             .iter()
             .position(|function| function.child.address == bar.child)
-            .ok_or(Error::InvalidResource)?;
+            .ok_or_else(|| {
+                bar.child.unroutable(
+                    "the controller is gone from the scan (functions found)",
+                    [self.children.len() as u64, 0, 0],
+                )
+            })?;
         let endpoint = &self.children[index];
         if endpoint.child.class != class {
             return Err(Error::UnsupportedDevice);
@@ -327,7 +390,15 @@ impl Hierarchy {
             || endpoint.bars[0] != bar.low
             || (bar.low & 6 == 4 && endpoint.bars[1] != bar.high)
         {
-            return Err(Error::InvalidResource);
+            return Err(bar.child.unroutable(
+                "the controller is no PCI Express endpoint or its BAR 0 changed (header type, \
+                 word now, word before)",
+                [
+                    endpoint.child.header.into(),
+                    endpoint.bars.first().copied().unwrap_or(0).into(),
+                    bar.low.into(),
+                ],
+            ));
         }
         // One endpoint per function, and no two firmware BARs overlap.
         let end = bar.bus_start.checked_add(bar.bytes).ok_or(Error::Address)?;
@@ -337,10 +408,12 @@ impl Hierarchy {
         }) {
             return Err(Error::InvalidResource);
         }
-        let path = Self::path(&self.children, self.first_bus, endpoint.child.address.bus)?;
+        let path = Self::path(&self.children, self.first_bus, endpoint.child.address)?;
         let (_, prefetch) = bar_address(bar.low, bar.high, bar.bytes)?;
         for &index in &path {
-            self.children[index].bridge.expect("path bridge").routes(
+            let above = &self.children[index];
+            above.bridge.expect("path bridge").routes(
+                above.child.address,
                 bar.bus_start,
                 bar.bytes,
                 prefetch,
@@ -359,7 +432,10 @@ impl Hierarchy {
         Ok(self.endpoints.len() - 1)
     }
 
-    fn path(children: &[Function], first: u8, target: u8) -> Result<Vec<usize>, Error> {
+    /// The bridges from the `first` bus down to the bus of the function at
+    /// `at`, outermost first.
+    fn path(children: &[Function], first: u8, at: Address) -> Result<Vec<usize>, Error> {
+        let target = at.bus;
         let mut current = first;
         let mut path = Vec::new();
         while current != target {
@@ -369,13 +445,25 @@ impl Hierarchy {
                         .bridge
                         .is_some_and(|bridge| bridge.contains_bus(target))
             });
-            let (index, function) = candidates.next().ok_or(Error::InvalidResource)?;
+            let (index, function) = candidates.next().ok_or_else(|| {
+                at.unroutable(
+                    "no bridge leads to this function's bus (bus reached, its bus)",
+                    [current.into(), target.into(), 0],
+                )
+            })?;
             if candidates.next().is_some() {
-                return Err(Error::InvalidResource);
+                return Err(at.unroutable(
+                    "two bridges lead to this function's bus (bus reached, its bus)",
+                    [current.into(), target.into(), 0],
+                ));
             }
             let next = function.bridge.expect("selected bridge").secondary();
             if next <= current || next > target {
-                return Err(Error::InvalidResource);
+                return Err(at.unroutable(
+                    "the bridge to this function's bus does not lead down (bus reached, the \
+                     bridge's secondary, its bus)",
+                    [current.into(), next.into(), target.into()],
+                ));
             }
             path.push(index);
             current = next;
@@ -509,6 +597,7 @@ impl Hierarchy {
                     for endpoint in &self.endpoints {
                         if endpoint.path.contains(&index) {
                             current.routes(
+                                saved.child.address,
                                 endpoint.bar_base,
                                 endpoint.bar_bytes,
                                 endpoint.prefetch,

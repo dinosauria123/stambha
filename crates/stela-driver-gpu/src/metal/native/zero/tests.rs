@@ -68,6 +68,7 @@ impl Device {
         let candidate = Candidate {
             memory_type: 0,
             block_bytes: BLOCK,
+            placed_bytes: BLOCK / 2,
             atom: 1,
         };
         let resident = self

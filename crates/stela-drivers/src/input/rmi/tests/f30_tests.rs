@@ -156,7 +156,16 @@ fn f30_missing_gpio_empty_count_and_control_irq_read_errors_never_publish_an_eng
         assert_eq!(d.initialize_f30(), Err(Error::NeedsReset));
         assert_eq!(h.borrow().writes.len(), writes);
     }
-    for offset in 1..=4 {
+    // Each read of a start that succeeds, failed in turn.
+    let h = hardware();
+    install(&h, 0x7f, 31);
+    let mut d = control_device(&h);
+    d.initialize_control().unwrap();
+    let before = h.borrow().reads;
+    d.initialize_f30().unwrap();
+    let reads = h.borrow().reads - before;
+    assert!(reads > 0);
+    for offset in 1..=reads {
         let h = hardware();
         install(&h, 0x7f, 31);
         let mut d = control_device(&h);

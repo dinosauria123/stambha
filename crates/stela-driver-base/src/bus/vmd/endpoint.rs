@@ -92,7 +92,10 @@ impl FirmwareBar {
             || !bytes.is_power_of_two()
             || !bytes.is_multiple_of(4096)
         {
-            return Err(Error::InvalidResource);
+            return Err(child.unroutable(
+                "BAR 0's size is not an NVMe controller's (size, its domain, VMD's domain)",
+                [bytes, child.domain.into(), host.domain.into()],
+            ));
         }
         let (low, high) = {
             let mut config = host.config(child.bus, child.device, child.function)?;
@@ -104,7 +107,13 @@ impl FirmwareBar {
             };
             (low, high)
         };
-        let (bus_start, prefetchable) = bar_address(low, high, bytes)?;
+        let (bus_start, prefetchable) = bar_address(low, high, bytes).map_err(|_| {
+            child.unroutable(
+                "the firmware left BAR 0 unassigned or malformed (low word, high word, size)",
+                [low.into(), high.into(), bytes],
+            )
+        })?;
+        let windows = [host.windows[0].bus_start, host.windows[1].bus_start];
         let (index, window) = host
             .windows
             .iter()
@@ -113,7 +122,21 @@ impl FirmwareBar {
             .find(|(_, window)| {
                 window.prefetchable == prefetchable && window.translate(bus_start, bytes).is_ok()
             })
-            .ok_or(Error::InvalidResource)?;
+            .ok_or_else(|| {
+                child.unroutable(
+                    match prefetchable {
+                        true => {
+                            "its prefetchable BAR 0 lies in no prefetchable window of VMD's (BAR, \
+                             starts of the two windows)"
+                        }
+                        false => {
+                            "its BAR 0 lies in no window of VMD's that is not prefetchable (BAR, \
+                             starts of the two windows)"
+                        }
+                    },
+                    [bus_start, windows[0], windows[1]],
+                )
+            })?;
         // This is the original parent reservation, not a new overlapping
         // child ResourceBacking manufactured from physical address metadata.
         let resource = host.io().resource(index + 1);
@@ -125,7 +148,10 @@ impl FirmwareBar {
                 .checked_add(bytes)
                 .is_none_or(|end| end > span.end())
         {
-            return Err(Error::InvalidResource);
+            return Err(child.unroutable(
+                "its BAR 0 lies outside VMD's own BAR (physical address, VMD BAR's start and end)",
+                [physical, span.start(), span.end()],
+            ));
         }
         Ok(Self {
             domain: host.domain,

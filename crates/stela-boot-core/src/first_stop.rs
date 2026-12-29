@@ -72,6 +72,12 @@ impl FirstStop {
         self.0.store(state(FINISHED, processor), Ordering::Release);
     }
 
+    /// Whether the stop finished: its reason is shown and the logs are
+    /// stored, and the screen says to turn the PC off.
+    pub fn finished(&self) -> bool {
+        self.0.load(Ordering::Acquire) & 3 == FINISHED
+    }
+
     /// Whether a stop began: watchers of other processors then end.
     pub fn began(&self) -> bool {
         self.0.load(Ordering::Acquire) != NONE
@@ -92,7 +98,9 @@ mod tests {
         assert_eq!(stop.claim(3), Claim::Later { first_here: false });
         // A fault inside the first stop's own work.
         assert_eq!(stop.claim(0), Claim::Within);
+        assert!(!stop.finished());
         stop.finish(0);
+        assert!(stop.finished());
         // The step watchdog's NMI to the stopped processor, after it parked.
         assert_eq!(stop.claim(0), Claim::Later { first_here: true });
         assert_eq!(stop.claim(3), Claim::Later { first_here: false });

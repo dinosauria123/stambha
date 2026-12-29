@@ -44,7 +44,7 @@ pub mod rndis;
 use super::descriptor::{
     DEVICE_TO_HOST, Endpoint, Interface, RECIPIENT_INTERFACE, SET_INTERFACE, TYPE_CLASS, setup,
 };
-use super::xhci::{Controller, Device, Operation, Plan, Shared, SlotId, TransferTicket};
+use super::xhci::{Access, Device, Operation, Plan, Shared, SlotId, TransferTicket};
 use crate::{
     Deadline,
     block::BlockError,
@@ -52,6 +52,7 @@ use crate::{
     net::{Link, LinkError, MAX_FRAME, Mac},
 };
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
+use stela_driver_base::stepped::block_on;
 
 pub const COMMUNICATIONS: u8 = 2;
 /// The Ethernet Control Model subclass.
@@ -82,6 +83,8 @@ const NTB16_FORMAT: u16 = 0;
 const CRC_NOT_APPENDED: u16 = 0;
 /// Directed, broadcast and all-multicast frames.
 const FILTER: u16 = 0x04 | 0x08 | 0x02;
+/// Every frame, whatever its destination.
+const PROMISCUOUS: u16 = 0x01;
 const NETWORK_CONNECTION: u8 = 0x00;
 /// An ECM frame's DMA buffer.
 const FRAME_BYTES: usize = 2048;
@@ -218,8 +221,8 @@ pub(super) fn plan(interface: &Interface, all: &[Interface]) -> Result<Plan, &'s
 
 /// An RNDIS function's control channel: encapsulated commands and responses
 /// on EP0, addressed to its control interface.
-struct Encapsulated<'a> {
-    host: &'a mut Controller,
+struct Encapsulated<'a, 'b> {
+    access: &'a Access<'b>,
     id: SlotId,
     control: u16,
     /// The status endpoint and a buffer for its notification, for a
@@ -227,8 +230,8 @@ struct Encapsulated<'a> {
     notify: Option<(u8, u64)>,
 }
 
-impl rndis::Channel for Encapsulated<'_> {
-    fn send(&mut self, message: &[u8]) -> Result<(), BlockError> {
+impl rndis::Channel for Encapsulated<'_, '_> {
+    async fn send(&mut self, message: &[u8]) -> Result<(), BlockError> {
         let length = u16::try_from(message.len())
             .map_err(|_| BlockError::Unsupported("RNDIS message above a control transfer"))?;
         let request = setup(
@@ -238,13 +241,13 @@ impl rndis::Channel for Encapsulated<'_> {
             self.control,
             length,
         );
-        self.host
-            .device(self.id)?
-            .control(request, message)
+        self.access
+            .device_control(self.id, request, message)
+            .await
             .map(|_| ())
     }
 
-    fn response(&mut self) -> Result<Vec<u8>, BlockError> {
+    async fn response(&mut self) -> Result<Vec<u8>, BlockError> {
         let request = setup(
             DEVICE_TO_HOST | CLASS_INTERFACE,
             rndis::GET_ENCAPSULATED_RESPONSE,
@@ -252,27 +255,35 @@ impl rndis::Channel for Encapsulated<'_> {
             self.control,
             rndis::CONTROL_BUFFER_SIZE,
         );
-        self.host.device(self.id)?.control(request, &[])
+        self.access.device_control(self.id, request, &[]).await
     }
 
-    fn pause(&mut self) -> Result<(), BlockError> {
-        self.host.minimum_wait(rndis::POLL_US)
+    async fn pause(&mut self) -> Result<(), BlockError> {
+        self.access.minimum_wait(rndis::POLL_US).await
     }
 
     /// Linux `rndis_command`'s `usb_interrupt_msg` on the status endpoint.
-    fn notification(&mut self) -> Result<(), BlockError> {
+    async fn notification(&mut self) -> Result<(), BlockError> {
         let Some((dci, buffer)) = self.notify else {
             return Ok(());
         };
-        self.host
-            .device(self.id)?
-            .transfer(
-                dci,
-                buffer,
-                rndis::NOTIFICATION_BYTES,
-                rndis::NOTIFICATION_US,
-            )
-            .map(|_| ())
+        // Its transfer waits for up to 5 s, which no service turn may. The
+        // one device that needs it is a home router's USB port.
+        if self.access.stepping() {
+            return Err(BlockError::Unsupported(
+                "RNDIS device with a polled status endpoint, after boot",
+            ));
+        }
+        self.access.with(|host| {
+            host.device(self.id)?
+                .transfer(
+                    dci,
+                    buffer,
+                    rndis::NOTIFICATION_BYTES,
+                    rndis::NOTIFICATION_US,
+                )
+                .map(|_| ())
+        })
     }
 }
 
@@ -313,6 +324,9 @@ pub struct UsbNet {
     binding: Binding,
     framing: Framing,
     mac: Mac,
+    /// The device gives frames for any destination address, so the link
+    /// takes another station address.
+    any_station: bool,
     receive: DmaBuffer,
     /// The received frames of an NCM block not yet taken.
     pending: VecDeque<Vec<u8>>,
@@ -350,6 +364,30 @@ impl UsbNet {
         binding: Binding,
         dma: &mut dyn DmaAllocator,
     ) -> Result<Self, BlockError> {
+        let shared = controller.clone();
+        let mut host = controller.borrow_mut();
+        block_on(Self::start(
+            &Access::blocking(&mut host, Some(dma)),
+            shared,
+            device,
+            binding,
+            false,
+        ))
+    }
+
+    /// [`Self::new`] over `access`, whose waits end steps after boot. A
+    /// `late` adapter, plugged in or turned on while macOS runs, is to carry
+    /// frames for the address macOS already has ([`Self::adopt_station`]):
+    /// a CDC device is asked to pass frames for every address.
+    pub(super) async fn start(
+        access: &Access<'_>,
+        controller: Shared,
+        device: &Device,
+        binding: Binding,
+        late: bool,
+    ) -> Result<Self, BlockError> {
+        let allocate =
+            |bytes: usize, align: usize| access.with_dma(|_, dma| dma.allocate(bytes, align))?;
         let quirks = rndis::quirks(
             u16::from_le_bytes([device.descriptor[8], device.descriptor[9]]),
             u16::from_le_bytes([device.descriptor[10], device.descriptor[11]]),
@@ -361,7 +399,7 @@ impl UsbNet {
         // channel, which a device polling its status reads notifications
         // into; every other model's after its own requests, as before.
         let early_status = match binding.model {
-            Model::Rndis => Some(dma.allocate(64, 64)?),
+            Model::Rndis => Some(allocate(64, 64)?),
             _ => None,
         };
         let notify = binding
@@ -369,15 +407,15 @@ impl UsbNet {
             .filter(|_| quirks.poll_status)
             .zip(early_status.as_ref())
             .map(|(endpoint, status)| (endpoint.dci(), status.physical()));
+        let control = u16::from(binding.control);
+        let mut channel = Encapsulated {
+            access,
+            id: device.id,
+            control,
+            notify,
+        };
         let (mac, framing) = if let Model::Rndis = binding.model {
-            let mut host = controller.borrow_mut();
-            let mut channel = Encapsulated {
-                host: &mut host,
-                id: device.id,
-                control: u16::from(binding.control),
-                notify,
-            };
-            let started = rndis::start(&mut conversation, &mut channel, rndis_receive)?;
+            let started = rndis::start(&mut conversation, &mut channel, rndis_receive).await?;
             // Like the iPhone's: a phone naming no usable unicast address
             // still gets a link, from an address of its own.
             let mac = match started.mac.is_valid() {
@@ -386,17 +424,19 @@ impl UsbNet {
             };
             (mac, Framing::Rndis(started.max_transfer, quirks))
         } else {
-            let mut host = controller.borrow_mut();
-            let mut c = host.device(device.id)?;
-            let text = device
-                .language
-                .and_then(|language| c.string(language, binding.mac_string))
-                .ok_or(BlockError::Unsupported(
-                    "CDC Ethernet adapter without a MAC address string",
-                ))?;
+            let text = match device.language {
+                Some(language) => {
+                    access
+                        .device_string(device.id, language, binding.mac_string)
+                        .await
+                }
+                None => None,
+            }
+            .ok_or(BlockError::Unsupported(
+                "CDC Ethernet adapter without a MAC address string",
+            ))?;
             let mac = parse_mac(&text)
                 .ok_or(BlockError::Unsupported("CDC Ethernet MAC address string"))?;
-            let control = u16::from(binding.control);
             // NCM's mode and size requests precede the data setting.
             let framing = match binding.model {
                 Model::Ecm => Framing::Ecm,
@@ -413,20 +453,20 @@ impl UsbNet {
                         control,
                         ntb::PARAMETER_BYTES as u16,
                     );
-                    let reply = c.control(request, &[])?;
+                    let reply = access.device_control(device.id, request, &[]).await?;
                     let mut parameters =
                         ntb::Parameters::parse(&reply).map_err(BlockError::Unsupported)?;
                     if capabilities & NCM_CRC_MODE != 0 {
                         let request =
                             setup(CLASS_INTERFACE, SET_CRC_MODE, CRC_NOT_APPENDED, control, 0);
-                        c.control(request, &[])?;
+                        access.device_control(device.id, request, &[]).await?;
                     }
                     // NTB16 is the reset default. Like Linux cdc_ncm_init,
                     // explicitly select it when both formats are offered.
                     if parameters.supports_ntb32 {
                         let request =
                             setup(CLASS_INTERFACE, SET_NTB_FORMAT, NTB16_FORMAT, control, 0);
-                        c.control(request, &[])?;
+                        access.device_control(device.id, request, &[]).await?;
                     }
                     if parameters.in_max > NCM_IN_BLOCK {
                         parameters.in_max = NCM_IN_BLOCK;
@@ -442,7 +482,7 @@ impl UsbNet {
                             control,
                             size.len() as u16,
                         );
-                        c.control(request, &size)?;
+                        access.device_control(device.id, request, &size).await?;
                     }
                     Framing::Ncm(parameters, 0)
                 }
@@ -470,60 +510,54 @@ impl UsbNet {
         let send_align = send_bytes
             .checked_next_power_of_two()
             .ok_or(BlockError::NoDmaMemory)?;
-        let receive = dma.allocate(receive_bytes, receive_align)?;
-        let send = dma.allocate(send_bytes, send_align)?;
+        let receive = allocate(receive_bytes, receive_align)?;
+        let send = allocate(send_bytes, send_align)?;
         let status = match early_status {
             Some(status) => status,
-            None => dma.allocate(64, 64)?,
+            None => allocate(64, 64)?,
         };
         // Do not activate the data setting if any bounded DMA allocation failed.
-        {
-            let mut host = controller.borrow_mut();
-            let control = u16::from(binding.control);
-            if binding.alternate != 0 {
-                let request = setup(
-                    1,
-                    SET_INTERFACE,
-                    u16::from(binding.alternate),
-                    u16::from(binding.data),
-                    0,
-                );
-                host.device(device.id)?.control(request, &[])?;
+        if binding.alternate != 0 {
+            let request = setup(
+                1,
+                SET_INTERFACE,
+                u16::from(binding.alternate),
+                u16::from(binding.data),
+                0,
+            );
+            access.device_control(device.id, request, &[]).await?;
+        }
+        let filter = match binding.model {
+            Model::Ecm => true,
+            Model::Ncm(capabilities) => capabilities & NCM_PACKET_FILTER != 0,
+            // RNDIS sets its filter over its control channel, which
+            // starts its data transfers (Linux generic_rndis_bind).
+            Model::Rndis => {
+                rndis::filter(&mut conversation, &mut channel).await?;
+                false
             }
-            let filter = match binding.model {
-                Model::Ecm => true,
-                Model::Ncm(capabilities) => capabilities & NCM_PACKET_FILTER != 0,
-                // RNDIS sets its filter over its control channel, which
-                // starts its data transfers (Linux generic_rndis_bind).
-                Model::Rndis => {
-                    let mut channel = Encapsulated {
-                        host: &mut host,
-                        id: device.id,
-                        control,
-                        notify,
-                    };
-                    rndis::filter(&mut conversation, &mut channel)?;
-                    false
-                }
-            };
-            if filter {
-                let request = setup(
-                    CLASS_INTERFACE,
-                    SET_ETHERNET_PACKET_FILTER,
-                    FILTER,
-                    control,
-                    0,
-                );
-                host.device(device.id)?.control(request, &[])?;
-            }
+        };
+        if filter {
+            let request = setup(
+                CLASS_INTERFACE,
+                SET_ETHERNET_PACKET_FILTER,
+                FILTER | if late { PROMISCUOUS } else { 0 },
+                control,
+                0,
+            );
+            access.device_control(device.id, request, &[]).await?;
         }
         let tethering = matches!(binding.model, Model::Rndis).then(|| device.maker_and_name());
+        // RNDIS_DEFAULT_FILTER holds promiscuous, and a phone's end of the
+        // cable (Linux u_ether) sends every frame it has for this side.
+        let any_station = matches!(binding.model, Model::Rndis) || late && filter;
         Ok(Self {
             controller,
             id: device.id,
             binding,
             framing,
             mac,
+            any_station,
             receive,
             pending: VecDeque::new(),
             send,
@@ -538,6 +572,12 @@ impl UsbNet {
             location: format!("{} ({})", device.location, device.name()),
             tethering,
         })
+    }
+
+    /// Whether the device left the bus: its slot is retired for good, and
+    /// plugged in again it is another device.
+    pub fn gone(&self) -> bool {
+        self.controller.borrow().departed(self.id)
     }
 
     /// Takes any NetworkConnection notifications that arrived. A failed
@@ -699,8 +739,25 @@ impl Link for UsbNet {
         self.mac
     }
 
-    /// While an endpoint reset runs, the carrier last reported.
+    fn adopts_station(&self) -> bool {
+        self.any_station
+    }
+
+    /// Nothing is written to the device, which gives every frame.
+    fn adopt_station(&mut self, mac: Mac) -> bool {
+        if !self.any_station || !mac.is_valid() {
+            return false;
+        }
+        self.mac = mac;
+        true
+    }
+
+    /// While an endpoint reset runs, the carrier last reported; none once
+    /// the device left the bus.
     fn carrier(&mut self) -> bool {
+        if self.gone() {
+            return false;
+        }
         match self.advance() {
             Ok(true) => self.notifications().is_ok() && self.connected.unwrap_or(true),
             Ok(false) => self.connected.unwrap_or(true),

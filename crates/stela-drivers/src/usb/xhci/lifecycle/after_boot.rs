@@ -103,6 +103,7 @@ impl Host {
         let added = &mut changes.added;
         added.devices.append(&mut found.devices);
         added.inputs.append(&mut found.inputs);
+        added.links.append(&mut found.links);
         added.unused.append(&mut found.unused);
         added.failures.append(&mut found.failures);
         added.resumed.append(&mut found.resumed);

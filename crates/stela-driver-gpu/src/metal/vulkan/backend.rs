@@ -517,10 +517,34 @@ pub trait Backend {
         Vec::new()
     }
 
+    /// The bytes of the driver's memory the backend holds, places free in
+    /// its blocks included and imports not; `None` for a backend that does
+    /// not count them, whose device estimates what an allocation costs.
+    fn memory_held(&self) -> Option<u64> {
+        None
+    }
+
+    /// What [`Self::create_buffer`] would add to [`Self::memory_held`]:
+    /// nothing where a block has room.
+    fn buffer_growth(&mut self, info: &BufferInfo, _: MemoryRequest) -> Result<u64> {
+        Ok(info.size)
+    }
+
+    /// What [`Self::create_image`] would add to [`Self::memory_held`].
+    fn image_growth(&mut self, info: &ImageInfo, _: MemoryRequest) -> Result<u64> {
+        self.image_requirements(info).map(|needs| needs.size)
+    }
+
     /// The blocks [`Self::create_buffer`] and [`Self::create_image`] place
     /// resources in; zeros for a backend that gives each its own memory.
     fn memory_blocks(&self) -> MemoryBlocks {
         MemoryBlocks::default()
+    }
+
+    /// Releases unused backing blocks under memory pressure, returning
+    /// the bytes handed back to the driver. No live placement may move.
+    fn trim_spare_blocks(&mut self) -> u64 {
+        0
     }
 
     /// Whether `memory` is a whole allocation, bound at GPU addresses of

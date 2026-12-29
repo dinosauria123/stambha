@@ -1220,11 +1220,28 @@ impl HeapLayout {
     /// integrated GPU's share. Other drivers keep their own counts (PR #38).
     pub const ANV_MAX_SAMPLERS: u32 = 4096;
 
+    /// [`Self::MAX_IMAGES`] beside Intel's Vulkan driver on a PC short of
+    /// memory (`share::low_memory`): an eighth. ANV's one pool is a single
+    /// 96 MiB block of an 8 GB PC's heap, and 12 MiB so. The most
+    /// descriptors of an array any tester's log shows in use is 2090, of
+    /// the 98 304 this leaves. Metal's argument buffer tier comes from the
+    /// driver's own limits, so macOS is told the same.
+    pub const LOW_MEMORY_IMAGES: u32 = 1 << 17;
+
     /// [`Self::new`] for `physical`'s driver: on ANV, samplers stop at
-    /// [`Self::ANV_MAX_SAMPLERS`].
+    /// [`Self::ANV_MAX_SAMPLERS`], and images at
+    /// [`Self::LOW_MEMORY_IMAGES`] on a PC short of memory.
     pub fn of(physical: &PhysicalDevice) -> Self {
-        let mut layout = Self::new(&physical.limits);
-        if physical.identity.driver_id == DriverId::IntelOpenSourceMesa {
+        Self::planned(physical, crate::share::low_memory())
+    }
+
+    fn planned(physical: &PhysicalDevice, low_memory: bool) -> Self {
+        let anv = physical.identity.driver_id == DriverId::IntelOpenSourceMesa;
+        let mut layout = match low_memory && anv {
+            true => Self::capped(&physical.limits, Self::LOW_MEMORY_IMAGES),
+            false => Self::new(&physical.limits),
+        };
+        if anv {
             let samplers = &mut layout.counts[HeapArray::Samplers.raw() as usize];
             *samplers = (*samplers).min(Self::ANV_MAX_SAMPLERS);
         }
@@ -1232,14 +1249,18 @@ impl HeapLayout {
     }
 
     pub fn new(limits: &Limits) -> Self {
+        Self::capped(limits, Self::MAX_IMAGES)
+    }
+
+    fn capped(limits: &Limits, images: u32) -> Self {
         let sampled = limits
             .max_descriptor_set_update_after_bind_sampled_images
             .min(limits.max_per_stage_update_after_bind_sampled_images)
-            .min(Self::MAX_IMAGES);
+            .min(images);
         let storage = limits
             .max_descriptor_set_update_after_bind_storage_images
             .min(limits.max_per_stage_update_after_bind_storage_images)
-            .min(Self::MAX_IMAGES);
+            .min(images);
         let samplers = limits
             .max_descriptor_set_update_after_bind_samplers
             .min(limits.max_per_stage_update_after_bind_samplers)
@@ -2651,6 +2672,36 @@ mod tests {
         assert_eq!(host, 103_809_024);
         let mut heap = DescriptorHeap::new(layout);
         assert_eq!(heap.allocate(HeapArray::SampledImages), Ok(1));
+    }
+
+    /// On an 8 GB PC the pool beside Intel's driver keeps an eighth of its
+    /// image records; every other PC, and another driver there, keeps what
+    /// it had.
+    #[test]
+    fn a_low_memory_pcs_descriptor_heap_is_an_eighth_beside_anv() {
+        let mut physical = nvk(&CHIPS[0], 8 << 30);
+        let limits = &mut physical.limits;
+        limits.max_per_stage_update_after_bind_sampled_images = 3 << 26;
+        limits.max_per_stage_update_after_bind_storage_images = 3 << 26;
+        limits.max_descriptor_set_update_after_bind_sampled_images = 3 << 26;
+        limits.max_descriptor_set_update_after_bind_storage_images = 3 << 26;
+        let planned = |physical: &PhysicalDevice| {
+            [false, true].map(|low| HeapLayout::planned(physical, low).counts)
+        };
+        let [normal, low] = planned(&physical);
+        assert_eq!(normal, low);
+        physical.identity.driver_id = DriverId::IntelOpenSourceMesa;
+        let [normal, low] = planned(&physical);
+        assert_eq!(normal, HeapLayout::of(&physical).counts);
+        assert_eq!(
+            [normal[0], normal[1], normal[3], normal[4]],
+            [786_432, 786_432, 262_144, 262_144]
+        );
+        assert_eq!(
+            [low[0], low[1], low[3], low[4]],
+            [98_304, 98_304, 32_768, 32_768]
+        );
+        assert_eq!(normal[2], low[2]);
     }
 
     /// ANV's 65 536 samplers stop at 4096, still twice tier 2's 2048 and past

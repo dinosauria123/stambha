@@ -1,5 +1,6 @@
 use super::*;
 use alloc::{collections::VecDeque, vec};
+use stela_driver_base::stepped::block_on;
 
 #[test]
 fn control_interfaces_are_the_three_linux_rndis_host_takes() {
@@ -127,20 +128,20 @@ struct Script {
 }
 
 impl Channel for Script {
-    fn send(&mut self, message: &[u8]) -> Result<(), BlockError> {
+    async fn send(&mut self, message: &[u8]) -> Result<(), BlockError> {
         self.steps.push("send");
         self.sent.push(message.to_vec());
         Ok(())
     }
-    fn response(&mut self) -> Result<Vec<u8>, BlockError> {
+    async fn response(&mut self) -> Result<Vec<u8>, BlockError> {
         self.steps.push("response");
         self.answers.pop_front().unwrap_or(Err(BlockError::Timeout))
     }
-    fn pause(&mut self) -> Result<(), BlockError> {
+    async fn pause(&mut self) -> Result<(), BlockError> {
         self.pauses += 1;
         Ok(())
     }
-    fn notification(&mut self) -> Result<(), BlockError> {
+    async fn notification(&mut self) -> Result<(), BlockError> {
         self.steps.push("notification");
         self.notifications
             .pop_front()
@@ -189,22 +190,20 @@ fn a_polling_device_s_notification_comes_between_command_and_response() {
     let mut script = Script::default();
     script.notifications.push_back(Ok(()));
     script.answers.push_back(Ok(init_complete(1, 1580)));
-    let reply = Conversation::with(polling)
-        .command(&mut script, initialize(0, 2048))
-        .unwrap();
+    let reply =
+        block_on(Conversation::with(polling).command(&mut script, initialize(0, 2048))).unwrap();
     assert_eq!(reply, init_complete(1, 1580));
     assert_eq!(script.steps, ["send", "notification", "response"]);
     let mut silent = Script::default();
     silent.answers.push_back(Ok(init_complete(1, 1580)));
     assert_eq!(
-        Conversation::with(polling).command(&mut silent, initialize(0, 2048)),
+        block_on(Conversation::with(polling).command(&mut silent, initialize(0, 2048))),
         Err(BlockError::Timeout)
     );
     assert_eq!(silent.steps, ["send", "notification"]);
     let mut plain = Script::default();
     plain.answers.push_back(Ok(init_complete(1, 1580)));
-    Conversation::with(Quirks::default())
-        .command(&mut plain, initialize(0, 2048))
+    block_on(Conversation::with(Quirks::default()).command(&mut plain, initialize(0, 2048)))
         .unwrap();
     assert_eq!(plain.steps, ["send", "response"]);
 }
@@ -224,7 +223,7 @@ fn the_frame_limit_follows_a_small_max_transfer_size() {
         Ok(query_complete(2, &0u32.to_le_bytes())),
         Ok(query_complete(3, &[2, 0, 0, 0, 0, 1])),
     ]);
-    let started = start(&mut Conversation::new(), &mut script, 2048).unwrap();
+    let started = block_on(start(&mut Conversation::new(), &mut script, 2048)).unwrap();
     assert_eq!(started.max_transfer, 600);
 }
 
@@ -379,7 +378,7 @@ fn start_initializes_queries_and_filters_as_generic_rndis_bind() {
         Ok(completion(MSG_SET, 4, 0, &[])),
     ]);
     let mut conversation = Conversation::new();
-    let started = start(&mut conversation, &mut script, 2048).unwrap();
+    let started = block_on(start(&mut conversation, &mut script, 2048)).unwrap();
     assert_eq!(
         started,
         Started {
@@ -387,7 +386,7 @@ fn start_initializes_queries_and_filters_as_generic_rndis_bind() {
             mac: Mac([0x2a, 0x11, 0x22, 0x33, 0x44, 0x55]),
         }
     );
-    filter(&mut conversation, &mut script).unwrap();
+    block_on(filter(&mut conversation, &mut script)).unwrap();
     assert_eq!(
         script.sent,
         [
@@ -411,9 +410,7 @@ fn polls_answer_keepalives_and_skip_indications_and_stale_replies() {
         Ok(init_complete(7, 1580)),
         Ok(init_complete(1, 1580)),
     ]);
-    let reply = Conversation::new()
-        .command(&mut script, initialize(0, 2048))
-        .unwrap();
+    let reply = block_on(Conversation::new().command(&mut script, initialize(0, 2048))).unwrap();
     assert_eq!(reply, init_complete(1, 1580));
     assert_eq!(script.sent, [initialize(1, 2048), keepalive_complete(0x99)]);
     assert_eq!(script.pauses, 4);
@@ -426,12 +423,12 @@ fn refused_silent_and_malformed_answers_fail() {
         .answers
         .push_back(Ok(completion(MSG_INIT, 1, 0xc000_0001, &[])));
     assert_eq!(
-        Conversation::new().command(&mut script, initialize(0, 2048)),
+        block_on(Conversation::new().command(&mut script, initialize(0, 2048))),
         Err(BlockError::Unsupported("RNDIS request refused"))
     );
     let mut script = Script::default();
     assert_eq!(
-        Conversation::new().command(&mut script, initialize(0, 2048)),
+        block_on(Conversation::new().command(&mut script, initialize(0, 2048))),
         Err(BlockError::Timeout)
     );
     assert_eq!(script.pauses, 10);
@@ -444,9 +441,13 @@ fn refused_silent_and_malformed_answers_fail() {
         let mut script = Script::default();
         script.answers.push_back(Ok(answer));
         assert!(
-            Conversation::new()
-                .query(&mut script, OID_802_3_PERMANENT_ADDRESS, 48, Some(6))
-                .is_err()
+            block_on(Conversation::new().query(
+                &mut script,
+                OID_802_3_PERMANENT_ADDRESS,
+                48,
+                Some(6)
+            ))
+            .is_err()
         );
     }
 }
@@ -462,7 +463,7 @@ fn medium_query_is_optional_but_a_wireless_adapter_is_refused() {
     script
         .answers
         .push_back(Ok(query_complete(3, &[2, 0, 0, 0, 0, 1])));
-    let started = start(&mut Conversation::new(), &mut script, 2048).unwrap();
+    let started = block_on(start(&mut Conversation::new(), &mut script, 2048)).unwrap();
     assert_eq!(started.mac, Mac([2, 0, 0, 0, 0, 1]));
     let mut script = Script::default();
     script.answers.extend([
@@ -470,7 +471,7 @@ fn medium_query_is_optional_but_a_wireless_adapter_is_refused() {
         Ok(query_complete(2, &1u32.to_le_bytes())),
     ]);
     assert_eq!(
-        start(&mut Conversation::new(), &mut script, 2048),
+        block_on(start(&mut Conversation::new(), &mut script, 2048)),
         Err(BlockError::Unsupported(
             "RNDIS wireless LAN adapter, not a tethering link"
         ))
@@ -478,7 +479,7 @@ fn medium_query_is_optional_but_a_wireless_adapter_is_refused() {
     let mut script = Script::default();
     script.answers.push_back(Ok(init_complete(1, 58)));
     assert_eq!(
-        start(&mut Conversation::new(), &mut script, 2048),
+        block_on(start(&mut Conversation::new(), &mut script, 2048)),
         Err(BlockError::Unsupported(
             "RNDIS device takes no Ethernet frame"
         ))

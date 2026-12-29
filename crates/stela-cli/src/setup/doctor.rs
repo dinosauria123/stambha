@@ -337,7 +337,9 @@ fn bundle_status(environment: &Environment<'_>, record: &Record, report: &mut Re
             "the boot files{install} are missing, so the stick cannot install macOS: {image}"
         ));
     }
-    if let Some(next) = &record.replacing {
+    if record.replacing.is_some() && !environment.macos_updates {
+        report.problem(super::SWITCH_NOT_FINISHED.into());
+    } else if let Some(next) = &record.replacing {
         report.problem(format!(
             "the switch to macOS {} stopped before its copy was complete, so this stick cannot \
              install macOS until it is: {} finishes it",

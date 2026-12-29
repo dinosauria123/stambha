@@ -511,6 +511,7 @@ impl Fixture {
             timing_failure: None,
             location: String::from("model"),
             signalled: false,
+            link_power_failed: None,
             work: None,
         };
         net.start();

@@ -134,6 +134,11 @@ impl Premade {
         }
     }
 
+    /// Whether the image for the call that wants `key` is made.
+    pub(super) fn holds(&self, key: &[u8; 32]) -> bool {
+        self.images.holds(key)
+    }
+
     /// Whether `key`'s job failed, so that its call allocates itself.
     pub(super) fn failed(&self, key: &[u8; 32]) -> bool {
         self.failed.contains(key)

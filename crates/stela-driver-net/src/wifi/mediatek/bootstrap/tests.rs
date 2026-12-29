@@ -104,7 +104,9 @@ unsafe impl BarIo for Bar {
             && b.values.get(&0xfe24c).copied().unwrap_or(0) & 0xffff == 0x1806
         {
             b.values.insert(offset, 0);
-        } else if offset == 0xf0140 {
+        } else if matches!(offset, 0xf0140 | 0x40140) {
+            // WFSYS_SW_RST: the MT7925's fixed window, the MT7921 family's
+            // through its L1 window.
             if value & 1 == 0 {
                 b.wfsys_cleared = true;
                 b.values.insert(offset, value & !16);
@@ -501,6 +503,65 @@ fn initial_mt7925_wfsys_ack_precedes_dma_stop_and_every_queue_publication() {
     }
     assert!(matches!(f.install(), Err(BootError::WrongPhase)));
     f.retire();
+}
+
+/// The MT7921 family is reset at probe too, through its L1 window, in
+/// `mt7921_pci_probe`'s order: driver own, WLAN subsystem reset, then DMA.
+#[test]
+fn initial_mt7921_family_wfsys_ack_precedes_dma_stop_and_every_queue_publication() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    for chip in [Chip::Mt7921, Chip::Mt7922] {
+        let mut f = NativeFixture::new(chip);
+        f.install().unwrap();
+        {
+            let b = f.bar.0.lock().unwrap();
+            let at = |wanted: &dyn Fn(&(u32, u32, u32)) -> bool| b.log.iter().position(wanted);
+            let own = at(&|v| *v == (0, 0xe0010, 0)).unwrap();
+            let held = at(&|v| v.0 == 1 && v.1 == 0x40140 && v.2 & 1 == 0).unwrap();
+            let released = at(&|v| v.0 == 1 && v.1 == 0x40140 && v.2 & 1 == 1).unwrap();
+            let done = at(&|v| v.0 == 0 && v.1 == 0x40140 && v.2 & 16 != 0).unwrap();
+            let dma = at(&|v| v.0 == 1 && v.1 == 0xd4208).unwrap();
+            let queue = at(&|v| v.0 == 2).unwrap();
+            assert!(own < held && held < released && released < done && done < dma);
+            assert!(dma < queue);
+        }
+        f.retire();
+    }
+}
+
+/// The install touches no MAC register: on the MT7921 family and the MT7925
+/// their first access is `initialize_mac`'s, after the firmware runs, as
+/// in `mt7921_mac_init` and `mt7925_mac_init`.
+#[test]
+fn no_mac_register_is_touched_before_the_firmware_runs() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    for (chip, mdp) in [
+        (Chip::Mt7921, 0xf000),
+        (Chip::Mt7922, 0xf000),
+        (Chip::Mt7925, 0xe800),
+    ] {
+        let mut f = NativeFixture::new(chip);
+        // Header translation left on, as a reset default may leave it.
+        f.bar.0.lock().unwrap().values.insert(mdp, 1 << 19);
+        f.install().unwrap();
+        f.boot(chip);
+        {
+            let b = f.bar.0.lock().unwrap();
+            // MDP, WTBL and the two bands' MAC blocks.
+            let mac = |offset: u32| matches!(offset, 0xe000..0x10000 | 0x20000..0x40000 | 0xa0000..0xa5000);
+            assert!(!b.log.iter().any(|v| mac(v.1)), "{chip:?}");
+        }
+        f.policy(chip);
+        // SAFETY: the model device, its pages and its domain belong to this test alone; no
+        // other driver, worker or DMA touches them.
+        unsafe { block_on(f.controller.initialize_mac()) }.unwrap();
+        assert_eq!(f.bar.0.lock().unwrap().values[&mdp] & (1 << 19), 0);
+        f.retire();
+    }
 }
 
 #[test]

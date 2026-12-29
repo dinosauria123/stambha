@@ -101,6 +101,11 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 /// FNV-1a over `capabilities`' block, what the guest reads of the device:
 /// every capability, family, format and gap.
 fn digest(hash: u64, capabilities: &Capabilities) -> u64 {
+    // `extended_range_surfaces` is a later capability than the digests.
+    let capabilities = Capabilities {
+        extended_range_surfaces: false,
+        ..capabilities.clone()
+    };
     wire::bytes(&*capabilities.block().unwrap())
         .iter()
         .fold(hash, |hash, byte| {
@@ -188,6 +193,33 @@ fn devices_with_multisampled_storage_images_derive_what_they_did() {
     assert!(capabilities.framebuffer_reads && !capabilities.single_sample_storage);
     assert!(capabilities.framebuffer_reads_at(4));
     assert_eq!(cause(&capabilities, "multisampled framebuffer reads"), None);
+}
+
+/// `supportsExtendedXR10Formats`: every device in Apple3 whose linear
+/// images hold the codes, and it travels in the block; no device below
+/// Apple3, nor one whose codes' words have no linear image.
+#[test]
+fn extended_range_surfaces_need_apple3_and_linear_words() {
+    let nvidia = crate::metal::nvidia::fixture::capabilities();
+    for capabilities in [&nvidia, &anv_gen12()] {
+        assert!(capabilities.supports_family(GpuFamily::Apple3));
+        assert!(capabilities.extended_range_surfaces);
+        let read = capabilities.block().unwrap().capabilities().unwrap();
+        assert!(read.extended_range_surfaces);
+    }
+    let mut no_reads = anv_gen12_device();
+    no_reads.features.fragment_shader_pixel_interlock = false;
+    let mut no_linear = anv_gen12_device();
+    no_linear.features.image_drm_format_modifier = false;
+    for device in [no_reads, no_linear] {
+        let capabilities = derive(
+            &device,
+            gb203(),
+            ShaderFeatures::KNOWN,
+            ApiFeatures::IMPLEMENTED,
+        );
+        assert!(!capabilities.extended_range_surfaces);
+    }
 }
 
 #[test]

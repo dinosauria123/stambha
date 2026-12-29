@@ -68,6 +68,7 @@ use uefi::{
         media::{
             file::{Directory, File as _, FileAttribute, FileInfo, FileMode, RegularFile},
             fs::SimpleFileSystem,
+            partition::{GptPartitionType, MbrOsType, PartitionInfo},
         },
     },
 };
@@ -115,6 +116,9 @@ const WRITABLE: u32 = 1;
 /// A segment was left out or cut to the budget: a merge would lose what
 /// was not read, so none runs.
 const PARTIAL: u32 = 2;
+/// The volume's partition is known though the pack is not written, as on a
+/// PC without the memory for it: the stored Metal pipelines still are.
+const PARTITION_KNOWN: u32 = 4;
 /// A segment's held length with this bit holds its header and index only:
 /// its records stay in the file, read when a lookup asks for them.
 const INDEX_ONLY: u64 = 1 << 63;
@@ -184,10 +188,9 @@ pub(super) fn bound(root: &mut Directory) -> Option<u64> {
         .find_map(|line| line.strip_prefix(BYTES_KEY)?.trim().parse().ok())
 }
 
-/// The GPT partition GUID of the volume on `handle`.
-pub(crate) fn partition(handle: uefi::Handle) -> Option<[u8; 16]> {
+fn volume_device_path(handle: uefi::Handle) -> Option<boot::ScopedProtocol<DevicePath>> {
     // SAFETY: the path is only read, while no driver changes this handle.
-    let path = unsafe {
+    unsafe {
         boot::open_protocol::<DevicePath>(
             boot::OpenProtocolParams {
                 handle,
@@ -197,7 +200,105 @@ pub(crate) fn partition(handle: uefi::Handle) -> Option<[u8; 16]> {
             boot::OpenProtocolAttributes::GetProtocol,
         )
     }
-    .ok()?;
+    .ok()
+}
+
+fn is_usb_volume(handle: uefi::Handle) -> bool {
+    let Some(path) = volume_device_path(handle) else {
+        return false;
+    };
+    path.node_iter().any(|node| {
+        matches!(
+            node.as_enum(),
+            Ok(DevicePathNodeEnum::MessagingUsb(_)
+                | DevicePathNodeEnum::MessagingUsbWwid(_)
+                | DevicePathNodeEnum::MessagingUsbClass(_))
+        )
+    })
+}
+
+/// Whether the volume on `handle` is an EFI system partition, as the
+/// firmware's partition information says (UEFI 2.7; `false` without it).
+fn is_system_volume(handle: uefi::Handle) -> bool {
+    // SAFETY: the information is only read, while no driver changes this
+    // handle.
+    let Ok(info) = (unsafe {
+        boot::open_protocol::<PartitionInfo>(
+            boot::OpenProtocolParams {
+                handle,
+                agent: boot::image_handle(),
+                controller: None,
+            },
+            boot::OpenProtocolAttributes::GetProtocol,
+        )
+    }) else {
+        return false;
+    };
+    info.is_system()
+        || info.gpt_partition_entry().is_some_and(|entry| {
+            let kind = entry.partition_type_guid;
+            kind == GptPartitionType::EFI_SYSTEM_PARTITION
+        })
+        || info.mbr_partition_record().is_some_and(|record| {
+            let kind = record.os_type;
+            kind == MbrOsType::UEFI_SYSTEM_PARTITION
+        })
+}
+
+/// Where a store's volume lies, for the store's line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Medium {
+    /// Not on USB and no EFI system partition: the PC's own disk.
+    Internal,
+    /// On USB or an EFI system partition (`system`), in the firmware's
+    /// order.
+    Other { usb: bool, system: bool },
+}
+
+impl Medium {
+    fn of(handle: uefi::Handle) -> Self {
+        let usb = is_usb_volume(handle);
+        let system = is_system_volume(handle);
+        match usb || system {
+            false => Self::Internal,
+            true => Self::Other { usb, system },
+        }
+    }
+
+    /// Whether a store here is passed over for the next volume's: one on an
+    /// EFI system partition without `--store-esp`, whose partition the boot
+    /// would refuse to open (`Named::store`).
+    pub(super) fn passed_over(self, store_esp: bool) -> bool {
+        !store_esp && matches!(self, Self::Other { system: true, .. })
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Internal => "the PC's own disk",
+            Self::Other { usb: true, .. } => "a USB disk",
+            Self::Other { usb: false, .. } => "an EFI system partition",
+        }
+    }
+}
+
+/// Filesystem volume handles, those on the PC's own disks first, so an
+/// attached USB stick does not shadow a faster internal translation store
+/// (a 9-14 MB/s stick's record reads took 22-74 ms on average and up to
+/// 463 s). An EFI system partition is not moved ahead: it keeps the
+/// firmware's order among the rest, as before. With each, where it lies.
+pub(super) fn store_handles() -> Option<Vec<(uefi::Handle, Medium)>> {
+    let mut handles: Vec<_> = boot::find_handles::<SimpleFileSystem>()
+        .ok()?
+        .into_iter()
+        .map(|handle| (handle, Medium::of(handle)))
+        .collect();
+    handles.sort_by_key(|&(_, medium)| medium != Medium::Internal);
+    Some(handles)
+}
+
+/// The GPT partition GUID of the volume on `handle`.
+pub(crate) fn partition(handle: uefi::Handle) -> Option<[u8; 16]> {
+    let path = volume_device_path(handle)?;
     path.node_iter().find_map(|node| match node.as_enum() {
         Ok(DevicePathNodeEnum::MediaHardDrive(drive)) => match drive.partition_signature() {
             PartitionSignature::Guid(guid) => Some(guid.to_bytes()),
@@ -258,10 +359,11 @@ pub struct Opened {
 /// budget holds ([`writer::resident_records`]). With `background`
 /// (`--pack-preload`), a pack read on demand also gets the memory its budget
 /// leaves for its records in the file, to read them into once the guest
-/// runs. `None` when no volume has a store.
-pub fn read(budget: u64, background: bool) -> Option<Opened> {
+/// runs. A store on an EFI system partition is passed over without
+/// `store_esp` (`--store-esp`). `None` when no volume has a store.
+pub fn read(budget: u64, background: bool, store_esp: bool) -> Option<Opened> {
     let translator = translations::translator_id();
-    for handle in boot::find_handles::<SimpleFileSystem>().ok()? {
+    for (handle, medium) in store_handles()? {
         let Ok(mut volume) = boot::open_protocol_exclusive::<SimpleFileSystem>(handle) else {
             continue;
         };
@@ -272,6 +374,13 @@ pub fn read(budget: u64, background: bool) -> Option<Opened> {
         let Some(bound) = bound(&mut root) else {
             continue;
         };
+        if medium.passed_over(store_esp) {
+            output::arguments(format_args!(
+                "TRANSLATIONS store on an EFI system partition passed over: `--store-esp` lets \
+                 Stambha use it\n"
+            ));
+            continue;
+        }
         // What this PC's RAM reads of the pack.
         let ram = bound.min(budget);
         let path = pack_path(&translator, "\\");
@@ -368,6 +477,11 @@ pub fn read(budget: u64, background: bool) -> Option<Opened> {
             ));
         }
         output::arguments(format_args!(
+            "TRANSLATIONS store on {}: the first volume with one, the PC's own disks looked at \
+             first\n",
+            medium.name()
+        ));
+        output::arguments(format_args!(
             "TRANSLATIONS {path} bound={bound} budget={budget} limit={limit} records={records} \
              file={size} segments={} of {} lists={} pack={read} held={held} skipped={} \
              allocated={allocated} partition={} read_ms={}\n",
@@ -384,7 +498,13 @@ pub fn read(budget: u64, background: bool) -> Option<Opened> {
             && partition.is_some()
             && ram >= PACK_FLOOR
             && loaded.pack != PackRead::Skipped;
-        let flags = if writable { WRITABLE } else { 0 } | if loaded.partial { PARTIAL } else { 0 };
+        let flags = if writable { WRITABLE } else { 0 }
+            | if loaded.partial { PARTIAL } else { 0 }
+            | if partition.is_some() {
+                PARTITION_KNOWN
+            } else {
+                0
+            };
         // SAFETY: the exclusive loader allocation starts with the placement
         // header, which `read_journal` and `blank` left zero.
         let placement = unsafe {
@@ -1713,13 +1833,20 @@ pub fn install(region: &'static mut [u8]) -> Option<Guid> {
             match entry.kind {
                 SEGMENT if length != 0 => match parsed {
                     Ok(pack) => {
-                        filed.push(pack::Segment::at(pack, entry.offset));
                         let split = ahead
                             .take_if(|(ahead, _)| *ahead == index)
                             .and_then(|(_, bytes)| split_preload(bytes, &translator));
                         match split {
                             Some((resident, remainder)) => {
                                 preloaded = (resident.records(), resident.bytes());
+                                // If the whole segment fit in the boot preload,
+                                // give the writer the resident pack so merges
+                                // read it from RAM instead of the USB stick.
+                                if remainder.is_none() {
+                                    filed.push(pack::Segment::at(resident, entry.offset));
+                                } else {
+                                    filed.push(pack::Segment::at(pack, entry.offset));
+                                }
                                 segments.push(resident);
                                 offsets.push(entry.offset);
                                 if let Some(remainder) = remainder {
@@ -1728,6 +1855,7 @@ pub fn install(region: &'static mut [u8]) -> Option<Guid> {
                                 }
                             }
                             None => {
+                                filed.push(pack::Segment::at(pack, entry.offset));
                                 segments.push(pack);
                                 offsets.push(entry.offset);
                             }
@@ -1833,8 +1961,13 @@ pub fn install(region: &'static mut [u8]) -> Option<Guid> {
         AVAILABLE.capabilities.store(readable, Ordering::Release);
     });
     let partition = Guid(contents[16..32].try_into().expect("a GUID"));
-    (flags & WRITABLE != 0).then_some(partition)
+    PACK_WRITTEN.store(flags & WRITABLE != 0, Ordering::Release);
+    (flags & PARTITION_KNOWN != 0).then_some(partition)
 }
+
+/// Whether the engine writes the pack, not the stored pipelines alone
+/// ([`WRITABLE`], [`PARTITION_KNOWN`]).
+static PACK_WRITTEN: AtomicBool = AtomicBool::new(false);
 
 /// Whether the store's partition is staged ([`super::storage::try_stage`]):
 /// its commands then queue, and processors step its I/O in bounded steps.
@@ -1855,6 +1988,9 @@ pub fn set_partition(partition: Box<dyn BlockDevice>) {
     let translator = BOOT.with(|boot| {
         let boot = boot.as_mut()?;
         boot.partition = Some(partition);
+        if !PACK_WRITTEN.load(Ordering::Acquire) {
+            return None;
+        }
         AVAILABLE
             .capabilities
             .fetch_or(WRITE_PACK, Ordering::Release);
@@ -2823,7 +2959,8 @@ pub fn write() {
     AVAILABLE.shared_bound.store(0, Ordering::Release);
     let started = output::now();
     let held = WRITER.holding(true, Option::take).flatten();
-    let writable = BOOT.with(|boot| boot.as_ref().is_some_and(|boot| boot.partition.is_some()));
+    let writable = PACK_WRITTEN.load(Ordering::Acquire)
+        && BOOT.with(|boot| boot.as_ref().is_some_and(|boot| boot.partition.is_some()));
     if let Some(mut held) = held.filter(|_| writable) {
         let stats = held.writer.stats();
         output::arguments(format_args!(

@@ -48,6 +48,10 @@ struct ResetPciState {
     writes: Vec<(u32, u64, u8, bool)>,
     reject_disable: bool,
     reject_enable: bool,
+    /// The function goes away at the gate's enable: CGCTL reads all ones
+    /// from then on.
+    vanish_on_enable: bool,
+    vanished: bool,
     failed_read: u8,
     reads: usize,
     clock_reads: usize,
@@ -59,6 +63,8 @@ impl Default for ResetPciState {
             writes: Vec::new(),
             reject_disable: false,
             reject_enable: false,
+            vanish_on_enable: false,
+            vanished: false,
             failed_read: 0,
             reads: 0,
             clock_reads: 0,
@@ -80,7 +86,8 @@ impl crate::bus::pci::ConfigSpace for ResetPci {
                 s.clock_reads += 1;
             }
             if offset == 0x48
-                && (s.failed_read == 1
+                && (s.vanished
+                    || s.failed_read == 1
                     || (s.failed_read == 2 && s.writes.iter().any(|(v, ..)| v & 0x40 == 0))
                     || (s.failed_read == 3 && s.writes.iter().any(|(v, ..)| v & 0x40 != 0)))
             {
@@ -100,6 +107,9 @@ impl crate::bus::pci::ConfigSpace for ResetPci {
             model.link_initializations,
             model.get(CORBCTL, 1) & u32::from(COMMAND_RUN) != 0,
         ));
+        if value & 0x40 != 0 && s.vanish_on_enable {
+            s.vanished = true;
+        }
         if (value & 0x40 == 0 && s.reject_disable) || (value & 0x40 != 0 && s.reject_enable) {
             return Ok(());
         }

@@ -1756,6 +1756,16 @@
   },
   {
     "package": "stela-driver-net",
+    "test": "the_released_image_holds_what_the_bring_up_reads",
+    "source": "crates/stela-driver-net/src/wifi/intel/gen1/tests.rs",
+    "kind": "oracle",
+    "inputs": [
+      "STELA_IWLWIFI_IMAGES"
+    ],
+    "reason": "requires unchanged pinned Intel 3165 firmware"
+  },
+  {
+    "package": "stela-driver-net",
     "test": "unchanged_linux_new_tx_helpers_match_complete_commands_and_byte_counts",
     "source": "crates/stela-driver-net/src/wifi/intel/transmit/tests.rs",
     "kind": "oracle",

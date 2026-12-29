@@ -141,6 +141,17 @@ pub fn stopped_line(bound_s: u32) -> String {
     )
 }
 
+/// The line of an EC query whose method held the boot processor `ms`
+/// milliseconds, `slept` of them in AML's Sleep, which spins there: no
+/// Linux task runs meanwhile, so the GPU's calls and USB wait for it
+/// (stambha issue #147).
+pub fn held_line(number: u8, ms: u64, slept: u64) -> String {
+    format!(
+        "HOST ACPI EC query {number:#04x}: _Q{number:02X} held the boot processor {ms} ms, \
+         {slept} ms of them in AML's Sleep; GPU calls waited for it\n"
+    )
+}
+
 /// The FADT's legacy fixed-hardware registers ACPI mode involves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Registers {
@@ -399,6 +410,12 @@ pub const QUERIES_PER_WINDOW: u32 = 64;
 pub const EC_FAILURES: u32 = 3;
 /// The repeated EC queries a boot logs of each kind ([`EcGovernor::repeated`]).
 pub const LOGGED_REPEATS: u32 = 32;
+/// How long a query's method runs before it is named: half of what a GPU
+/// call waits for the boot processor before it is withdrawn
+/// ([`crate::posted_call::WITHDRAW_MS`]).
+pub const HELD_MS: u64 = crate::posted_call::WITHDRAW_MS / 2;
+/// How many of them are named in a boot.
+pub const LOGGED_HOLDS: u32 = 16;
 
 /// Whether one more EC query is taken now ([`EcGovernor::admit`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,6 +442,8 @@ pub struct EcGovernor {
     named: [u64; 4],
     /// The repeated queries logged: those that made no SMI, and the others.
     repeats: [u32; 2],
+    /// Long methods that got a line ([`Self::held`]).
+    holds: u32,
 }
 
 impl EcGovernor {
@@ -437,11 +456,22 @@ impl EcGovernor {
             stopped: false,
             named: [0; 4],
             repeats: [0; 2],
+            holds: 0,
         }
     }
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// The EC works again ([`EcRecovery`]): whether its events were stopped
+    /// and go on now, with a fresh count of failures. Only then does the
+    /// caller read its queries, which ends in one enable of its GPE: ACPICA
+    /// counts enables, and one more than the raw handler's disable takes back
+    /// leaves the GPE raising while its event is served.
+    pub fn resume(&mut self) -> bool {
+        self.failures = 0;
+        core::mem::take(&mut self.stopped)
     }
 
     /// One more query at `now` (milliseconds).
@@ -491,6 +521,14 @@ impl EcGovernor {
         first
     }
 
+    /// Whether a query whose method ran `ms` gets [`held_line`]: the first
+    /// [`LOGGED_HOLDS`] that held the boot processor for [`HELD_MS`].
+    pub fn held(&mut self, ms: u64) -> bool {
+        let log = ms >= HELD_MS && self.holds < LOGGED_HOLDS;
+        self.holds += u32::from(log);
+        log
+    }
+
     /// Whether a repeated query that made `smis` SMI writes gets a line:
     /// [`LOGGED_REPEATS`] that made none and as many that made some, so a
     /// laptop whose hotkeys all arrive as one query (Dell's `_Q66`) shows
@@ -501,6 +539,65 @@ impl EcGovernor {
         *logged += u32::from(log);
         log
     }
+}
+
+/// How long an EC that was brought back is left alone when it fails again:
+/// at first, and at most.
+const EC_RECOVERY_MS: u64 = 5_000;
+const MAX_EC_RECOVERY_MS: u64 = 300_000;
+/// An EC that worked this long past its wait starts over at the first.
+const EC_WORKED_MS: u64 = 60_000;
+
+/// When an EC whose transaction failed is brought back into use. Each try is
+/// followed by a full reading of the battery, which on an EC that fails every
+/// time holds the boot processor until the read times out (500 ms), so the
+/// wait doubles while the EC keeps failing soon after.
+#[derive(Clone, Copy, Debug)]
+pub struct EcRecovery {
+    last: Option<u64>,
+    wait: u64,
+}
+
+impl Default for EcRecovery {
+    fn default() -> Self {
+        Self {
+            last: None,
+            wait: EC_RECOVERY_MS,
+        }
+    }
+}
+
+impl EcRecovery {
+    /// Whether a failed EC is tried at `now` (milliseconds).
+    pub fn due(&self, now: u64) -> bool {
+        self.last
+            .is_none_or(|last| now.saturating_sub(last) >= self.wait)
+    }
+
+    /// It was tried at `now`, and came back or not: the seconds until it is
+    /// tried again if it fails.
+    pub fn tried(&mut self, now: u64) -> u64 {
+        self.wait = match self.last {
+            Some(last) if now.saturating_sub(last) < self.wait + EC_WORKED_MS => {
+                (2 * self.wait).min(MAX_EC_RECOVERY_MS)
+            }
+            _ => EC_RECOVERY_MS,
+        };
+        self.last = Some(now);
+        self.wait / 1000
+    }
+}
+
+/// Whether an ACPI notification for the object at `path` may mean a power
+/// source changed, so the battery, AC adapter and lid are read again. One
+/// for one of the `processors` the namespace declares (0x80 _PPC, 0x81
+/// _CST, 0x82 _TPC changed) does not. Coreboot's ThinkPad AML notifies every
+/// processor 0x81 from AC._PSR (PNOT), so refreshing the power objects on it
+/// read _PSR again, which notified again: a full battery and AC refresh
+/// (~285 ms of EC reads on a T480) after every guest slice, which starved
+/// the boot PE.
+pub fn may_change_power(path: Option<&str>, processors: &[String]) -> bool {
+    path.is_none_or(|path| !processors.iter().any(|cpu| cpu == path))
 }
 
 #[cfg(test)]
