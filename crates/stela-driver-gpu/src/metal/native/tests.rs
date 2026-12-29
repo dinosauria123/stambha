@@ -414,3 +414,38 @@ fn a_small_bar_is_noted_and_a_full_one_is_not() {
     };
     assert_eq!(super::small_bar(&full), None);
 }
+
+#[test]
+fn only_small_single_heap_integrated_anv_devices_use_the_smaller_pools() {
+    use super::small_anv_heap;
+    use crate::metal::vulkan::{DriverId, PhysicalDeviceType};
+
+    let mut gpu = nvk(Chip::find(0x1b3).unwrap(), 16 << 30);
+    gpu.memory.heaps.truncate(1);
+    gpu.memory.heaps[0].size = 1294 << 20;
+    gpu.identity.driver_id = DriverId::IntelOpenSourceMesa;
+    gpu.identity.device_type = PhysicalDeviceType::IntegratedGpu;
+    for mib in [1294, 1614, 2047, 2048, 4096] {
+        gpu.memory.heaps[0].size = mib << 20;
+        assert_eq!(small_anv_heap(&gpu), mib < 2048);
+        assert_eq!(
+            super::blocks::block_bytes(mib << 20, !small_anv_heap(&gpu)),
+            if mib < 2048 { 16 << 20 } else { 64 << 20 }
+        );
+    }
+    gpu.memory.heaps[0].size = 1294 << 20;
+    gpu.identity.device_type = PhysicalDeviceType::DiscreteGpu;
+    assert!(!small_anv_heap(&gpu));
+    gpu.identity.device_type = PhysicalDeviceType::IntegratedGpu;
+    for driver in [DriverId::MesaNvk, DriverId::MesaRadv] {
+        gpu.identity.driver_id = driver;
+        assert!(!small_anv_heap(&gpu));
+    }
+    // RADV's integrated GPU is one too, and only on a PC planned for low
+    // memory is any.
+    assert!(super::small_pools(&gpu, true) && !super::small_pools(&gpu, false));
+    gpu.identity.driver_id = DriverId::IntelOpenSourceMesa;
+    assert!(super::small_pools(&gpu, true) && !super::small_pools(&gpu, false));
+    gpu.memory.heaps.push(gpu.memory.heaps[0]);
+    assert!(!small_anv_heap(&gpu) && !super::small_pools(&gpu, true));
+}

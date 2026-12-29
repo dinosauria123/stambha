@@ -1099,6 +1099,36 @@ pub(crate) fn boot_ended(controller: &mut Controller) {
     controller.after_boot = true;
 }
 
+/// Bind `device` as one that arrived after boot, with how many steps the
+/// service turns took for it.
+pub(crate) fn bind_after_boot(
+    shared: &Shared,
+    device: &Device,
+    dma: &mut dyn DmaAllocator,
+) -> (Found, usize) {
+    let access = alloc::rc::Rc::new(Access::stepped(shared.clone()));
+    let (a, device) = (access.clone(), device.clone());
+    let mut work = stela_driver_base::stepped::Stepped::new(async move {
+        let mut found = Found::default();
+        super::bind::bind_after_boot_with(&a, &device, &mut found, &[]).await;
+        found
+    });
+    for steps in 1..1_000_000 {
+        if let core::task::Poll::Ready(found) = access.lend(dma, || work.step()) {
+            return (found, steps);
+        }
+    }
+    panic!("the device's start never ended");
+}
+
+/// Mark `device` as one that left the bus, as its host's retirement does.
+pub(crate) fn retire(shared: &Shared, device: &Device) {
+    let mut controller = shared.borrow_mut();
+    let state = controller.slots[usize::from(device.slot)].as_mut().unwrap();
+    state.suspended = true;
+    state.retiring = true;
+}
+
 /// Choose a freshly identified device's configuration, as enumeration does.
 pub(crate) fn choose(
     controller: &mut Controller,

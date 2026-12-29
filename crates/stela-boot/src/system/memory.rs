@@ -43,6 +43,13 @@ pub(super) struct EngineMemory {
     pub pages: u64,
     /// The plan holds Linux to `pages` (`host_memory::held_bound`).
     pub pages_held: bool,
+    /// The bytes of Linux's page arenas kept as arenas once made
+    /// (`host_memory::arena_keep`).
+    pub arena_keep: u64,
+    /// The host's free RAM the plan split (`HOST MEMORY free=`), which
+    /// says whether the PC is on the low-memory profile
+    /// (`host_memory::low_memory`).
+    pub free: u64,
     pub native_resources: NativeResources,
     pub native_task_allocations: crate::native_smp::resources::TaskAllocations,
     pub stack: Region,
@@ -203,6 +210,15 @@ pub(super) fn reserve(
         },
     ));
     output::arguments(format_args!("HOST MEMORY gpu: {}\n", plan.describe(&sizes)));
+    output::arguments(format_args!(
+        "HOST MEMORY PROFILE {}\n",
+        stela_boot_core::host_memory::describe_profile(free, &sizes, plan)
+    ));
+    let arena_keep = stela_boot_core::host_memory::arena_keep(free, &sizes, gpu);
+    output::arguments(format_args!(
+        "HOST MEMORY ARENAS {}\n",
+        stela_boot_core::host_memory::describe_arena_keep(free, &sizes, gpu)
+    ));
     // The carve-out past what the bounds were measured beside counts too.
     let room = stela_boot_core::host_memory::gpu_room(&sizes, plan);
     if gpu.limits_pages() && room < stela_boot_core::host_memory::GPU_FLOOR {
@@ -281,9 +297,13 @@ pub(super) fn reserve(
     };
     let code = allocate_large(sizes.code.bytes)?;
     let pool = allocate(sizes.pool)?;
-    // The handoff, then the loader's unstored lines (`Handoff::loader_lines`).
-    let handoff_page =
-        allocate((size_of::<Handoff>() + stela_boot_core::loader_lines::BYTES) as u64)?;
+    // The handoff, then the loader's unstored lines (`Handoff::loader_lines`)
+    // and the previous boot's (`Handoff::previous_boot`).
+    let handoff_page = allocate(
+        (size_of::<Handoff>()
+            + stela_boot_core::loader_lines::BYTES
+            + stela_boot_core::running_record::TAIL_BYTES) as u64,
+    )?;
     let trampoline = low_page(MemoryType::LOADER_CODE)?;
     let loader_tables = crate::paging::loader::Builder::new()?;
     let root = loader_tables.root();
@@ -295,6 +315,8 @@ pub(super) fn reserve(
         gpu: if gpu.limits_pages() { pages } else { 0 },
         pages,
         pages_held: held.is_some(),
+        arena_keep,
+        free,
         native_resources,
         native_task_allocations,
         stack,

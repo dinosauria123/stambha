@@ -128,7 +128,7 @@ impl Controls {
             core::array::from_fn(|index| (IDENTIFICATION_PAIRS[index].0, ids[index]));
         let identification =
             Arc::new(Snapshot::declared(name, &values).map_err(|_| MemoryStatus::Unsupported)?);
-        let address_checks = ProcessMemoryFeatures::from_snapshot(&identification)
+        let address_checks = ProcessMemoryFeatures::of_machine(&identification)
             .map_err(|_| MemoryStatus::Unsupported)?
             .unchecked_address_checks();
         let identity = stela_formats::sha256(
@@ -227,18 +227,17 @@ pub(super) mod tests {
     };
     pub(in crate::machine::engine::shared_memory) fn captured()
     -> (Cpu, CpuProfile, Vec<SystemRegister>) {
+        // Concurrent PEs' LDAPR needs the 16-byte atomic load.
+        captured_on(stela_compiler::TargetCpu::X86_64_V2.with_atomic_load16())
+    }
+    /// [`captured`] on a host of `target`.
+    fn captured_on(target: stela_compiler::TargetCpu) -> (Cpu, CpuProfile, Vec<SystemRegister>) {
         let chip = Chip::AppleM1;
         let profile = CpuProfile {
             name: "source-bound-m1-shared-controls-fixture",
             chip,
             counter_frequency: 24_000_000,
-            fixed: identification::derive(
-                chip,
-                // Concurrent PEs' LDAPR needs the 16-byte atomic load.
-                stela_compiler::TargetCpu::X86_64_V2.with_atomic_load16(),
-                true,
-                identification::Speculation::NONE,
-            ),
+            fixed: identification::derive(chip, target, true, identification::Speculation::NONE),
             processors: Vec::new(),
         };
         let mut cpu = Cpu::of(chip, 0x1000, Pstate::reset(1));
@@ -247,6 +246,37 @@ pub(super) mod tests {
         cpu.registers
             .set_raw(SystemRegister::SCTLR_EL1, 0, SCTLR_M | SCTLR_C | (1 << 12));
         (cpu, profile, missing)
+    }
+    /// A Celeron N5105 (Jasper Lake) has x86-64-v2 and no AVX, so the guest
+    /// is told of no FEAT_LSE2: the machine starts there all the same, where
+    /// each start stopped with "cold source controls/canonical CPU ownership
+    /// refused before entry".
+    #[test]
+    fn a_host_without_avx_starts_the_machine() {
+        let jasper_lake = stela_compiler::TargetCpu::X86_64_V2
+            .with_aes()
+            .with_sha()
+            .with_movbe();
+        let (mut cpu, profile, missing) = captured_on(jasper_lake);
+        assert_eq!(cpu.read(SystemRegister::ID_AA64MMFR2_EL1) >> 32 & 15, 0);
+        let running = Controls::capture(&cpu, profile.name, &missing).unwrap();
+        let (with, profile, missing) = captured();
+        let guaranteed = Controls::capture(&with, profile.name, &missing).unwrap();
+        assert_eq!(running.address_checks, guaranteed.address_checks);
+        assert_ne!(running.identity(), guaranteed.identity());
+        // As at a boot's first instruction: EL2, its MMU off.
+        cpu.pstate = Pstate::reset(2);
+        cpu.registers.set_raw(SystemRegister::SCTLR_EL2, 0, 0);
+        assert!(
+            Controls::capture(&cpu, profile.name, &missing)
+                .unwrap()
+                .cold_m0()
+        );
+        // No other value of the field is taken for either.
+        let mmfr2 = cpu.read(SystemRegister::ID_AA64MMFR2_EL1);
+        cpu.registers
+            .set_raw(SystemRegister::ID_AA64MMFR2_EL1, 0, mmfr2 | 2 << 32);
+        assert!(Controls::capture(&cpu, profile.name, &missing).is_err());
     }
     #[test]
     fn fp_memory_admission_tracks_cpacr_and_cptr_permissions() {

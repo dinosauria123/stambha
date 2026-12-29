@@ -174,7 +174,7 @@ impl<R: Registers> Host<R> {
         let sized = (|| {
             let (low, low_mask) = size(&mut config, 0x10)?;
             if low & 1 != 0 {
-                return Err(Error::InvalidResource);
+                return Err(child.unroutable("BAR 0 is an I/O BAR (word)", [low.into(), 0, 0]));
             }
             let high_mask = if low & 6 == 4 {
                 size(&mut config, 0x14)?.1
@@ -187,7 +187,7 @@ impl<R: Registers> Host<R> {
         config.write(regs::COMMAND, 2, command)?;
         let bytes = sized?;
         if bytes == 0 {
-            return Err(Error::InvalidResource);
+            return Err(child.unroutable("BAR 0 has no writable bits (size)", [0; 3]));
         }
         Ok(bytes)
     }

@@ -947,13 +947,19 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
                     // the lease, and no other path publishes to this function.
                     match unsafe { mac.begin_scan() } {
                         Ok(mut scan) => {
-                            if self.restart.profile.cnvi_bring_up() {
-                                scan.defer_country_updates();
-                            }
+                            // The firmware names the country a beacon told it
+                            // (`MCC_CHUB_UPDATE_CMD`) whenever it hears one, in
+                            // a scan too. Linux's `iwl_mvm_rx_chub_update_mcc`
+                            // takes it at any time and no scan ends for it. The
+                            // scans go on under the rules they began with.
+                            scan.defer_country_updates();
                             self.client.channels = scan.regulated_channels();
                             self.client
                                 .note_channels(scan.answer(), scan.world_fallback());
-                            self.chains = scan.chains();
+                            self.chains = self
+                                .restart
+                                .profile
+                                .capability_chains(scan.chains(), scan.mac_sku_flags());
                             self.eht = scan.eht_limits();
                             #[cfg(test)]
                             {
@@ -1213,8 +1219,11 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
                     Ok(ScanResultProgress::Observed(result)) => {
                         if let Ok(bss) = result.result() {
                             self.observe(bss);
-                            for nontransmitted in multiple_bssid::nontransmitted(bss) {
-                                self.observe(&nontransmitted);
+                            // `SUPPORTS_MULTI_BSSID` is an HE radio's.
+                            if self.radio != super::identity::Rf::Jf {
+                                for nontransmitted in multiple_bssid::nontransmitted(bss) {
+                                    self.observe(&nontransmitted);
+                                }
                             }
                         }
                     }

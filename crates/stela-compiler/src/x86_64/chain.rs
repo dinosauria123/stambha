@@ -748,19 +748,18 @@ impl Slots {
     /// `len` slots of which only the header is written: for a table whose
     /// every slot [`Self::write`] fills before anything reads it
     /// ([`LookupTable::grow`]), so its bytes are not written twice.
-    fn unwritten(len: usize) -> Self {
+    /// `None` where the host has no room for it.
+    fn unwritten(len: usize) -> Option<Self> {
         let layout = Self::layout(len + HEADER_SLOTS);
         // SAFETY: a nonzero size.
         let start = unsafe { alloc::alloc::alloc(layout) } as *mut Slot;
-        let Some(start) = core::ptr::NonNull::new(start) else {
-            alloc::alloc::handle_alloc_error(layout);
-        };
+        let start = core::ptr::NonNull::new(start)?;
         // SAFETY: the header slots are the allocation's first; zero bytes
         // are valid slots.
         unsafe { core::ptr::write_bytes(start.as_ptr(), 0, HEADER_SLOTS) };
         // SAFETY: as in `zeroed`.
         let base = unsafe { start.add(HEADER_SLOTS) };
-        Self { base, len }
+        Some(Self { base, len })
     }
 
     /// Write `entry` in slot `index` of a table no other core reads yet,
@@ -1606,7 +1605,11 @@ impl LookupTable {
             {
                 return false;
             }
-            let sets = Slots::unwritten(2 * entries);
+            // Up to 128 MiB in one piece: without it the table stays as it
+            // is, which costs displaced entries, not the boot.
+            let Some(sets) = Slots::unwritten(2 * entries) else {
+                return false;
+            };
             for (word, held) in sets.header().iter().zip(self.sets.header()) {
                 word.store(held.load(Ordering::Relaxed), Ordering::Relaxed);
             }

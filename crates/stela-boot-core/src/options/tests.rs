@@ -198,6 +198,37 @@ fn an_asus_laptop_runs_in_performance_unless_asus_mode_says_otherwise() {
     }
 }
 
+/// `--usb-audio` puts a USB audio interface before HD Audio, and only
+/// where the guest's sound is on: with `--audio`, or `--input` without
+/// `--no-audio`. Without it nothing changes.
+#[test]
+fn usb_audio_comes_before_hd_audio_only_when_asked_and_only_with_sound() {
+    assert!(!System::parse("--system --audio").unwrap().usb_audio);
+    for line in [
+        "--system --audio --usb-audio",
+        "--system --input --usb-audio",
+    ] {
+        let system = System::parse(line).unwrap();
+        assert!(system.usb_audio, "{line}");
+        system.check().unwrap();
+        assert!(alloc::format!("{system}").contains("--usb-audio"), "{line}");
+    }
+    for line in [
+        "--system --usb-audio",
+        "--system --input --no-audio --usb-audio",
+    ] {
+        assert_eq!(
+            System::parse(line).and_then(|s| s.check()),
+            Err(Error::Constraint(Constraint::UsbAudioDependency)),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        System::parse("--system --audio --usb-audio --usb-audio").unwrap_err(),
+        Error::DuplicateUsbAudio
+    );
+}
+
 #[test]
 fn the_refill_cap_is_the_engines_unless_given() {
     assert_eq!(System::parse("--system").unwrap().refill_cap(), None);
@@ -374,11 +405,18 @@ fn the_trackpad_is_cabled_only_beside_host_input() {
         ..cabled
     };
     assert_eq!(no_flag.guest_trackpad(), None);
+    let disabled = System {
+        input: true,
+        trackpad: Some(GuestTrackpad::Off),
+        ..System::default()
+    };
+    assert_eq!(disabled.guest_trackpad(), None);
 }
 
 #[test]
 fn options_round_trip_trackpad() {
     for (word, kind) in [
+        ("off", GuestTrackpad::Off),
         ("mt2", GuestTrackpad::Mt2),
         ("builtin", GuestTrackpad::Builtin),
     ] {
@@ -489,6 +527,10 @@ fn round_trip(text: &str) -> System {
 fn single_user_needs_a_preboot_selection() {
     let selected = round_trip(&format!("--system --preboot {DISK} {SINGLE_USER}"));
     assert!(selected.single_user);
+    // The repair driver runs, but filesystem protection stays on: only
+    // `--bundle-repair` (or `--maintenance-write`) turns it off.
+    assert!(selected.bundle_repair);
+    assert!(!selected.maintenance_write);
     assert!(System::parse(&format!("--system {SINGLE_USER}")).is_err());
 }
 
@@ -497,6 +539,7 @@ fn a_bundle_repair_is_a_preboot_macos_boot() {
     use stela_loader::boot_selection::BUNDLE_REPAIR_OPTION;
     let repair = round_trip(&format!("--system --preboot {DISK} {BUNDLE_REPAIR_OPTION}"));
     assert!(repair.bundle_repair);
+    assert!(repair.maintenance_write);
     assert!(!round_trip(&format!("--system --preboot {DISK}")).bundle_repair);
     assert_eq!(
         System::parse(&format!("--system {BUNDLE_REPAIR_OPTION}")),
@@ -550,9 +593,10 @@ fn an_install_a_restore_a_staged_update_a_recovery_os_and_a_repair_get_no_batter
         UPGRADE_OPTION,
     };
     let withheld = |line: &str| round_trip(line).battery_withheld(false);
-    // The installed macOS takes the battery, in single-user and safe mode
-    // too.
-    for flag in ["", SINGLE_USER, SAFE_BOOT_OPTION] {
+    // The installed macOS takes the battery, in safe mode too. (Plain
+    // `--single-user` selects the bundle-repair driver, below, and is
+    // withheld with it as a repair.)
+    for flag in ["", SAFE_BOOT_OPTION] {
         let line = format!("--system --battery --preboot {DISK} {flag}");
         assert_eq!(withheld(&line), None, "{line}");
     }
@@ -563,6 +607,7 @@ fn an_install_a_restore_a_staged_update_a_recovery_os_and_a_repair_get_no_batter
         (PAIRED_RECOVERY_OPTION, "recoveryOS"),
         (SYSTEM_RECOVERY_OPTION, "recoveryOS"),
         (BUNDLE_REPAIR_OPTION, "the Metal plugin repair"),
+        (SINGLE_USER, "the Metal plugin repair"),
     ] {
         let line = format!("--system --battery --preboot {DISK} {flag}");
         assert_eq!(withheld(&line), Some(boot), "{line}");
@@ -592,6 +637,16 @@ fn scanout_mirror_round_trips() {
 }
 
 #[test]
+fn ordered_blends_round_trip_and_are_off_unless_written() {
+    let plain = round_trip("--system");
+    assert!(!plain.gpu_order_blends);
+    assert!(!plain.to_string().contains(GPU_ORDER_BLENDS));
+    let ordered = round_trip(&format!("--system {GPU_ORDER_BLENDS}"));
+    assert!(ordered.gpu_order_blends);
+    assert!(ordered.to_string().contains(GPU_ORDER_BLENDS));
+}
+
+#[test]
 fn strict_gpu_families_round_trip_and_are_off_unless_written() {
     let plain = round_trip("--system");
     assert!(!plain.gpu_strict_families);
@@ -599,6 +654,16 @@ fn strict_gpu_families_round_trip_and_are_off_unless_written() {
     let strict = round_trip(&format!("--system {GPU_STRICT_FAMILIES}"));
     assert!(strict.gpu_strict_families);
     assert!(strict.to_string().contains(GPU_STRICT_FAMILIES));
+}
+
+#[test]
+fn nvme_apst_off_round_trips_and_is_off_unless_written() {
+    let plain = round_trip("--system");
+    assert!(!plain.nvme_apst_off);
+    assert!(!plain.to_string().contains(NVME_APST_OFF));
+    let kept = round_trip(&format!("--system {NVME_APST_OFF}"));
+    assert!(kept.nvme_apst_off);
+    assert!(kept.to_string().contains(NVME_APST_OFF));
 }
 
 #[test]
@@ -612,6 +677,77 @@ fn intel_ccs_round_trips_and_is_off_unless_written() {
     assert!(intel_ccs_line(false).contains("INTEL_DEBUG=noccs"));
     assert!(intel_ccs_line(false).contains(INTEL_CCS));
     assert!(intel_ccs_line(true).contains(INTEL_CCS));
+}
+
+#[test]
+fn stela_trace_round_trips_and_is_off_unless_written() {
+    let plain = round_trip("--system");
+    assert!(!plain.stela_trace);
+    assert!(!plain.to_string().contains(STELA_TRACE));
+    let kept = round_trip(&format!("--system {STELA_TRACE}"));
+    assert!(kept.stela_trace);
+    assert!(kept.to_string().contains(STELA_TRACE));
+    assert!(stela_trace_line(false).contains(STELA_TRACE));
+    assert!(stela_trace_line(true).contains(STELA_TRACE));
+}
+
+#[test]
+fn stela_fixed_fragment_probe_flags_round_trip_and_default_off() {
+    let plain = round_trip("--system");
+    assert!(!plain.stela_color_override);
+    assert!(!plain.stela_strip_discards);
+    assert!(!plain.stela_varying_probe);
+    assert!(!plain.stela_texture_probe);
+    assert!(!plain.stela_argument_probe);
+    assert!(!plain.stela_vertex_probe);
+    assert!(!plain.stela_vertex_color_probe);
+    assert!(!plain.stela_vf_pos_probe);
+    assert!(!plain.stela_vf_raw_probe);
+    assert!(!plain.stela_glass_fallback);
+    for flag in [
+        STELA_COLOR_OVERRIDE,
+        STELA_STRIP_DISCARDS,
+        STELA_VARYING_PROBE,
+        STELA_TEXTURE_PROBE,
+        STELA_ARGUMENT_PROBE,
+        STELA_VERTEX_PROBE,
+        STELA_VERTEX_COLOR_PROBE,
+        STELA_VF_POS_PROBE,
+        STELA_VF_RAW_PROBE,
+        STELA_GLASS_FALLBACK,
+    ] {
+        assert!(!plain.to_string().contains(flag));
+    }
+    let kept = round_trip(&format!(
+        "--system {STELA_COLOR_OVERRIDE} {STELA_STRIP_DISCARDS} \
+         {STELA_VARYING_PROBE} {STELA_TEXTURE_PROBE} {STELA_ARGUMENT_PROBE} \
+         {STELA_VERTEX_PROBE} {STELA_VERTEX_COLOR_PROBE} \
+         {STELA_VF_POS_PROBE} {STELA_VF_RAW_PROBE} {STELA_GLASS_FALLBACK}"
+    ));
+    assert!(kept.stela_color_override);
+    assert!(kept.stela_strip_discards);
+    assert!(kept.stela_varying_probe);
+    assert!(kept.stela_texture_probe);
+    assert!(kept.stela_argument_probe);
+    assert!(kept.stela_vertex_probe);
+    assert!(kept.stela_vertex_color_probe);
+    assert!(kept.stela_vf_pos_probe);
+    assert!(kept.stela_vf_raw_probe);
+    assert!(kept.stela_glass_fallback);
+    for flag in [
+        STELA_COLOR_OVERRIDE,
+        STELA_STRIP_DISCARDS,
+        STELA_VARYING_PROBE,
+        STELA_TEXTURE_PROBE,
+        STELA_ARGUMENT_PROBE,
+        STELA_VERTEX_PROBE,
+        STELA_VERTEX_COLOR_PROBE,
+        STELA_VF_POS_PROBE,
+        STELA_VF_RAW_PROBE,
+        STELA_GLASS_FALLBACK,
+    ] {
+        assert!(kept.to_string().contains(flag));
+    }
 }
 
 #[test]
@@ -1330,6 +1466,35 @@ fn intel_wifi_wide_is_a_flag() {
     );
 }
 
+/// The legacy ROM's setup is new: no line gets it unless it asks, and one
+/// that asks keeps it through the round trip.
+#[test]
+fn intel_bluetooth_rom_is_off_unless_given() {
+    assert!(!System::default().intel_bluetooth_rom);
+    for line in ["--system", "--system --input", "--system --wifi HomeNet"] {
+        let options = System::parse(line).unwrap();
+        assert!(!options.intel_bluetooth_rom, "{line}");
+        assert!(!options.to_string().contains(INTEL_BLUETOOTH_ROM), "{line}");
+    }
+    let options = System::parse("--system --input --intel-bluetooth-rom").unwrap();
+    assert!(options.intel_bluetooth_rom);
+    assert!(options.to_string().contains(INTEL_BLUETOOTH_ROM));
+}
+
+/// The Wireless-AC 3165's driver is new: no line gets it unless it asks.
+#[test]
+fn intel_wifi_7000_is_off_unless_given() {
+    assert!(!System::default().intel_wifi_7000);
+    for line in ["--system", "--system --wifi HomeNet"] {
+        let options = System::parse(line).unwrap();
+        assert!(!options.intel_wifi_7000, "{line}");
+        assert!(!options.to_string().contains(INTEL_WIFI_7000), "{line}");
+    }
+    let options = System::parse("--system --wifi HomeNet --intel-wifi-7000").unwrap();
+    assert!(options.intel_wifi_7000);
+    assert!(options.to_string().contains(INTEL_WIFI_7000));
+}
+
 mod constraints;
 mod fork_lines;
 mod grammar;
@@ -1492,5 +1657,33 @@ fn tier2_runs_only_when_asked() {
         ("--system --tier2 off --tier2-check", Error::Tier2CheckOff),
     ] {
         assert_eq!(System::parse(line).err(), Some(error), "{line}");
+    }
+}
+
+#[test]
+fn display_size_takes_a_size_or_native_and_the_last_wins() {
+    use crate::display_choice::Setting;
+    let plain = round_trip("--system");
+    assert_eq!(plain.display_setting(), Setting::Auto);
+    assert!(!plain.to_string().contains(DISPLAY_SIZE));
+    let native = round_trip(&format!("--system {DISPLAY_SIZE} native"));
+    assert_eq!(native.display_setting(), Setting::Native);
+    assert_eq!(native.to_string(), "--system --display-size native");
+    let size = round_trip(&format!("--system {DISPLAY_SIZE} 1366x768"));
+    assert_eq!(size.display_setting(), Setting::Size((1366, 768)));
+    assert_eq!(
+        round_trip("--system --display-size native --display-size 1280x800").display_setting(),
+        Setting::Size((1280, 800))
+    );
+    assert_eq!(
+        round_trip("--system --display-size 1280x800 --display-size native").display_setting(),
+        Setting::Native
+    );
+    for bad in ["auto", "0x768", "1366", "Native"] {
+        assert_eq!(
+            System::parse(&format!("--system --display-size {bad}")),
+            Err(Error::DisplaySize),
+            "{bad}"
+        );
     }
 }

@@ -412,6 +412,10 @@ impl<'a, Q: BootIo, B: BiosIo, O: CountryIo + OsPolicy> Ax200Scan<'a, Q, B, O> {
         let information = &self.mac.initialized_nvm().information;
         (information.tx_chains, information.rx_chains)
     }
+    /// NVM's MAC SKU (`iwl_nvm_mac_sku_flags`).
+    pub fn mac_sku_flags(&self) -> u32 {
+        self.mac.initialized_nvm().information.mac_sku_flags
+    }
     /// What limits a radio with EHT.
     pub fn eht_limits(&self) -> Option<crate::wifi::intel::identity::EhtLimits> {
         self.mac

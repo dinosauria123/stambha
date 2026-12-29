@@ -209,6 +209,15 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                     plane(request.second_offset, request.second_bytes_per_row),
                 ],
             )?
+        } else if request.surface_format != 0 && descriptor.pixel_format.extended_words().is_some()
+        {
+            // An IOSurface's opaque extended-range texture ('w30r'), whose
+            // codes the display and other processes read.
+            self.device.new_extended_word_texture(
+                buffer,
+                &descriptor,
+                plane(request.offset, request.bytes_per_row),
+            )?
         } else if descriptor.pixel_format.planes().is_some() {
             if request.second_bytes_per_row == 0 {
                 return Err(Fault::malformed(

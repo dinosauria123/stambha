@@ -54,12 +54,14 @@ pub fn prepare<const BYTES: usize, const REQUESTS: usize>(
 
 /// Keep one private ChaCha20 seed before firmware services end. Firmware
 /// RNG is preferred; checked architectural hardware randomness is the
-/// fallback. Failed sources never publish partial seed material.
+/// fallback, and the noise of the processor's own timing where it has none:
+/// Intel added RDRAND with Ivy Bridge. Failed sources never publish partial
+/// seed material.
 pub fn retain_seed() -> Result<(crate::handoff::Region, &'static str)> {
     let mut seed = [0; 32];
     let source = match firmware_seed(&mut seed) {
         Ok(()) => "uefi-rng",
-        Err(_) => match hardware_seed(&mut seed) {
+        Err(_) => match hardware_seed(&mut seed).or_else(|_| timing_seed(&mut seed)) {
             Ok(source) => source,
             Err(error) => {
                 erase(&mut seed);
@@ -125,6 +127,51 @@ fn hardware_seed(seed: &mut [u8; 32]) -> Result<&'static str> {
         chunk.copy_from_slice(&word.to_le_bytes());
     }
     Ok(if rdseed { "rdseed" } else { "rdrand" })
+}
+
+/// A seed from how long memory accesses and firmware waits take, in TSC
+/// ticks: caches, refresh, interrupts and the firmware's timer, which runs
+/// from a clock of its own, each move it. SHA-256 of 4096 such times, of
+/// which each holds at least a fraction of a bit; refused where the times
+/// hardly change.
+fn timing_seed(seed: &mut [u8; 32]) -> Result<&'static str> {
+    use core::arch::x86_64::{__cpuid, _rdtsc};
+    use stela_crypto::{Sha256, digest::Digest};
+    const SAMPLES: usize = 4096;
+    const WALK: usize = 1 << 15;
+    let mut walk = alloc::vec![0u64; WALK];
+    let mut hash = Sha256::new();
+    // SAFETY: the TSC is readable before the native takeover.
+    let mut last = unsafe { _rdtsc() };
+    let (mut at, mut before, mut changes) = (last as usize, 0, 0);
+    for sample in 0..SAMPLES {
+        for _ in 0..32 {
+            at = at
+                .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                .wrapping_add(0x1405_7b7e_f767_814f);
+            let word = &mut walk[(at >> 40) % WALK];
+            *word = word.wrapping_add(at as u64);
+            at ^= core::hint::black_box(*word) as usize;
+        }
+        if sample % 16 == 0 {
+            uefi::boot::stall(core::time::Duration::from_micros(1));
+        }
+        core::hint::black_box(__cpuid(0));
+        // SAFETY: as above.
+        let now = unsafe { _rdtsc() };
+        let taken = now.wrapping_sub(last);
+        changes += usize::from(taken != before);
+        hash.update(now.to_le_bytes());
+        (last, before) = (now, taken);
+        at ^= now as usize;
+    }
+    if changes < SAMPLES / 8 {
+        return Err(refuse!(
+            "this processor has no random number generator (RDRAND), and its timing does not change"
+        ));
+    }
+    seed.copy_from_slice(&hash.finalize());
+    Ok("timing")
 }
 
 fn hardware_word(seed: bool) -> Option<u64> {

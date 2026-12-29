@@ -247,4 +247,128 @@ mod tests {
         }
         assert!(parsed(Band::Ghz2, Family::Ax200, true, true).he().is_some());
     }
+
+    fn radio(family: Family, radio: Rf, chains: (u32, u32)) -> super::super::Device {
+        super::super::Device {
+            family,
+            radio,
+            chains,
+            eht: None,
+        }
+    }
+
+    /// The bodies of `elements` with `id`, and an extension's first byte.
+    fn named(elements: &[u8], id: u8, extension: Option<u8>) -> Option<&[u8]> {
+        let mut rest = elements;
+        while let [found, length, body @ ..] = rest {
+            let (body, after) = body.split_at(usize::from(*length));
+            if *found == id && extension.is_none_or(|extension| body.first() == Some(&extension)) {
+                return Some(body);
+            }
+            rest = after;
+        }
+        None
+    }
+
+    /// Between a station of `device` and a Wi-Fi 6 AP of two streams.
+    fn beside_an_ax_ap(
+        band: Band,
+        device: super::super::Device,
+        widest: Width,
+        mode: Mode,
+        width: Width,
+    ) -> Result<Negotiated, crate::wifi::station::phy::Error> {
+        let station = super::super::capability_elements(band, device, widest);
+        let mut ap = super::super::probe_elements(band, ax210(), Width::Mhz160);
+        ap.extend([221, 24, 0, 0x50, 0xf2, 2, 1, 1, 0x80, 0]);
+        for category in 0..4 {
+            ap.extend([category << 5 | 3, 0xa4, 0, 0]);
+        }
+        let parsed = |role, elements: &[u8]| Capabilities::parse(band, role, elements).unwrap();
+        Negotiated::between(
+            &parsed(Role::Station, &station),
+            &parsed(Role::AccessPoint, &ap),
+            mode,
+            width,
+        )
+    }
+
+    #[test]
+    fn a_jefferson_peak_asks_to_associate_with_ht_and_vht_and_nothing_of_he() {
+        for family in [Family::Ax200, Family::Ax210] {
+            for band in [Band::Ghz2, Band::Ghz5] {
+                let jf = radio(family, Rf::Jf, (3, 3));
+                let elements = super::super::capability_elements(band, jf, Width::Mhz160);
+                let capabilities = Capabilities::parse(band, Role::Station, &elements).unwrap();
+                assert!(capabilities.he().is_none() && capabilities.he_6ghz().is_none());
+                assert!(capabilities.ht().is_some());
+                assert_eq!(capabilities.vht().is_some(), band == Band::Ghz5);
+                assert!(named(&elements, EXTENSION, None).is_none(), "{band:?}");
+                // No Multiple BSSID, and none of `iwl_vendor_caps`.
+                assert_eq!(
+                    named(&elements, 127, None).unwrap(),
+                    [4, 0, 0, 0, 0, 0, 0, 0xc0, 1]
+                );
+                assert_eq!(named(&elements, 221, None).unwrap()[..3], [0, 0x50, 0xf2]);
+            }
+        }
+        // The AX201's request is what it was: HE, Multiple BSSID and Intel's
+        // capabilities.
+        let hr = radio(Family::Ax200, Rf::Hr, (3, 3));
+        let elements = super::super::capability_elements(Band::Ghz5, hr, Width::Mhz160);
+        assert!(named(&elements, EXTENSION, Some(HE_CAPABILITIES)).is_some());
+        assert_eq!(named(&elements, 127, None).unwrap()[2], 0x40);
+        assert_eq!(named(&elements, 221, None).unwrap()[..3], [0, 0x17, 0x35]);
+    }
+
+    #[test]
+    fn a_jefferson_peak_joins_a_wifi_6_ap_in_vht() {
+        let jf = || radio(Family::Ax200, Rf::Jf, (3, 3));
+        let join = |mode, width| beside_an_ax_ap(Band::Ghz5, jf(), Width::Mhz160, mode, width);
+        assert!(join(Mode::He, Width::Mhz80).is_err());
+        let vht = join(Mode::Vht, Width::Mhz160).unwrap();
+        assert!(vht.he.is_none() && vht.eht.is_none());
+        let shape = commands::RateShape::of(4).unwrap();
+        let rates = commands::rate_config(&vht, Band::Ghz5, 3, shape, true, 0, 0).unwrap();
+        assert_eq!(rates[shape.head + 1], 2, "IWL_TLC_MNG_MODE_VHT");
+        assert_ne!(rates[shape.head + 3], 0, "short guard intervals are named");
+        assert_eq!(rates[shape.head + 4] & 1, 1, "STBC of two antennas");
+        let streams = |nss: usize| {
+            let at = shape.head + 8 + nss * shape.classes * shape.rate_bytes;
+            u16::from_le_bytes(rates[at..at + 2].try_into().unwrap())
+        };
+        assert_eq!((streams(0), streams(1)), (0x3ff, 0x3ff));
+    }
+
+    /// Wireless-AC 9461 and 9462, and AX101, whichever antenna theirs is.
+    #[test]
+    fn one_antenna_offers_one_stream_and_sends_with_it() {
+        for antenna in [1, 2] {
+            for (device, mode) in [
+                (radio(Family::Ax200, Rf::Jf, (antenna, antenna)), Mode::Vht),
+                (radio(Family::Ax210, Rf::Hr, (antenna, antenna)), Mode::He),
+            ] {
+                let elements = super::super::capability_elements(Band::Ghz5, device, Width::Mhz80);
+                let ht = named(&elements, 45, None).unwrap();
+                assert_eq!(ht[0] & 0x80, 0, "no transmit STBC");
+                assert_eq!(ht[3..5], [0xff, 0]);
+                let vht = named(&elements, 191, None).unwrap();
+                assert_eq!(vht[4..6], [0xfe, 0xff]);
+                assert_eq!(vht[0] & 0x44, 0, "no 160 MHz");
+                if let Some(he) = named(&elements, EXTENSION, Some(HE_CAPABILITIES)) {
+                    assert_eq!(he[7] & 0x08, 0, "no 160 MHz");
+                    assert_eq!(he[18..22], [0xfe, 0xff, 0xfe, 0xff]);
+                }
+                let negotiated =
+                    beside_an_ax_ap(Band::Ghz5, device, Width::Mhz80, mode, Width::Mhz80).unwrap();
+                let shape = commands::RateShape::of(4).unwrap();
+                let antennas = antenna as u8;
+                let rates =
+                    commands::rate_config(&negotiated, Band::Ghz5, antennas, shape, true, 0, 0)
+                        .unwrap();
+                assert_eq!(rates[shape.head + 2], antennas);
+                assert_eq!(rates[shape.head + 4] & 1, 0, "no STBC from one antenna");
+            }
+        }
+    }
 }

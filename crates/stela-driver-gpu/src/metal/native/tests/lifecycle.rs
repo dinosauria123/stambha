@@ -190,6 +190,7 @@ fn backend(device: ash::Device, drops: &Arc<AtomicUsize>) -> NativeBackend {
         in_flight: VecDeque::new(),
         unsignaled: Vec::new(),
         mappings: BTreeMap::new(),
+        small_pools: false,
         memories: crate::metal::native::memory::Memories::new(1024),
         exporter: ManuallyDrop::new(exporter.clone()),
         outside: Arc::new(crate::metal::native::NativeOutside::new(

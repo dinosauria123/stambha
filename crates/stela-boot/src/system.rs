@@ -423,7 +423,7 @@ fn inputs(options: &[u8], mut volume: FileSystem) -> Result<Inputs> {
     #[cfg(feature = "nvk")]
     if files.len() < MAX_FILES
         && !system.core_trial
-        && let Some(store) = crate::engine::pipelines::read()
+        && let Some(store) = crate::engine::pipelines::read(system.store_esp)
     {
         files.push((String::from(crate::engine::pipelines::FILE), store));
     }
@@ -725,12 +725,14 @@ pub(crate) fn boot(
 /// the boot. Rewriting its pack needs the storage drivers. With
 /// `background` (`--pack-preload`, on unless `off`) a pack read on demand
 /// also gets the memory its budget leaves, to be read into once macOS runs.
+/// With `store_esp` (`--store-esp`) the volume may be an EFI system partition.
 fn translation_store(
     mut files: BundleFiles,
     mut storage: Option<stela_drivers::Handoff>,
     cores: usize,
     pending: u64,
     background: bool,
+    store_esp: bool,
 ) -> (BundleFiles, Option<stela_drivers::Handoff>) {
     use crate::engine::translations::PackRead;
     crate::status::begin("Opening the translation cache");
@@ -739,7 +741,7 @@ fn translation_store(
     let free = free_ram().map_or(0, |free| free.saturating_sub(pending));
     let budget =
         stela_boot_core::host_memory::pack_budget(free, cores, cores, crate::storage::gpu_plan());
-    let Some(store) = crate::engine::translations::read(budget, background) else {
+    let Some(store) = crate::engine::translations::read(budget, background, store_esp) else {
         crate::status::done("none on this USB");
         return (files, storage);
     };
@@ -904,7 +906,14 @@ fn load(
         ));
         (bundle, storage)
     } else {
-        translation_store(bundle, storage, cores, image_bytes, system.pack_preload())
+        translation_store(
+            bundle,
+            storage,
+            cores,
+            image_bytes,
+            system.pack_preload(),
+            system.store_esp,
+        )
     };
     crate::status::begin("Setting up Stambha's memory");
     let mut image = memory::prepare_image(&snapshot)?;
@@ -994,6 +1003,8 @@ fn load(
         gpu,
         pages,
         pages_held,
+        arena_keep,
+        free,
         native_resources,
         native_task_allocations,
         stack,
@@ -1238,6 +1249,24 @@ fn load(
             bytes: output::unkept_lines(into) as u64,
         }
     };
+    // What the fallbacks a later step takes read of the boot before.
+    let previous_boot = {
+        let physical = handoff_page.physical
+            + (size_of::<Handoff>() + stela_boot_core::loader_lines::BYTES) as u64;
+        // SAFETY: the handoff allocation's tail past the lines above, sized
+        // for these and used by nothing else; the firmware's identity map is
+        // loaded.
+        let into = unsafe {
+            core::slice::from_raw_parts_mut(
+                physical as *mut u8,
+                stela_boot_core::running_record::TAIL_BYTES,
+            )
+        };
+        Region {
+            physical,
+            bytes: crate::stop_record::previous_boot_into(into) as u64,
+        }
+    };
     // SAFETY: fresh LOADER_DATA pages sized for the handoff.
     unsafe {
         handoff.write(Handoff {
@@ -1260,6 +1289,7 @@ fn load(
             history,
             history_bytes,
             loader_lines,
+            previous_boot,
             host,
             host_bytes,
             log_partition: log.map(|guid| guid.0),
@@ -1300,6 +1330,11 @@ fn load(
             gpu_share: gpu,
             gpu_pages: pages,
             gpu_pages_held: pages_held,
+            gpu_arena_keep: arena_keep,
+            host_ram: stela_boot_core::display_choice::Ram {
+                free,
+                installed: crate::host_firmware::installed_ram(),
+            },
             gpu_census: storage::gpu_census(),
             device_skips,
             device_needs,
@@ -1308,6 +1343,7 @@ fn load(
             serial_present: crate::serial::present(),
             intel_guc_earlier: crate::log_file::earlier_guc(),
             wifi_native_earlier: crate::log_file::earlier_wifi_native(),
+            pm_timer_port: crate::firmware::pm_timer_port().unwrap_or(0),
         });
     }
     // SAFETY: boot services ended; the completed root maps this code and

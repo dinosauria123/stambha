@@ -1,5 +1,6 @@
 //! IOSurface textures of Apple's two-plane extended-range formats
-//! (`RGB10A8_2P_XR10` and its sRGB variant).
+//! (`RGB10A8_2P_XR10` and its sRGB variant), and of the opaque one-plane
+//! ones (`BGR10_XR` and its sRGB variant).
 //!
 //! The surface's first plane holds each texel's blue, green and red codes in
 //! a 32-bit word and its second plane 8-bit alpha, which WindowServer's
@@ -34,6 +35,15 @@
 //! does not render, keeps no copy and samples the planes in guest RAM:
 //! correct, since they hold what the surface does, but across the bus,
 //! which the profile counts (`in_place` in GPU PASSES).
+//!
+//! A `BGR10_XR` surface ('w30r', which backs a CAMetalLayer of the format)
+//! is the first plane alone ([`Device::new_extended_word_texture`]): shaders
+//! take its alpha from a second view of the codes' image whose components
+//! all read one. The format's own texel kernels convert its working image,
+//! whose alpha stays one: they decode an opaque texel, and encode Apple's
+//! word, its top two bits ones. They compare with no mirror and write one
+//! address, so every encode is of all the pass drew, and where the texture
+//! has a device copy goes through it.
 use super::{Backing, Device, TestedCopyObject, TextureId, TextureObject};
 use crate::metal::{
     abi::TextureUsage,
@@ -71,7 +81,9 @@ use alloc::vec::Vec;
 /// [`AttachmentRequest::surface`]: crate::metal::device::queue::AttachmentRequest::surface
 #[derive(Clone, Copy, Debug)]
 pub(in crate::metal::device) struct PlaneState {
-    planes: [PlaneLayout; 2],
+    color: PlaneLayout,
+    /// The alpha plane; `None` for an opaque surface of one plane.
+    alpha: Option<PlaneLayout>,
     /// The surface's ID and the seed its last pass reported.
     surface: Option<(u32, u32)>,
     /// The surface's generation the working image holds, as the texture's
@@ -182,13 +194,13 @@ fn next_stamp() -> u32 {
 }
 
 /// The layout of a device copy of a surface's planes of `extent` texels
-/// ([`PlaneCopy`]): the codes words, then the alpha bytes, each plane's rows
-/// and start aligned as the GPU's linear images take them (`alignments`,
-/// [`Capabilities::linear_texture_alignments`]). Answers each plane's
-/// layout and the copy's size.
+/// ([`PlaneCopy`]): the codes words, then the bytes of a surface with
+/// `alpha`, each plane's rows and start aligned as the GPU's linear images
+/// take them (`alignments`, [`Capabilities::linear_texture_alignments`]).
+/// Answers each plane's layout and the copy's size.
 ///
 /// [`Capabilities::linear_texture_alignments`]: crate::metal::capabilities::Capabilities::linear_texture_alignments
-fn device_layout(alignments: (u64, u64), extent: [u64; 2]) -> ([PlaneLayout; 2], u64) {
+fn device_layout(alignments: (u64, u64), extent: [u64; 2], alpha: bool) -> ([PlaneLayout; 2], u64) {
     let (row, offset) = (alignments.0.max(1), alignments.1.max(1));
     let [width, height] = extent;
     let color_row = (width * 4).next_multiple_of(row);
@@ -204,7 +216,12 @@ fn device_layout(alignments: (u64, u64), extent: [u64; 2]) -> ([PlaneLayout; 2],
             bytes_per_row: alpha_row,
         },
     ];
-    (layouts, alpha_offset + alpha_row * height)
+    let size = if alpha {
+        alpha_offset + alpha_row * height
+    } else {
+        color_row * height
+    };
+    (layouts, size)
 }
 
 /// Whether `format` is a two-plane extended-range format.
@@ -228,9 +245,40 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .pixel_format
             .extended_planes()
             .ok_or(Error::Invalid("the format has no extended-range planes"))?;
+        self.extended_surface_texture(buffer_id, descriptor, &formats, &planes)
+    }
+
+    /// `newTextureWithDescriptor:iosurface:plane:` of an opaque one-plane
+    /// extended-range format (`BGR10_XR`, `BGR10_XR_sRGB`) on the buffer
+    /// over the surface: the codes' linear image under two consecutive
+    /// sampled descriptors, whose second reads ones for the alpha plane the
+    /// surface has not. Usages beyond reading and rendering are reported.
+    pub fn new_extended_word_texture(
+        &mut self,
+        buffer_id: super::super::BufferId,
+        descriptor: &TextureDescriptor,
+        plane: PlaneLayout,
+    ) -> Result<TextureId> {
+        let format = descriptor
+            .pixel_format
+            .extended_words()
+            .ok_or(Error::Invalid("the format has no extended-range words"))?;
+        self.extended_surface_texture(buffer_id, descriptor, &[format], &[plane])
+    }
+
+    /// The texture of `descriptor` over a surface's `planes`, whose images
+    /// have `formats`: the codes' and, unless it is opaque, alpha's.
+    fn extended_surface_texture(
+        &mut self,
+        buffer_id: super::super::BufferId,
+        descriptor: &TextureDescriptor,
+        formats: &[PixelFormat],
+        planes: &[PlaneLayout],
+    ) -> Result<TextureId> {
+        let opaque = planes.len() == 1;
         if !descriptor.swizzle.is_identity() {
             return Err(Error::Unsupported(
-                "swizzled two-plane extended-range textures",
+                "swizzled extended-range surface textures",
             ));
         }
         ensure(
@@ -244,7 +292,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             .difference(TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET);
         if !descriptor.usage.is_empty() && !unsupported.is_empty() {
             self.unsupported(
-                "two-plane extended-range textures' usages beyond reading and rendering",
+                "extended-range surface textures' usages beyond reading and rendering",
             );
         }
         let readable = |format: PixelFormat| {
@@ -254,7 +302,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         };
         if !formats.iter().all(|&format| readable(format)) {
             return Err(Error::Unsupported(
-                "two-plane extended-range textures on this device",
+                "extended-range surface textures on this device",
             ));
         }
         let buffer = self.whole_buffer(buffer_id)?;
@@ -278,13 +326,17 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 layout.bytes_per_row,
             )
         };
-        let plans = [plane(formats[0], planes[0])?, plane(formats[1], planes[1])?];
-        let device = self.device_planes(descriptor)?;
+        let plans = formats
+            .iter()
+            .zip(planes)
+            .map(|(&format, &layout)| plane(format, layout))
+            .collect::<Result<Vec<_>>>()?;
+        let device = self.device_planes(descriptor, !opaque)?;
         let mut images = Vec::with_capacity(2);
         let mut views = Vec::with_capacity(2);
         let mut copies = Vec::new();
         let created = (|| -> Result<ResourceId> {
-            for (index, ((plan, layout), format)) in
+            for (index, ((plan, &layout), &format)) in
                 plans.iter().zip(planes).zip(formats).enumerate()
             {
                 let rows = super::aligned_copies::Rows {
@@ -338,6 +390,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 let info = sampled.ok_or(Error::Invalid("a plane has no sampled view"))?;
                 let image = *images.last().expect("the plane's image was just made");
                 views.push(self.backend.create_image_view(image, &info)?);
+                if opaque {
+                    let ones = ImageViewInfo {
+                        components: [ComponentSwizzle::One; 4],
+                        ..info
+                    };
+                    views.push(self.backend.create_image_view(image, &ones)?);
+                }
             }
             let first = self.descriptors.allocate_run(HeapArray::SampledImages, 2)?;
             for (index, view) in (first..).zip(&views) {
@@ -385,7 +444,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             parent: None,
             dependents: 0,
             cpu_copy: None,
-            second_plane: Some(images[1]),
+            // The one image twice for a surface of one plane: like a
+            // two-plane texture it has two sampled descriptors, and its
+            // image holds codes, which no view, blit or CPU copy converts.
+            second_plane: images.last().copied(),
             plane_memory: device.map(|(allocation, ..)| allocation),
         };
         let copy = device.map(|(allocation, layouts, _)| {
@@ -393,8 +455,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             PlaneCopy {
                 color: allocation.address + layouts[0].offset,
                 color_bytes_per_row: row(layouts[0]),
-                alpha: allocation.address + layouts[1].offset,
-                alpha_bytes_per_row: row(layouts[1]),
+                alpha: if opaque {
+                    0
+                } else {
+                    allocation.address + layouts[1].offset
+                },
+                alpha_bytes_per_row: if opaque { 0 } else { row(layouts[1]) },
             }
         });
         self.resources.buffers.get_mut(buffer_id.0)?.dependents += 1;
@@ -403,7 +469,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.resources.extended_planes.insert(
             id.0,
             PlaneState {
-                planes,
+                color: planes[0],
+                alpha: planes.get(1).copied(),
                 surface: None,
                 synced: None,
                 copy,
@@ -413,8 +480,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     }
 
     /// The device copy of a new extended-range IOSurface texture of
-    /// `descriptor`'s planes ([`PlaneCopy`]): its memory, each plane's
-    /// layout in it and its size. A copy is kept where the GPU's own memory
+    /// `descriptor`'s planes ([`PlaneCopy`]), the second only with `alpha`:
+    /// its memory, each plane's layout in it and its size. A copy is kept where the GPU's own memory
     /// is not the guest RAM the planes lie in and the texture is rendered:
     /// passes that sample it then read at the GPU's memory speed, and its
     /// encodes compare with it. `None` elsewhere, and when no device memory
@@ -424,6 +491,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     fn device_planes(
         &mut self,
         descriptor: &TextureDescriptor,
+        alpha: bool,
     ) -> Result<Option<(BufferAllocation, [PlaneLayout; 2], u64)>> {
         let rendered =
             descriptor.usage.is_empty() || descriptor.usage.contains(TextureUsage::RENDER_TARGET);
@@ -433,6 +501,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let (layouts, size) = device_layout(
             self.capabilities.linear_texture_alignments(),
             [descriptor.width, descriptor.height],
+            alpha,
         );
         let info = BufferInfo {
             size,
@@ -539,7 +608,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     }
 
     /// Whether `id` is an IOSurface texture of extended-range planes.
-    pub(super) fn has_extended_planes(&self, id: TextureId) -> bool {
+    pub(in crate::metal::device) fn has_extended_planes(&self, id: TextureId) -> bool {
         self.resources.extended_planes.contains_key(&id.0)
     }
 
@@ -739,7 +808,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
 
     /// What a pass converts of its color attachment `id`, attached as
     /// `view` over `extent`, when its format is a two-plane extended-range
-    /// one: an IOSurface texture's planes, decoded into its working image
+    /// one or it is an opaque surface's: an IOSurface texture's planes, decoded into its working image
     /// where the pass begins if it `loads` and the image may not hold them
     /// ([`PlaneState`]), from `surface` as the guest reported it, and
     /// encoded where it ends if it `stores` ([`PlaneActions`]); another
@@ -762,7 +831,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         } = actions;
         let texture = self.resources.textures.get(id.0)?;
         let format = texture.descriptor.pixel_format;
-        if !extended(format) {
+        let state = self.resources.extended_planes.get(&id.0).copied();
+        if !extended(format) && state.is_none() {
             return Ok(None);
         }
         if texture.descriptor.sample_count > 1 {
@@ -772,7 +842,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         let encoding = format.describe().encoding().texel_kernel();
         let size = [texture.descriptor.width, texture.descriptor.height].map(|size| size as u32);
-        let Some(&kept) = self.resources.extended_planes.get(&id.0) else {
+        let Some(kept) = state else {
             return Ok(Some(ExtendedPlanes {
                 storage: self.attachment_storage(id, view)?,
                 encoding,
@@ -790,7 +860,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             u32::try_from(value).map_err(|_| Error::Invalid("a plane's rows exceed 4 GiB"))
         };
         let working = self.extended_working(id, view)?;
-        let planes = kept.planes;
+        let (color, alpha) = (kept.color, kept.alpha);
         // The state as this command buffer's earlier passes leave it; its
         // commit applies what this pass changes ([`PlaneChanges`]).
         let state = changes.state(id.0).unwrap_or(kept);
@@ -853,12 +923,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             encoding,
             extent,
             layers: 1,
-            color: address + planes[0].offset,
-            color_bytes_per_row: narrow(planes[0].bytes_per_row)?,
-            alpha: address + planes[1].offset,
-            alpha_bytes_per_row: narrow(planes[1].bytes_per_row)?,
+            color: address + color.offset,
+            color_bytes_per_row: narrow(color.bytes_per_row)?,
+            alpha: alpha.map_or(0, |alpha| address + alpha.offset),
+            alpha_bytes_per_row: alpha.map_or(Ok(0), |alpha| narrow(alpha.bytes_per_row))?,
             loads: loads && !current,
             stores,
+            resolved: false,
             // What it does not draw keeps the planes' codes, whether its
             // image held them or it decodes them.
             narrows: loads,
@@ -873,8 +944,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // as much as the writes it saves, and keeping it writes more,
             // so no mirror is kept and encodes write the planes.
             // A device copy holds what the planes do, whatever this texture
-            // last wrote: its encodes compare with it instead.
+            // last wrote: its encodes compare with it instead. An opaque
+            // surface's encoding compares with neither.
             mirror: match surface {
+                _ if alpha.is_none() => 0,
                 _ if kept.copy.is_some() => TexelArguments::MIRROR_COPY,
                 _ if self.capabilities.has_unified_memory => 0,
                 Some(_) if current || loads => TexelArguments::MIRROR_COMPARE,
@@ -882,8 +955,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 None => 0,
             },
             // A pass that loads keeps the planes where it does not draw:
-            // its fragments mark the tiles they reach.
-            stamp: if surface.is_some() && loads {
+            // its fragments mark the tiles they reach, those of a two-plane
+            // format's pipelines.
+            stamp: if surface.is_some() && loads && alpha.is_some() {
                 next_stamp()
             } else {
                 0
@@ -1639,6 +1713,320 @@ mod tests {
                 .is_some_and(|what| what.starts_with("device copies"))
         );
         device.destroy_texture(texture).unwrap();
+    }
+
+    /// A 1280 x 800 `w30r` surface's rows and a texture over them.
+    fn word_texture(
+        device: &mut crate::metal::device::fixture::TestDevice,
+        pixel_format: PixelFormat,
+        usage: TextureUsage,
+    ) -> Result<TextureId> {
+        let buffer = device.new_buffer(5120 * 800, options(StorageMode::Shared))?;
+        let descriptor = TextureDescriptor {
+            usage,
+            ..surface_texture(pixel_format)
+        };
+        device.new_extended_word_texture(buffer, &descriptor, PLANES[0])
+    }
+
+    /// The commands of the last submission's first segment that convert or
+    /// copy a surface's rows, and where its pass lies among them.
+    fn moves(device: &mut crate::metal::device::fixture::TestDevice) -> Vec<(&'static str, u32)> {
+        device.backend().submissions.last().unwrap()[0]
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::StoreTexels { count, .. } => Some(("decode", *count)),
+                Command::BeginRendering(_) => Some(("begin", 0)),
+                Command::EndRendering => Some(("end", 0)),
+                Command::LoadTexels { count, .. } => Some(("encode", *count)),
+                Command::CopyImageToBuffer { region, .. } => {
+                    Some(("rows", region.extent[0] * region.extent[1]))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// An opaque surface's texture is its codes' image under two sampled
+    /// descriptors, the second of which reads ones where a two-plane
+    /// texture's reads alpha: shaders decode it as they do those, through
+    /// the sRGB curve for the sRGB variant, and read alpha one.
+    #[test]
+    fn opaque_surface_textures_sample_their_codes_and_an_alpha_of_one() {
+        let mut device = device();
+        let in_use = |device: &crate::metal::device::fixture::TestDevice| {
+            [HeapArray::SampledImages, HeapArray::StorageImages]
+                .map(|array| device.descriptors.in_use(array))
+        };
+        let before = in_use(&device);
+        for (format, srgb) in [
+            (PixelFormat::Bgr10Xr, 0),
+            (PixelFormat::Bgr10XrSrgb, ResourceId::XR10_SRGB),
+        ] {
+            // As WindowServer samples another process's drawable.
+            let texture = word_texture(&mut device, format, TextureUsage::SHADER_READ).unwrap();
+            let id = device.texture_resource_id(texture).unwrap();
+            assert_eq!(
+                id.high() >> ResourceId::PLANES_SHIFT & 7,
+                Planes::Full as u32
+            );
+            assert_eq!(
+                id.high() & (ResourceId::XR10 | ResourceId::XR10_SRGB),
+                ResourceId::XR10 | srgb
+            );
+            let object = device.resources.textures.get(texture.0).unwrap();
+            let (image, views) = (object.image.unwrap(), object.views.clone());
+            assert!(device.resources.extended_planes[&texture.0].copy.is_none());
+            let made: Vec<_> = views
+                .iter()
+                .map(|view| {
+                    let made = &device.backend().image_views;
+                    let (_, of, info) = made.iter().find(|(made, ..)| made == view).unwrap();
+                    assert_eq!(*of, image);
+                    let words = resource::vulkan_format(PixelFormat::Rgb10A2Unorm).unwrap();
+                    assert_eq!(info.format, words);
+                    info.components
+                })
+                .collect();
+            assert_eq!(
+                made,
+                [[ComponentSwizzle::Identity; 4], [ComponentSwizzle::One; 4]]
+            );
+            let written: Vec<_> = device
+                .backend()
+                .descriptors
+                .iter()
+                .filter(|(index, _)| [id.low(), id.low() + 1].contains(index))
+                .map(|(_, descriptor)| *descriptor)
+                .collect();
+            assert_eq!(
+                written[written.len() - 2..],
+                [
+                    Descriptor::SampledImage(views[0]),
+                    Descriptor::SampledImage(views[1])
+                ]
+            );
+            let commands = device.new_command_buffer();
+            device.commit(commands).unwrap();
+            // Its one image is freed once, with its descriptors.
+            device.backend().destroyed.clear();
+            device.destroy_texture(texture).unwrap();
+            let (timeline, serial) = (device.timeline, device.submitted_serial());
+            device.backend().complete(timeline, serial);
+            device.poll().unwrap();
+            let freed = device
+                .backend()
+                .destroyed
+                .iter()
+                .filter(|object| **object == Object::Image(image))
+                .count();
+            assert_eq!(freed, 1);
+            assert_eq!(in_use(&device), before, "{format:?}");
+        }
+    }
+
+    /// A pass that loads an opaque surface decodes its codes before it, and
+    /// one that stores encodes them after, with the format's own encoding,
+    /// which reads alpha as one and writes one plane: through the device
+    /// copy where there is one, whatever the area, and in place over
+    /// unified memory. No mirror, dirty tile or alpha plane is involved.
+    #[test]
+    fn opaque_surface_passes_decode_and_encode_their_codes_alone() {
+        for unified in [false, true] {
+            let mut device = device();
+            device.capabilities.has_unified_memory = unified;
+            for format in [PixelFormat::Bgr10Xr, PixelFormat::Bgr10XrSrgb] {
+                let usage = TextureUsage::RENDER_TARGET;
+                let texture = word_texture(&mut device, format, usage).unwrap();
+                let texels = 1280 * 800;
+                let mut run = |load, seed| {
+                    let mut commands = device.new_command_buffer();
+                    let request = reported(texture, load, Some((7, seed)));
+                    device.begin_render(&mut commands, &request).unwrap();
+                    commands.end_encoding(&mut device.resolver()).unwrap();
+                    device.commit(commands).unwrap();
+                    moves(&mut device)
+                };
+                let clears: &[_] = if unified {
+                    &[("begin", 0), ("end", 0), ("encode", texels)]
+                } else {
+                    &[
+                        ("begin", 0),
+                        ("end", 0),
+                        ("encode", texels),
+                        ("rows", texels),
+                    ]
+                };
+                assert_eq!(run(LoadAction::Clear, 1), clears, "{format:?}");
+                // Its image holds what it encoded, until the CPU writes.
+                assert_eq!(run(LoadAction::Load, 1), [("begin", 0), ("end", 0)]);
+                assert_eq!(
+                    run(LoadAction::Load, 2),
+                    [("decode", texels), ("begin", 0), ("end", 0)]
+                );
+                let view = AttachmentView {
+                    texture: (),
+                    view_type: ImageViewType::D2,
+                    range: SubresourceRange {
+                        aspects: ImageAspects::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                };
+                let actions = PlaneActions {
+                    loads: true,
+                    stores: true,
+                    settled: true,
+                    surface: Some((7, 3)),
+                };
+                let mut changes = PlaneChanges::default();
+                let planes = device
+                    .extended_pass_planes(texture, view, [1280, 800], actions, &mut changes)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(planes.encoding, format.describe().encoding().texel_kernel());
+                assert_eq!((planes.alpha, planes.alpha_bytes_per_row), (0, 0));
+                assert_eq!((planes.mirror, planes.stamp), (0, 0));
+                assert_eq!(planes.color_bytes_per_row, 5120);
+                assert_eq!(planes.copy.is_some(), !unified);
+                assert_eq!(
+                    planes.copy_rows.map(|rows| rows.is_some()),
+                    [!unified, false]
+                );
+                device.destroy_texture(texture).unwrap();
+            }
+        }
+    }
+
+    /// A clear of an opaque surface clears to the codes it stores, alpha
+    /// one whatever the clear color's.
+    #[test]
+    fn opaque_surfaces_clear_to_their_codes_and_an_alpha_of_one() {
+        let mut device = device();
+        let usage = TextureUsage::RENDER_TARGET;
+        let texture = word_texture(&mut device, PixelFormat::Bgr10Xr, usage).unwrap();
+        let mut commands = device.new_command_buffer();
+        device
+            .begin_render(&mut commands, &pass(texture, LoadAction::Clear))
+            .unwrap();
+        commands.end_encoding(&mut device.resolver()).unwrap();
+        device.commit(commands).unwrap();
+        let clear = device.backend().submissions.last().unwrap()[0]
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                Command::BeginRendering(rendering) => rendering.color[0].map(|color| color.clear),
+                _ => None,
+            })
+            .unwrap();
+        // [2, 0.5, -1, 0.25] within [-384, 639] / 510.
+        assert_eq!(
+            clear,
+            crate::metal::pass::ClearValue::Float([639.0 / 510.0, 0.5, -384.0 / 510.0, 1.0])
+        );
+        device.destroy_texture(texture).unwrap();
+    }
+
+    /// A multisampled pass resolves into an opaque surface's working image,
+    /// all of which its end encodes; one that ends without resolving
+    /// encodes nothing.
+    #[test]
+    fn multisampled_passes_resolve_into_opaque_surfaces() {
+        let mut device = device();
+        let format = PixelFormat::Bgr10XrSrgb;
+        let surface = word_texture(&mut device, format, TextureUsage::RENDER_TARGET).unwrap();
+        let samples = device
+            .new_texture(&TextureDescriptor {
+                texture_type: TextureType::D2Multisample,
+                sample_count: 4,
+                options: options(StorageMode::Private),
+                usage: TextureUsage::RENDER_TARGET,
+                ..surface_texture(format)
+            })
+            .unwrap();
+        for (action, encodes) in [
+            (StoreAction::MultisampleResolve, true),
+            (StoreAction::Store, false),
+        ] {
+            let mut request = pass(samples, LoadAction::Clear);
+            let color = request.color_attachments[0].as_mut().unwrap();
+            color.resolve = Some((surface, 0, 0, 0));
+            color.store_action = action;
+            let mut commands = device.new_command_buffer();
+            device.begin_render(&mut commands, &request).unwrap();
+            commands.end_encoding(&mut device.resolver()).unwrap();
+            device.commit(commands).unwrap();
+            let texels = 1280 * 800;
+            let expected: &[_] = if encodes {
+                &[
+                    ("begin", 0),
+                    ("end", 0),
+                    ("encode", texels),
+                    ("rows", texels),
+                ]
+            } else {
+                &[("begin", 0), ("end", 0)]
+            };
+            assert_eq!(moves(&mut device), expected, "{action:?}");
+        }
+        for texture in [samples, surface] {
+            device.destroy_texture(texture).unwrap();
+        }
+    }
+
+    /// What an opaque surface's texture still refuses: blits, views, the
+    /// CPU's copies and swizzles, and the formats that are not words of
+    /// codes, `BGRA10_XR`'s 64-bit texels among them, whose buffer textures
+    /// stay refused as `BGR10_XR`'s over a plain buffer do.
+    #[test]
+    fn opaque_surface_textures_refuse_what_two_plane_ones_do() {
+        let mut device = device();
+        let usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+        let texture = word_texture(&mut device, PixelFormat::Bgr10Xr, usage).unwrap();
+        assert!(device.texture_image(texture).is_err());
+        let view = crate::metal::resource::TextureViewDescriptor {
+            pixel_format: PixelFormat::Bgr10XrSrgb,
+            texture_type: TextureType::D2,
+            levels: 0..1,
+            slices: 0..1,
+            swizzle: SwizzleChannels::IDENTITY,
+            min_lod: 0.0,
+        };
+        assert!(device.new_texture_view(texture, &view).is_err());
+        device.destroy_texture(texture).unwrap();
+        for format in [
+            PixelFormat::Bgra10Xr,
+            PixelFormat::Bgra10XrSrgb,
+            PixelFormat::Rgb10A8_2pXr10,
+            PixelFormat::Bgra8Unorm,
+        ] {
+            assert!(word_texture(&mut device, format, usage).is_err());
+        }
+        let buffer = device
+            .new_buffer(5120 * 1600, options(StorageMode::Shared))
+            .unwrap();
+        for format in [PixelFormat::Bgr10Xr, PixelFormat::Bgra10Xr] {
+            let descriptor = surface_texture(format);
+            assert!(
+                device
+                    .new_texture_from_buffer(buffer, &descriptor, 0, 10240)
+                    .is_err()
+            );
+        }
+        // Rows past the surface.
+        let descriptor = surface_texture(PixelFormat::Bgr10Xr);
+        let past = PlaneLayout {
+            offset: 5120 * 801,
+            bytes_per_row: 5120,
+        };
+        assert!(
+            device
+                .new_extended_word_texture(buffer, &descriptor, past)
+                .is_err()
+        );
     }
 
     /// Destroying a two-plane IOSurface texture frees its two sampled

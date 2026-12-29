@@ -12,7 +12,14 @@
 //! record per command the ladder ran for.
 use super::{SD_MAX_RETRIES, SD_RUNTIME_US};
 use crate::block::BlockError;
+#[cfg(not(test))]
+use alloc::boxed::Box;
+use alloc::string::String;
 use core::fmt;
+#[cfg(not(test))]
+use core::ptr;
+#[cfg(not(test))]
+use core::sync::atomic::AtomicPtr;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Whether `error` is a failure of the transport rather than an answer of
@@ -353,6 +360,74 @@ pub fn take_media_changes() -> (u32, Option<crate::block::Sense>) {
     (count, unpack(sense))
 }
 
+#[cfg(not(test))]
+static SENSE_RETRIES: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(test))]
+static SENSE_RETRIED: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SENSES: core::cell::Cell<(u32, u32)> = const { core::cell::Cell::new((0, 0)) };
+}
+
+/// A queued command its unit ended with `sense` runs again.
+pub(super) fn sense_retried(sense: crate::block::Sense) {
+    #[cfg(not(test))]
+    {
+        SENSE_RETRIES.fetch_add(1, Ordering::Relaxed);
+        SENSE_RETRIED.store(pack(Some(sense)), Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    TEST_SENSES.with(|senses| senses.set((senses.get().0 + 1, pack(Some(sense)))));
+}
+
+/// How many times a queued command ran again after its unit's sense since
+/// the last call, and the last such sense.
+pub fn take_sense_retries() -> (u32, Option<crate::block::Sense>) {
+    #[cfg(not(test))]
+    let (count, sense) = (
+        SENSE_RETRIES.swap(0, Ordering::Relaxed),
+        SENSE_RETRIED.load(Ordering::Relaxed),
+    );
+    #[cfg(test)]
+    let (count, sense) = TEST_SENSES.with(|senses| senses.replace((0, 0)));
+    (count, unpack(sense))
+}
+
+/// The last port reset that failed for a published disk, until
+/// [`take_reset_failure`]: the step that failed, the port's status and why.
+#[cfg(not(test))]
+static RESET_FAILURE: AtomicPtr<String> = AtomicPtr::new(ptr::null_mut());
+#[cfg(test)]
+std::thread_local! {
+    static TEST_RESET_FAILURE: core::cell::RefCell<Option<String>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+#[cfg(not(test))]
+fn swap_reset_failure(failure: Option<String>) -> Option<String> {
+    let failure = failure.map_or(ptr::null_mut(), |text| Box::into_raw(Box::new(text)));
+    let last = RESET_FAILURE.swap(failure, Ordering::AcqRel);
+    // SAFETY: a non-null pointer here came from `Box::into_raw` above, and
+    // the swap gives it to this caller alone.
+    (!last.is_null()).then(|| *unsafe { Box::from_raw(last) })
+}
+#[cfg(test)]
+fn swap_reset_failure(failure: Option<String>) -> Option<String> {
+    TEST_RESET_FAILURE.with(|last| last.replace(failure))
+}
+
+/// The port reset of a published disk's device failed, as `failure` says:
+/// the disk fails from then on, and a [`Recovery`] holds only the cause.
+pub(super) fn reset_failed(failure: String) {
+    swap_reset_failure(Some(failure));
+}
+
+/// The last port reset that failed for a published disk since the last
+/// call.
+pub fn take_reset_failure() -> Option<String> {
+    swap_reset_failure(None)
+}
+
 /// A command's runs on its way down the ladder.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Ladder {
@@ -370,6 +445,10 @@ impl Ladder {
             first: None,
             step: Step::Again,
         }
+    }
+    /// Whether at `now` the command has run past sd's runtime limit.
+    pub(super) fn expired(&self, now: u64) -> bool {
+        now.wrapping_sub(self.started) > SD_RUNTIME_US
     }
     /// Whether the command, which ended with `error` at `now` after the
     /// ladder ran `step` for it, runs again: a transport error, or any
@@ -391,7 +470,7 @@ impl Ladder {
             End::Lost
         } else if self.retries >= SD_MAX_RETRIES {
             End::Retries
-        } else if now.wrapping_sub(self.started) > SD_RUNTIME_US {
+        } else if self.expired(now) {
             End::Runtime
         } else {
             self.retries += 1;

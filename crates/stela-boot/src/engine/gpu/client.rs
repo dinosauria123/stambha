@@ -310,6 +310,8 @@ enum Operation {
     BacklightInfo(*mut BacklightInfo),
     /// Set the first Linux `BACKLIGHT_RAW` device to a raw brightness level.
     BacklightSet(u32),
+    /// Power the first Linux `BACKLIGHT_RAW` device on or off.
+    BacklightPower(bool),
     /// The first Linux `BACKLIGHT_RAW` device's name, owner and level as its
     /// properties hold them.
     BacklightProps(*mut stela_drivers::gpu::drm::BacklightProps),
@@ -704,6 +706,10 @@ unsafe fn perform(gpu: &Installed, operation: Operation) -> i64 {
                 Ok(()) => 0,
                 Err(errno) => i64::from(errno),
             },
+            Operation::BacklightPower(on) => match stela_drivers::gpu::drm::backlight_power(on) {
+                Ok(()) => 0,
+                Err(errno) => i64::from(errno),
+            },
             Operation::BacklightProps(out) => match stela_drivers::gpu::drm::backlight_props() {
                 Ok(props) => {
                     out.write(props);
@@ -741,6 +747,12 @@ pub(super) fn backlight_set(level: u32) -> Result<(), i64> {
     if rc == 0 { Ok(()) } else { Err(rc) }
 }
 
+/// Powers the first registered Linux `BACKLIGHT_RAW` device on or off.
+pub(super) fn backlight_power(on: bool) -> Result<(), i64> {
+    let rc = submit(Operation::BacklightPower(on));
+    if rc == 0 { Ok(()) } else { Err(rc) }
+}
+
 /// Maps `size` bytes of `fd` at `offset` in the window, for the address or a
 /// negative errno. As Linux's `mmap`, the length need not be whole pages: the
 /// mapping covers the pages it reaches. libdrm maps a buffer object by the
@@ -754,6 +766,10 @@ unsafe fn map_pages(gpu: &Installed, fd: c_int, offset: u64, size: usize) -> i64
         .checked_next_multiple_of(PAGE as usize)
         .filter(|size| *size != 0)
     else {
+        crate::output::arguments(format_args!(
+            "GPU map EINVAL from size fd={fd} off={offset:#x} size={size:#x} page={}\n",
+            PAGE
+        ));
         return EINVAL;
     };
     let pages = size / PAGE as usize;
@@ -776,6 +792,9 @@ unsafe fn map_pages(gpu: &Installed, fd: c_int, offset: u64, size: usize) -> i64
             address as i64
         }
         Err(error) => {
+            crate::output::arguments(format_args!(
+                "GPU map client error fd={fd} off={offset:#x} size={size:#x} at={address:#x} err={error}\n"
+            ));
             gpu.window.release(address, pages);
             error.into()
         }
@@ -1126,6 +1145,7 @@ fn request_code(operation: &Operation) -> u32 {
         Operation::Seek(..) => HostCall::Seek,
         Operation::BacklightInfo(_) | Operation::BacklightProps(_) => HostCall::BacklightInfo,
         Operation::BacklightSet(_) => HostCall::BacklightSet,
+        Operation::BacklightPower(_) => HostCall::BacklightPower,
     };
     call.code()
 }
@@ -1383,9 +1403,30 @@ fn perform_posted(gpu: &Installed, operation: Operation, code: u32) -> i64 {
     result
 }
 
-/// Calls withdrawn so far, for the report of the first and of each power of
-/// two after it.
+/// Calls withdrawn so far, for the report of the first
+/// [`WITHDRAWN_SHOWN`] and of each power of two after them.
 static WITHDRAWN: AtomicU64 = AtomicU64::new(0);
+/// Calls that waited on past [`posted_call::withdraw_ms`]
+/// ([`outwaits_hold`]), reported as [`WITHDRAWN`] is.
+static OUTWAITED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a posted call no task took by [`posted_call::withdraw_ms`]
+/// waits on to [`posted_call::HELD_CALL_MS`]: not a fence wait, which ends
+/// at its bound as a timeout; not one whose guest call is made again if it
+/// fails, which gives its processor back sooner that way; and only from a
+/// PE that stays reachable for the guest meanwhile, in a guest's GPU call
+/// or host work it serves. A withdrawn call failed with `ETIMEDOUT`, and
+/// any call type lost the device or stopped the boot: a fence query
+/// (anto003974's UHD 630), a `TIMESTAMP` read, a buffer's close.
+fn outwaits_hold(code: u32) -> bool {
+    posted_call::wait_timeout_offset(code).is_none()
+        && !super::gate::may_defer_for_wait()
+        && (super::gate::serving_guest_call() || crate::engine::run::serving_host())
+}
+/// How many withdrawn calls are each reported: the third of a boot was the
+/// submission whose refusal lost the device, and no line named it (stambha
+/// issue #147).
+const WITHDRAWN_SHOWN: u64 = 32;
 
 /// Posts `request` and waits for its result, within the bounds of
 /// [`posted_call`]: None when it was withdrawn, no task having taken it by
@@ -1404,13 +1445,37 @@ fn posted_wait(gpu: &Installed, request: &Request, code: u32) -> Option<i64> {
     let done = || request.done.load(Ordering::Acquire) != 0;
     let withdraw_at = posted.saturating_add(posted_call::withdraw_ms(code) * millis);
     wait(gpu, request, withdraw_at);
+    // A call that cannot be made again, from a PE that stays reachable,
+    // waits on through a hold of the boot processor by firmware rather
+    // than fail for it.
+    if !done() && outwaits_hold(code) {
+        let held_at = posted.saturating_add(posted_call::HELD_CALL_MS * millis);
+        spin(gpu, request, held_at);
+        let count = OUTWAITED.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= WITHDRAWN_SHOWN || count.is_power_of_two() {
+            output::arguments(format_args!(
+                "GPU call {code:#x} on PE {} found no task in {} ms and waited on, as its guest \
+                 call cannot be made again: {} after {} ms ({count} waited on)\n",
+                host::processor(),
+                posted_call::withdraw_ms(code),
+                if done() {
+                    "taken and done"
+                } else if request.claim.taken() {
+                    "taken, still running"
+                } else {
+                    "still untaken, withdrawn"
+                },
+                ms(),
+            ));
+        }
+    }
     if !done() {
         if request.withdrawable() && request.claim.withdraw() {
             // The call never ran: a guest call that can be made again is,
             // rather than failing for a wait.
             let again = super::gate::defer_for_wait();
             let count = WITHDRAWN.fetch_add(1, Ordering::Relaxed) + 1;
-            if count.is_power_of_two() {
+            if count <= WITHDRAWN_SHOWN || count.is_power_of_two() {
                 output::arguments(format_args!(
                     "GPU call {code:#x} withdrawn after {} ms on PE {}: no task took it; \
                      answered {}, {} ({count} withdrawn)\n",
@@ -2098,14 +2163,203 @@ fn text(pointer: *const c_char) -> &'static str {
 pub(in crate::engine) static LIBC_HEAP: stela_boot_core::heap::tally::Tally =
     stela_boot_core::heap::tally::Tally::new();
 
+/// Recent C-heap blocks, published without a lock for a fault report. The
+/// addresses are the physmap pointers the C library sees; a fault that names
+/// one with its physmap base stripped is reported too, so a physical address
+/// used as a pointer is told apart from a bad allocation.
+const REPORT_SLOTS: usize = 4096;
+static REPORT_BASE: [AtomicU64; REPORT_SLOTS] = [const { AtomicU64::new(0) }; REPORT_SLOTS];
+static REPORT_SIZE: [AtomicUsize; REPORT_SLOTS] = [const { AtomicUsize::new(0) }; REPORT_SLOTS];
+/// Odd while a slot's record is being replaced: a reader that finds it odd,
+/// or changing across its read, answers unknown rather than pair a new size
+/// with the old base (or the reverse).
+static REPORT_STAMP: [AtomicU64; REPORT_SLOTS] = [const { AtomicU64::new(0) }; REPORT_SLOTS];
+/// Serializes the writers that replace one slot's record: an allocation's
+/// slot may wrap onto one a free is scanning. Readers never take it.
+static REPORT_BUSY: [AtomicBool; REPORT_SLOTS] = [const { AtomicBool::new(false) }; REPORT_SLOTS];
+static REPORT_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Replaces `slot`'s record under its stamp: one writer at a time, and the
+/// odd stamp tells a lock-free reader to retry or answer unknown instead of
+/// pairing fields from two records.
+fn publish(slot: usize, replace: impl FnOnce()) {
+    while REPORT_BUSY[slot]
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    REPORT_STAMP[slot].fetch_add(1, Ordering::Relaxed);
+    replace();
+    REPORT_STAMP[slot].fetch_add(1, Ordering::Release);
+    REPORT_BUSY[slot].store(false, Ordering::Release);
+}
+
+/// Slot `slot`'s record when it was stable across the read, `None` while a
+/// writer replaces it.
+fn reported(slot: usize) -> Option<(u64, usize)> {
+    for _ in 0..4 {
+        let stamp = REPORT_STAMP[slot].load(Ordering::Acquire);
+        if stamp & 1 != 0 {
+            continue;
+        }
+        let base = REPORT_BASE[slot].load(Ordering::Relaxed);
+        let size = REPORT_SIZE[slot].load(Ordering::Relaxed);
+        if REPORT_STAMP[slot].load(Ordering::Acquire) == stamp {
+            return Some((base, size));
+        }
+    }
+    None
+}
+
+fn report_alloc(pointer: u64, size: usize) {
+    let slot = REPORT_NEXT.fetch_add(1, Ordering::Relaxed) % REPORT_SLOTS;
+    publish(slot, || {
+        REPORT_SIZE[slot].store(size, Ordering::Relaxed);
+        REPORT_BASE[slot].store(pointer, Ordering::Relaxed);
+    });
+}
+
+fn forget_alloc(pointer: u64) -> Option<usize> {
+    for slot in 0..REPORT_SLOTS {
+        if REPORT_BASE[slot].load(Ordering::Relaxed) != pointer {
+            continue;
+        }
+        let mut cleared = None;
+        publish(slot, || {
+            // The slot may have wrapped onto another allocation while this
+            // free looked: clear only the record this free still owns.
+            if REPORT_BASE[slot].load(Ordering::Relaxed) == pointer {
+                cleared = Some(REPORT_SIZE[slot].load(Ordering::Relaxed));
+                REPORT_SIZE[slot].store(0, Ordering::Relaxed);
+                REPORT_BASE[slot].store(0, Ordering::Relaxed);
+            }
+        });
+        if cleared.is_some() {
+            return cleared;
+        }
+    }
+    None
+}
+
+/// The physmap 4 GiB slice the faulting `EngineBuilder` lived in (image
+/// offset `0xffff8010114fe4a8`). Only these blocks are watched, so the log
+/// stays short; an ABI mismatch or a double free shows up as an overlapping
+/// allocation or a free of a block that is not live.
+fn watched(pointer: u64) -> bool {
+    pointer >> 32 == 0xffff_8010
+}
+
+fn caller_offset() -> u64 {
+    let mut words = [0u64; 4];
+    let count = super::super::large_blocks::stack_code_offsets(16, &mut words);
+    words[count.saturating_sub(1)]
+}
+
+fn overlap(pointer: u64, size: usize) -> Option<(u64, usize)> {
+    let end = pointer.saturating_add(size as u64);
+    (0..REPORT_SLOTS).find_map(|slot| {
+        let (base, bytes) = reported(slot)?;
+        if base == 0 {
+            return None;
+        }
+        if bytes != 0 && base < end && pointer < base.saturating_add(bytes as u64) {
+            Some((base, bytes))
+        } else {
+            None
+        }
+    })
+}
+
+/// The C-heap block holding `address`, and whether the address was the block's
+/// virtual pointer or its physmap base stripped off. Lock-free for the fault
+/// path.
+pub(crate) fn fault_allocation(address: u64) -> Option<(u64, usize, &'static str)> {
+    let physmap = crate::layout::physical(0);
+    (0..REPORT_SLOTS).find_map(|slot| {
+        let (base, size) = reported(slot)?;
+        if base == 0 || size == 0 {
+            return None;
+        }
+        let bytes = size as u64;
+        if (base..base.saturating_add(bytes)).contains(&address) {
+            return Some((base, size, "virtual"));
+        }
+        let physical = base.wrapping_sub(physmap);
+        if (physical..physical.saturating_add(bytes)).contains(&address) {
+            return Some((base, size, "physical/stripped"));
+        }
+        None
+    })
+}
+
+/// The compiles that waited for memory ([`starved`]), for the boot log.
+static STARVED: AtomicU64 = AtomicU64::new(0);
+
+/// `ask` for `bytes` of the heap, and in a compile's slice ask again while
+/// it finds none, giving the processor back between: other compiles end and
+/// the engine gives memory back meanwhile
+/// (`deferred::memory_wait_millis`). LLVM stops the PC on a null pointer
+/// and Mesa faults on it, so waiting costs nothing it had. Outside a job,
+/// or where the slice cannot end, the first answer stands.
+fn starved(bytes: usize, mut ask: impl FnMut() -> *mut u8) -> *mut u8 {
+    let pointer = ask();
+    if !pointer.is_null() || !super::slice::can_end() {
+        return pointer;
+    }
+    let millis = installed().map_or(0, |gpu| gpu.tsc_hz / 1000);
+    let began = host::rdtsc();
+    let said = STARVED.fetch_add(1, Ordering::Relaxed) + 1;
+    let total = crate::ALLOCATOR.total();
+    loop {
+        let waited = host::rdtsc().saturating_sub(began) / millis.max(1);
+        let others = super::slice::others_wait();
+        let pointer = ask();
+        let over =
+            waited >= stela_drivers::gpu::metal::deferred::memory_wait_millis(bytes, total, others);
+        if pointer.is_null() && !over && super::slice::wait_point() {
+            continue;
+        }
+        if said.is_power_of_two() {
+            super::slice::without_yields(|| {
+                output::arguments(format_args!(
+                    "GPU COMPILE {} for {bytes} bytes after {waited} ms: the heap had none \
+                     (compiles that waited: {said}, room={}M of {}M)\n",
+                    match pointer.is_null() {
+                        true => "found no memory",
+                        false => "was given memory",
+                    },
+                    crate::ALLOCATOR.room() >> 20,
+                    total >> 20,
+                ));
+            });
+        }
+        return pointer;
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn stela_libc_allocate(size: usize, alignment: usize) -> *mut u8 {
     match Layout::from_size_align(size, alignment) {
         Ok(layout) => {
             // SAFETY: the C library never asks for zero bytes: a block has a header.
-            let pointer = unsafe { alloc(layout) };
+            let pointer = starved(size, || unsafe { alloc(layout) });
             if !pointer.is_null() {
                 LIBC_HEAP.allocated(size);
+                let address = pointer as u64;
+                if watched(address) {
+                    if let Some((other, bytes)) = overlap(address, size) {
+                        output::arguments(format_args!(
+                            "!! LIBC WATCH OVERLAP va={address:#x} +{size} with {other:#x} +{bytes} site=image+{:#x}\n",
+                            caller_offset()
+                        ));
+                    }
+                    output::arguments(format_args!(
+                        "LIBC WATCH ALLOC va={address:#x} +{size} align={alignment} site=image+{:#x}\n",
+                        caller_offset()
+                    ));
+                }
+                report_alloc(address, size);
             }
             pointer
         }
@@ -2116,8 +2370,62 @@ unsafe extern "C" fn stela_libc_allocate(size: usize, alignment: usize) -> *mut 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn stela_libc_release(pointer: *mut u8, size: usize, alignment: usize) {
     LIBC_HEAP.released(size);
+    let address = pointer as u64;
+    let was = forget_alloc(address);
+    if watched(address) {
+        match was {
+            None => output::arguments(format_args!(
+                "!! LIBC WATCH {} va={address:#x} +{size} site=image+{:#x}\n",
+                if REPORT_NEXT.load(Ordering::Relaxed) > REPORT_SLOTS {
+                    // The 4096-entry ring wrapped: a live record may have
+                    // been evicted, which is not a confirmed non-live free.
+                    "FREE-RECORD-UNAVAILABLE"
+                } else {
+                    "FREE-NOT-LIVE"
+                },
+                caller_offset()
+            )),
+            Some(original) if original != size => output::arguments(format_args!(
+                "!! LIBC WATCH FREE-SIZE va={address:#x} got={size} was={original} site=image+{:#x}\n",
+                caller_offset()
+            )),
+            Some(_) => output::arguments(format_args!(
+                "LIBC WATCH FREE va={address:#x} +{size} site=image+{:#x}\n",
+                caller_offset()
+            )),
+        }
+    }
     // SAFETY: the C library gives back what it got with this size and alignment.
     unsafe { dealloc(pointer, Layout::from_size_align_unchecked(size, alignment)) };
+}
+
+/// Grows in place where the heap has room after the block
+/// (`Heap::realloc`), so a large one needs no second block to be copied to.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn stela_libc_reallocate(
+    pointer: *mut u8,
+    old: usize,
+    size: usize,
+    alignment: usize,
+) -> *mut u8 {
+    if Layout::from_size_align(size, alignment).is_err() {
+        return ptr::null_mut();
+    }
+    // SAFETY: the C library gives back what it got with this size and
+    // alignment, and the new size, checked above, is never zero: a block has
+    // a header. One that did not grow is the caller's still, as it was.
+    let grown = starved(size, || unsafe {
+        alloc::alloc::realloc(
+            pointer,
+            Layout::from_size_align_unchecked(old, alignment),
+            size,
+        )
+    });
+    if !grown.is_null() {
+        LIBC_HEAP.allocated(size);
+        LIBC_HEAP.released(old);
+    }
+    grown
 }
 
 #[unsafe(no_mangle)]
@@ -2125,13 +2433,26 @@ unsafe extern "C" fn stela_libc_log(pointer: *const u8, size: usize) {
     // SAFETY: the C library's live text.
     let bytes = unsafe { slice::from_raw_parts(pointer, size) };
     if let Ok(line) = str::from_utf8(bytes) {
-        super::slice::without_yields(|| output::arguments(format_args!("{line}")));
+        super::slice::without_yields(|| {
+            output::arguments(format_args!("{line}"));
+            // A long driver call gives no step boundary to flush at, and
+            // this call may hold the host drivers' lock, where a
+            // synchronous flush cannot store: keep the line buffered and
+            // make the logs due at the next safe flush instead.
+            output::store_soon();
+        });
     }
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn stela_libc_fatal(message: *const c_char) -> ! {
-    output::fatal(text(message))
+    // LLVM's stop and a Mesa assertion may follow from an allocation that
+    // failed: how much was asked, and what the heap had.
+    output::fatal(format_args!(
+        "{}{}",
+        text(message),
+        output::allocation_failure()
+    ))
 }
 
 /// The system's RAM, as Linux would tell a process (`_SC_PHYS_PAGES`,
@@ -2175,6 +2496,119 @@ pub(in crate::engine) fn keep_intel_ccs(on: bool) {
 #[unsafe(no_mangle)]
 extern "C" fn stela_libc_intel_ccs() -> c_int {
     c_int::from(INTEL_CCS.load(Ordering::Relaxed))
+}
+
+/// Whether the hasvk/ELK bring-up diagnostics are logged (`--stela-trace`);
+/// off by default, as `compat/libc/libc.c`'s STELA_TRACE says. The boot
+/// target has no environment, so Mesa's `getenv("STELA_TRACE")` is answered
+/// from this flag instead.
+static STELA_TRACE: AtomicBool = AtomicBool::new(false);
+
+/// Turns the hasvk/ELK bring-up diagnostics on for the Vulkan devices
+/// opened after it. Only a build with Intel's driver (feature `intel`)
+/// sets it.
+#[cfg(feature = "intel")]
+pub(in crate::engine) fn keep_stela_trace(on: bool) {
+    STELA_TRACE.store(on, Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn stela_libc_stela_trace() -> c_int {
+    c_int::from(STELA_TRACE.load(Ordering::Relaxed))
+}
+
+/// Whether `fixed_frag_lph_cpf` gets opaque green written at the end of every
+/// block (`--stela-color-override`): tells a fragment that never runs or
+/// never reaches its render target from a correct shader.
+static STELA_COLOR_OVERRIDE: AtomicBool = AtomicBool::new(false);
+/// Whether `fixed_frag_lph_cpf` loses its discards (`--stela-strip-discards`):
+/// tells a kill-mask/discard path that blacks the screen from a missing write.
+static STELA_STRIP_DISCARDS: AtomicBool = AtomicBool::new(false);
+static STELA_VARYING_PROBE: AtomicBool = AtomicBool::new(false);
+static STELA_TEXTURE_PROBE: AtomicBool = AtomicBool::new(false);
+static STELA_ARGUMENT_PROBE: AtomicBool = AtomicBool::new(false);
+static STELA_VERTEX_PROBE: AtomicBool = AtomicBool::new(false);
+static STELA_VERTEX_COLOR_PROBE: AtomicBool = AtomicBool::new(false);
+static STELA_VF_POS_PROBE: AtomicBool = AtomicBool::new(false);
+static STELA_VF_RAW_PROBE: AtomicBool = AtomicBool::new(false);
+/// Whether glass_background_sdf_cr_lph is replaced by a plain gradient
+/// (--stela-glass-fallback): boot 74 hung in the command buffer that
+/// first ran it, so this tells that shader/bind from every other 134x84 draw.
+static STELA_GLASS_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "intel")]
+pub(in crate::engine) fn keep_stela_fixed_fragment_probes(
+    color_override: bool,
+    strip_discards: bool,
+    varying_probe: bool,
+    texture_probe: bool,
+    argument_probe: bool,
+    vertex_probe: bool,
+    vertex_color_probe: bool,
+    vf_pos_probe: bool,
+    vf_raw_probe: bool,
+    glass_fallback: bool,
+) {
+    STELA_COLOR_OVERRIDE.store(color_override, Ordering::Relaxed);
+    STELA_STRIP_DISCARDS.store(strip_discards, Ordering::Relaxed);
+    STELA_VARYING_PROBE.store(varying_probe, Ordering::Relaxed);
+    STELA_TEXTURE_PROBE.store(texture_probe, Ordering::Relaxed);
+    STELA_ARGUMENT_PROBE.store(argument_probe, Ordering::Relaxed);
+    STELA_VERTEX_PROBE.store(vertex_probe, Ordering::Relaxed);
+    STELA_VERTEX_COLOR_PROBE.store(vertex_color_probe, Ordering::Relaxed);
+    STELA_VF_POS_PROBE.store(vf_pos_probe, Ordering::Relaxed);
+    STELA_VF_RAW_PROBE.store(vf_raw_probe, Ordering::Relaxed);
+    STELA_GLASS_FALLBACK.store(glass_fallback, Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn stela_libc_stela_color_override() -> c_int {
+    c_int::from(STELA_COLOR_OVERRIDE.load(Ordering::Relaxed))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn stela_libc_stela_strip_discards() -> c_int {
+    c_int::from(STELA_STRIP_DISCARDS.load(Ordering::Relaxed))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn stela_libc_stela_varying_probe() -> c_int {
+    c_int::from(STELA_VARYING_PROBE.load(Ordering::Relaxed))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn stela_libc_stela_texture_probe() -> c_int {
+    c_int::from(STELA_TEXTURE_PROBE.load(Ordering::Relaxed))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn stela_libc_stela_argument_probe() -> c_int {
+    c_int::from(STELA_ARGUMENT_PROBE.load(Ordering::Relaxed))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn stela_libc_stela_vertex_probe() -> c_int {
+    c_int::from(STELA_VERTEX_PROBE.load(Ordering::Relaxed))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn stela_libc_stela_vertex_color_probe() -> c_int {
+    c_int::from(STELA_VERTEX_COLOR_PROBE.load(Ordering::Relaxed))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn stela_libc_stela_vf_pos_probe() -> c_int {
+    c_int::from(STELA_VF_POS_PROBE.load(Ordering::Relaxed))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn stela_libc_stela_vf_raw_probe() -> c_int {
+    c_int::from(STELA_VF_RAW_PROBE.load(Ordering::Relaxed))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn stela_libc_stela_glass_fallback() -> c_int {
+    c_int::from(STELA_GLASS_FALLBACK.load(Ordering::Relaxed))
 }
 
 #[unsafe(no_mangle)]

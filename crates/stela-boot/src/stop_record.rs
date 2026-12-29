@@ -151,6 +151,48 @@ pub(crate) fn running() -> Option<Running> {
     Running::decode(&value)
 }
 
+/// The lines in this USB's log of the last boot on this PC that got past the
+/// menu (`running_record::last_run`), which [`tell_unfinished`] keeps in the
+/// loader and [`adopt_previous_boot`] in the engine, whose statics start
+/// empty.
+static PREVIOUS_BOOT: output::Global<Option<String>> =
+    output::Global(core::cell::RefCell::new(None));
+
+/// What `decide` finds in the lines of the last boot on this PC that got
+/// past the menu (`None` without them): a fallback a step takes after a failure that
+/// boot shows, such as an Intel GPU's hung i915 probe
+/// (`intel_driver::hung_i915_probe`) or an NVMe disk that fell off PCIe
+/// (`nvme_power::fell_off`).
+pub(crate) fn from_previous_boot<T>(decide: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    let kept = PREVIOUS_BOOT.0.try_borrow().ok()?;
+    decide(kept.as_deref()?)
+}
+
+/// Copy the previous boot's lines into `into`, the newest where they do not
+/// all fit, for the engine (`Handoff::previous_boot`): the bytes used, 0
+/// without them.
+pub(crate) fn previous_boot_into(into: &mut [u8]) -> usize {
+    let Ok(kept) = PREVIOUS_BOOT.0.try_borrow() else {
+        return 0;
+    };
+    let Some(text) = kept.as_deref() else {
+        return 0;
+    };
+    let newest = running_record::newest_that_fits(text, into.len());
+    into[..newest.len()].copy_from_slice(newest.as_bytes());
+    newest.len()
+}
+
+/// Take the lines the loader handed over, in the engine, once its heap is
+/// there.
+pub(crate) fn adopt_previous_boot(lines: &[u8]) {
+    if !lines.is_empty()
+        && let Ok(mut kept) = PREVIOUS_BOOT.0.try_borrow_mut()
+    {
+        *kept = Some(String::from_utf8_lossy(lines).into_owned());
+    }
+}
+
 /// Keep `running` and the log's `newest` lines, read before this boot's
 /// marker joined them, for [`tell_unfinished`].
 pub(crate) fn keep_last_run(running: Running, newest: Vec<u8>) {
@@ -184,6 +226,14 @@ pub(crate) fn tell_unfinished(log: [u8; 16], carried: Option<u64>) {
     );
     SERVICE.store(service as u8, Ordering::Relaxed);
     FLAGS.store(flags, Ordering::Relaxed);
+    // The lines of the last boot that got past the menu, for the fallbacks
+    // a later step decides from them ([`from_previous_boot`]).
+    let text = String::from_utf8_lossy(&newest);
+    if let Some(previous) = running_record::last_run(&running, boot(), &log, &text)
+        && let Ok(mut kept) = PREVIOUS_BOOT.0.try_borrow_mut()
+    {
+        *kept = Some(String::from(previous));
+    }
     let Some(found) = running_record::unfinished(&running, boot(), &log, carried, &newest) else {
         return;
     };
@@ -240,8 +290,8 @@ pub(crate) fn mark_running(log: Option<[u8; 16]>) {
              says so if this boot ends without a stop\n"
         )),
         Some(why) => output::arguments(format_args!(
-            "BOOT RUNNING RECORD not written: {why}; if this boot ends without a stop, the \
-             next start does not say so\n"
+            "{}: {why}; if this boot ends without a stop, the next start does not say so\n",
+            running_record::NOT_WRITTEN
         )),
     }
 }

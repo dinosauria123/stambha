@@ -259,6 +259,28 @@ pub const fn busy_pause_millis(ran: bool) -> u64 {
     if ran { 10 } else { 1 }
 }
 
+/// How long a job whose compiler (LLVM, Mesa) found no memory for `bytes`
+/// of a heap of `total` waits and asks again before the allocation fails, in
+/// milliseconds: with `others` between their slices, long enough for a long
+/// compile set aside to end and give its memory back (45 s of slices was
+/// the longest measured); alone, for the engine to give back code records.
+/// Not at all for what no wait would find: more than half the heap.
+///
+/// LLVM has no way to fail an allocation, so the PC stopped, and Mesa reads
+/// through the null pointer. An i5-9400F with 8 GB and an Arc B580 stopped
+/// so 200 to 343 s into macOS on 0.6.7's betas while Mesa held 700 to 1100
+/// MiB of other compiles; once with 229 MiB of the heap not carved, in
+/// holes smaller than what was asked.
+pub const fn memory_wait_millis(bytes: usize, total: usize, others: bool) -> u64 {
+    if bytes > total / 2 {
+        0
+    } else if others {
+        60_000
+    } else {
+        2_000
+    }
+}
+
 /// The longest a job waits for a processor when every guest CPU is busy and
 /// none runs another job, in milliseconds.
 pub const fn busy_wait_millis() -> u64 {
@@ -401,8 +423,20 @@ pub const fn runs_again(tried: Option<u64>, now: u64, after: u64) -> bool {
 mod tests {
     use super::{
         ASIDE_EVERY, BACKGROUND_AFTER_MILLIS, Lanes, Owner, Pick, Taker, URGENT_WAIT_MILLIS,
-        Waited, busy_pause_after_slice, busy_pause_millis, busy_wait_millis, pick, sets_aside,
+        Waited, busy_pause_after_slice, busy_pause_millis, busy_wait_millis, memory_wait_millis,
+        pick, sets_aside,
     };
+
+    /// A compile that finds no memory outlasts the longest one set aside,
+    /// 45 s, whose memory it waits for; alone it does not wait long, and for
+    /// what the heap could never give not at all.
+    #[test]
+    fn a_starved_compile_waits_for_the_others_memory() {
+        let total = 3030 << 20;
+        assert!(memory_wait_millis(84 << 20, total, true) > 45_000);
+        assert!(memory_wait_millis(84 << 20, total, false) <= 2_000);
+        assert_eq!(memory_wait_millis(total / 2 + 1, total, true), 0);
+    }
 
     /// Runs calls that each wait `wait` ms for a job, polled every 4 ms,
     /// `run` ms apart: when each was answered, and whether it went on

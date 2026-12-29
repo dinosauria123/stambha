@@ -187,6 +187,34 @@ impl ProcessMemoryFeatures {
         )
     }
 
+    /// [`Self::from_snapshot`] for a system-mode machine, which may be one
+    /// without FEAT_LSE2: the identification leaves it out on a host with no
+    /// guarantee for aligned 16-byte accesses, as an Intel CPU without AVX
+    /// (`Basis::Atomic16`). An aligned X-register pair is one MOVDQA there
+    /// too, and alignment keeps FEAT_LSE2's rules (`machine::mmu::alignment`),
+    /// so only the guest's ID register differs.
+    pub(crate) fn of_machine(identification: &Snapshot) -> Result<Self, ProcessMemoryError> {
+        let read = |register| {
+            identification
+                .read(register)
+                .map_err(ProcessMemoryError::Identification)
+        };
+        let mmfr2 = read(Register::IdAa64Mmfr2El1)?;
+        let without_lse2 = (mmfr2 >> MMFR2_AT_SHIFT) & ID_FIELD_MASK == FEATURE_ABSENT;
+        Self::from_id_registers(
+            read(Register::IdAa64Mmfr0El1)?,
+            match without_lse2 {
+                true => mmfr2 | MMFR2_AT_LSE2 << MMFR2_AT_SHIFT,
+                false => mmfr2,
+            },
+            read(Register::IdAa64Isar3El1)?,
+            read(Register::IdAa64Pfr1El1)?,
+            identification
+                .base_spe_absence()
+                .map_err(ProcessMemoryError::Identification)?,
+        )
+    }
+
     pub fn from_id_registers(
         id_aa64mmfr0_el1: u64,
         id_aa64mmfr2_el1: u64,

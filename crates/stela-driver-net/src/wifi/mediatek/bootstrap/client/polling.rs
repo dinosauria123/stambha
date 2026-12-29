@@ -522,6 +522,11 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
                 && Some(status.receipt) == s.mlme_receipt
             {
                 s.mlme_receipt = None;
+                if status.acked {
+                    s.mlme_acked = s.mlme_acked.saturating_add(1);
+                } else {
+                    s.mlme_lost = s.mlme_lost.saturating_add(1);
+                }
                 s.station
                     .management_status(status.acked, now)
                     .map_err(Error::Station)?;

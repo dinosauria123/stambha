@@ -165,7 +165,7 @@ fn running_dma_blocks_configuration() {
 
 #[test]
 fn failed_controls_require_reset() {
-    for fault in 0..6 {
+    for fault in 0..5 {
         let mut fixture = Fixture::new();
         let model = realtek_desktop_model(0x10ec0887);
         let mut controller = create(&model, &mut fixture, config()).unwrap();
@@ -183,17 +183,16 @@ fn failed_controls_require_reset() {
             0 => model.borrow_mut().coefficient_index_failed = true,
             1 => model.borrow_mut().coefficient_read_fault = Some(u32::MAX),
             2 => model.borrow_mut().coefficient_read_fault = Some(0x1ffff),
-            3 => model.borrow_mut().reject_coefficient_write = true,
-            4 => {
+            3 => {
                 model.borrow_mut().coefficient_read_fault = Some(u32::MAX);
                 model.borrow_mut().coefficient_fault_after_write = true;
             }
-            5 => model.borrow_mut().power_stuck = true,
+            4 => model.borrow_mut().power_stuck = true,
             _ => unreachable!(),
         }
         assert_eq!(
             controller.initialize_realtek_common(&graph).unwrap_err(),
-            if fault == 5 {
+            if fault == 4 {
                 Error::Timeout(Phase::CodecPower)
             } else {
                 Error::CoefficientRejected {
@@ -203,10 +202,7 @@ fn failed_controls_require_reset() {
             }
         );
         assert!(controller.routing_failed);
-        assert_eq!(
-            model.borrow().coefficient_writes,
-            usize::from(fault == 3 || fault == 4)
-        );
+        assert_eq!(model.borrow().coefficient_writes, usize::from(fault == 3));
         let before = access_counts(&model);
         assert_eq!(controller.start(stream), Err(Error::NeedsReset));
         assert_eq!(
@@ -218,11 +214,33 @@ fn failed_controls_require_reset() {
             let mut m = model.borrow_mut();
             m.coefficient_index_failed = false;
             m.coefficient_read_fault = None;
-            m.reject_coefficient_write = false;
             m.power_stuck = false;
         }
         controller.reinitialize().unwrap();
         let fresh = controller.enumerate_codec(0).unwrap();
         controller.initialize_realtek_common(&fresh).unwrap();
     }
+}
+
+/// Linux writes the codec's coefficients and never reads them back. The
+/// ASUS PRIME X670E-PRO's 10ec:1168 keeps coefficient 0x0a, and had no
+/// output at all ("CoefficientRejected { node: 32, index: 10 }").
+#[test]
+fn a_coefficient_that_keeps_its_value_is_noted_and_gone_on_past() {
+    let mut fixture = Fixture::new();
+    let model = realtek_desktop_model(0x10ec0887);
+    let mut controller = create(&model, &mut fixture, config()).unwrap();
+    let graph = controller.enumerate_codec(0).unwrap();
+    model.borrow_mut().coefficients.insert((0x20, 0x0a), 0x0420);
+    model.borrow_mut().reject_coefficient_write = true;
+    let report = controller.initialize_realtek_common(&graph).unwrap();
+    assert_eq!(report.coefficients.len(), 1);
+    let change = report.coefficients[0];
+    assert_eq!(change.index, 0x0a);
+    assert_eq!(
+        (change.previous, change.current, change.observed),
+        (0x0420, 0x0020, 0x0420)
+    );
+    assert_eq!(model.borrow().coefficient_writes, 1);
+    assert!(!controller.routing_failed);
 }

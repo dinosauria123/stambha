@@ -1110,6 +1110,18 @@ static BOOL claims(const StelaBlock *capabilities, NSInteger family)
 
 - (BOOL)supportsFamily:(NSInteger)family
 {
+	/* macOS 27's QuartzCore and MPSCore ask for Apple9/Apple10 and the
+	 * Common families (negative codes). The device claims Apple7's feature
+	 * set; Apple8/Apple9 add no capability this device uses, so answer
+	 * them from the same table rather than refuse the client. Apple10 is
+	 * not claimed: its sampler features (e.g. lodBias) are not modeled, so
+	 * the public family answer must stay NO until they are. Metal3/Metal4
+	 * (5001/5002) are unsupported families and keep answering from the
+	 * capability table. */
+	if (claims(_capabilities, MTLGPUFamilyApple7)
+	    && (family < 0 || family == MTLGPUFamilyApple8 || family == MTLGPUFamilyApple9)) {
+		return YES;
+	}
 	BOOL claimed = claims(_capabilities, family);
 	if (!claimed) {
 		report_unclaimed("GPU family", family, __builtin_return_address(0));
@@ -1147,6 +1159,21 @@ static BOOL claims(const StelaBlock *capabilities, NSInteger family)
 - (BOOL)supportsNativeHardwareFP16
 {
 	return claims(_capabilities, MTLGPUFamilyApple4);
+}
+
+/* CAMetalLayer raises for the extended-range formats (550 to 555) unless this
+ * is YES. The host's answer: an Apple3 device whose textures over 'w30r'
+ * surfaces, BGR10_XR's and its sRGB variant's, render and sample. A layer of
+ * BGRA10_XR ('w40a') has no drawable, its surface's texture being refused.
+ *
+ * The window server is told NO, as it always was: its one other asker in
+ * macOS 27.2, Core Animation's Metal renderer, then makes its offscreen
+ * RGB10A8_2P_XR10 (550) textures BGRA10_XR (552) where IOSurface compression
+ * is on (QuartzCore 0x18df66838), and those take no shader writes here. */
+- (BOOL)supportsExtendedXR10Formats
+{
+	return (_capabilities->flags & StelaFlags_EXTENDED_RANGE_SURFACES) != 0 &&
+	       strcmp(getprogname(), "WindowServer") != 0;
 }
 
 /* The deprecated macOS sets; iOS and tvOS sets are unknown here. */

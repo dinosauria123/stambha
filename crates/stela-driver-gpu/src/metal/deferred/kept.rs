@@ -51,6 +51,12 @@ impl<T> Kept<T> {
         }
     }
 
+    /// Whether a value is kept under `key`, of any generation.
+    #[cfg_attr(not(feature = "metal-vulkan"), allow(dead_code))]
+    pub(crate) fn holds(&self, key: &[u8; 32]) -> bool {
+        self.entries.iter().any(|(kept, ..)| kept == key)
+    }
+
     /// Every value kept, for the owner's drop.
     #[cfg_attr(not(feature = "metal-vulkan"), allow(dead_code))]
     pub(crate) fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
@@ -69,6 +75,7 @@ mod tests {
         assert_eq!(kept.keep([1; 32], 7, "a"), None);
         assert_eq!(kept.keep([2; 32], 7, "b"), None);
         assert_eq!(kept.take(&[3; 32], 7), Taken::Missing);
+        assert!(kept.holds(&[1; 32]) && !kept.holds(&[3; 32]));
         assert_eq!(kept.take(&[1; 32], 7), Taken::Fresh("a"));
         assert_eq!(kept.take(&[1; 32], 7), Taken::Missing, "taken once");
         // A generation passed since the key was taken: the value may be

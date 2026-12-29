@@ -574,7 +574,7 @@ pub(super) fn read_record(environment: &Environment<'_>, usb: &Path) -> Result<R
     // again, and a repair would write them into the host's own directories.
     let volume = match reached_volume(environment.host, &esp, usb) {
         Ok(volume) => volume,
-        Err(error) if volume_gone(&value) => {
+        Err(error) if volume_gone(&value) || volume_elsewhere(environment.host, &esp, &value) => {
             return Err(error.context("the Stambha setup on this stick cannot be read whole"));
         }
         Err(_) => esp.clone(),
@@ -659,6 +659,24 @@ fn volume_gone(value: &serde_json::Value) -> bool {
     }
 }
 
+/// Whether the mount the record `value` names for its data partition is on
+/// another disk than its EFI partition at `esp` now: another stick took the
+/// drive letter, and its files are not this setup's.
+fn volume_elsewhere(host: &dyn Host, esp: &Path, value: &serde_json::Value) -> bool {
+    let volume = value["volume"]
+        .as_str()
+        .or_else(|| value["payload_volume"].as_str());
+    let (Some(old_esp), Some(volume)) = (value["esp"].as_str(), volume) else {
+        return false;
+    };
+    let disk = |path: &Path| host.volume(path).ok().and_then(|found| found.disk);
+    old_esp != volume
+        && match (disk(esp), disk(Path::new(volume))) {
+            (Some(own), Some(other)) => own != other,
+            _ => false,
+        }
+}
+
 /// Move every path of the record `value` to where the stick is mounted now:
 /// `esp`, and the data partition at `volume` ([`current_volume`]). The record
 /// holds the paths of the computer and user that wrote it, and another user,
@@ -730,6 +748,10 @@ pub(super) fn read_any_record(host: &dyn Host, esp: &Path, usb: &Path) -> Result
         "{} is not a setup record this version understands",
         path.display()
     );
+    ensure!(
+        reached_volume(host, esp, usb).is_ok() || !volume_elsewhere(host, esp, &value),
+        "the data partition of this stick cannot be reached, and another disk has its old place"
+    );
     rebase(&mut value, esp, &current_volume(host, esp, usb));
     if schema < 8
         && let Some(bundles) = value
@@ -765,6 +787,9 @@ pub(super) fn read_any_record(host: &dyn Host, esp: &Path, usb: &Path) -> Result
 /// else when setup runs again.
 pub(super) fn interrupted(host: &dyn Host, esp: &Path, usb: &Path) -> Option<Record> {
     let mut value: serde_json::Value = stela_engine::read_json(&esp.join(RECORD)).ok()?;
+    if reached_volume(host, esp, usb).is_err() && volume_elsewhere(host, esp, &value) {
+        return None;
+    }
     rebase(&mut value, esp, &current_volume(host, esp, usb));
     serde_json::from_value::<Record>(value)
         .ok()

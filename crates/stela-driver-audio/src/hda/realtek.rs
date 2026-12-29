@@ -49,7 +49,11 @@ fn profile(id: u32) -> Result<Profile, Error> {
 pub struct CoefficientChange {
     pub index: u16,
     pub previous: u16,
+    /// The value written.
     pub current: u16,
+    /// What it read back as after the write. Another value than `current`
+    /// is gone on past, as Linux never reads it back.
+    pub observed: u16,
 }
 /// An observation of codec-common controls only, not a board-readiness token.
 /// AFG subsystem ID is reported raw; no board identity is inferred from it.
@@ -100,6 +104,13 @@ impl<R: Registers, T: Timer> Controller<R, T> {
             }
         })
     }
+    /// Write `current` to coefficient `index` and read it back. One that
+    /// keeps another value is noted in `observed` and gone on past: Linux's
+    /// `alc_write_coefex_idx` writes it and never reads it back, and the
+    /// ALC1220 of an ASUS X670E board (10ec:1168) keeps bits of coefficient
+    /// 0x0a that `alc882_probe` clears, which cost it every output. An
+    /// answer wider than a coefficient, all ones included, is a codec that
+    /// does not answer and still fails.
     fn write_coefficient_observed(
         &mut self,
         codec: u8,
@@ -111,16 +122,18 @@ impl<R: Registers, T: Timer> Controller<R, T> {
         self.coefficient_index(codec, index)?;
         self.verb(Verb::long(codec, PROCESSING, 4, current)?)?;
         self.coefficient_index(codec, index)?;
-        if self.verb(Verb::long(codec, PROCESSING, 12, 0)?)? != u32::from(current) {
-            return Err(Error::CoefficientRejected {
-                node: PROCESSING,
-                index,
-            });
-        }
+        let observed =
+            u16::try_from(self.verb(Verb::long(codec, PROCESSING, 12, 0)?)?).map_err(|_| {
+                Error::CoefficientRejected {
+                    node: PROCESSING,
+                    index,
+                }
+            })?;
         Ok(CoefficientChange {
             index,
             previous,
             current,
+            observed,
         })
     }
     fn update_coefficient(
@@ -138,6 +151,7 @@ impl<R: Registers, T: Timer> Controller<R, T> {
                 index,
                 previous,
                 current,
+                observed: current,
             });
         }
         self.write_coefficient_observed(codec, index, previous, current)
@@ -249,8 +263,9 @@ impl<R: Registers, T: Timer> Controller<R, T> {
     /// Live identity/revision/AFG/vendor-node bounds are checked again before
     /// writes, so editing public graph metadata cannot select a different chip.
     /// Every stream must be stopped, none poisoned, and this codec must have no
-    /// reserved route. D0 and every written coefficient are read back. Failure
-    /// after programming begins blocks typed routing/start until reinitialize.
+    /// reserved route. D0 is read back, and every written coefficient too, one
+    /// that keeps another value noted in the report. Failure after programming
+    /// begins blocks typed routing/start until reinitialize.
     /// This does not enable EAPD pins, choose PinOptions or apply an OEM fixup.
     /// ALC2xx depop/headset/revision procedures are unsupported here.
     pub fn initialize_realtek_common(

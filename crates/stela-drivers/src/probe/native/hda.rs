@@ -166,6 +166,17 @@ fn output_order(
     order
 }
 
+/// How `pin`, with pin capabilities `caps`, is driven in `role`: the
+/// headphone amplifier on for a headphone, and EAPD on where the pin has
+/// it, unless the codec's setup switches EAPD itself
+/// ([`CodecSetup::owns_eapd`]), whose routes refuse it.
+fn playback_options(setup: &CodecSetup, role: OutputRole, caps: u32) -> PinOptions {
+    PinOptions::Playback {
+        headphone: role == OutputRole::Headphone && caps & (1 << 3) != 0,
+        eapd: (caps & (1 << 16) != 0 && !setup.owns_eapd()).then_some(true),
+    }
+}
+
 /// The converters of `graph` with a path to `pin`, in node order, each
 /// with the first 48 kHz stereo format it plays.
 fn converters(graph: &CodecGraph, pin: u8) -> Vec<(hda::AnalogRoute, PcmFormat)> {
@@ -207,7 +218,8 @@ impl Host {
     /// 32 and 20 bits. The route is the standard one each codec's vendor
     /// setup takes (`Controller::configure_analog_route`): 0 dB amplifiers,
     /// the pin's output (and headphone amplifier) on, EAPD on where the pin
-    /// has it. The ring starts silent.
+    /// has it, by the codec's own switch where it has one. The ring starts
+    /// silent.
     pub fn start_output(&mut self) -> Result<Output, OutputError> {
         for index in 0..self.codecs.len() {
             let Ok(setup) = &self.codecs[index].setup else {
@@ -223,10 +235,7 @@ impl Host {
                 else {
                     continue;
                 };
-                let options = PinOptions::Playback {
-                    headphone: role == OutputRole::Headphone && caps & (1 << 3) != 0,
-                    eapd: (caps & (1 << 16) != 0).then_some(true),
-                };
+                let options = playback_options(setup, role, caps);
                 let Some((route, format)) = converters(graph, pin).into_iter().next() else {
                     continue;
                 };

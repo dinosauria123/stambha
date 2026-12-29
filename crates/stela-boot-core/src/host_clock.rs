@@ -302,6 +302,22 @@ fn share(part: u64, whole: u64) -> String {
     }
 }
 
+/// The share of all PEs' samples in the interval, in percent, that found the
+/// package held by its power limit (Intel); none without the register or a
+/// sample.
+pub fn package_held(pes: &[PeClock]) -> Option<u64> {
+    let (samples, held) = pes.iter().filter(|clock| clock.now.package).fold(
+        (0, 0),
+        |(samples, held), PeClock { before, now }| {
+            (
+                samples + now.samples.wrapping_sub(before.samples),
+                held + now.package_power.wrapping_sub(before.package_power),
+            )
+        },
+    );
+    (held * 100).checked_div(samples)
+}
+
 /// `PES CLOCK tsc_mhz=3793 mhz/run%[/hot%/power%/prochot%/below_max_c]
 /// 0:4310/100 1:3890/100/0/37/0/22 … all:4012/97
 /// package(hot/power/prochot)%=0/37/0 turbo_off%=0 pstate_limited%=- package_w=41.2`:
@@ -538,6 +554,32 @@ mod tests {
             ..Reading::default()
         });
         assert_eq!((totals.power, totals.headroom), (0, None));
+    }
+
+    #[test]
+    fn the_packages_held_share_is_over_every_cores_samples() {
+        let core = |samples: u64, package_power: u64, package| PeClock {
+            before: HostClock {
+                samples: 10,
+                package_power: 10,
+                package,
+                ..HostClock::default()
+            },
+            now: HostClock {
+                samples: 10 + samples,
+                package_power: 10 + package_power,
+                package,
+                ..HostClock::default()
+            },
+        };
+        assert_eq!(
+            package_held(&[core(300, 300, true), core(100, 20, true)]),
+            Some(80)
+        );
+        // Nothing sampled, or no such register (AMD).
+        assert_eq!(package_held(&[core(0, 0, true)]), None);
+        assert_eq!(package_held(&[core(300, 0, false)]), None);
+        assert_eq!(package_held(&[]), None);
     }
 
     #[test]

@@ -22,8 +22,11 @@ impl Disk {
             Ok(Some(link)) => Self::configure_port(
                 port,
                 link,
-                capabilities,
-                capabilities_2,
+                HostTraits {
+                    vendor: 0,
+                    capabilities,
+                    capabilities_2,
+                },
                 clock,
                 dma,
                 minimum,
@@ -130,12 +133,16 @@ impl Disk {
     pub(super) fn configure_port(
         port: Mmio,
         link: Link,
-        capabilities: u32,
-        capabilities_2: u32,
+        host: HostTraits,
         clock: Clock,
         dma: &mut dyn DmaAllocator,
         minimum: Rc<Control>,
     ) -> Result<Option<Self>, PortRefusal> {
+        let HostTraits {
+            vendor,
+            capabilities,
+            capabilities_2,
+        } = host;
         let mut kept = crate::Retained::new(alloc::boxed::Box::new(minimum::PortBuild {
             owner: minimum,
             port,
@@ -148,7 +155,10 @@ impl Disk {
             let port = kept.port;
             let minimum = kept.owner.clone();
             minimum.ready()?;
-            let lpm = Lpm::new(capabilities, capabilities_2, link.command);
+            let lpm = Lpm {
+                vendor,
+                ..Lpm::new(capabilities, capabilities_2, link.command)
+            };
             let speed_limit = link.speed_limit;
             port.write32(PORT_SATA_ERROR, u32::MAX);
             kept.get_mut().commands =
@@ -415,10 +425,11 @@ impl Disk {
                 return Err(failure.error);
             }
         }
-        // WD_BROKEN_LPM covers 1.5 Gbps-only disks; NO_LPM_ON_ATI needs an
-        // ATI host, which an AMD one is not.
+        // WD_BROKEN_LPM covers 1.5 Gbps-only disks, NO_LPM_ON_ATI_AND_AMD
+        // Samsung's 860, 870 and MZ7LH on ATI's and AMD's hosts.
         if self.quirks & quirks::NOLPM != 0
             || self.quirks & quirks::WD_BROKEN_LPM != 0 && found.sata_speeds == 0x2
+            || self.quirks & quirks::NO_LPM_ON_ATI_AND_AMD != 0 && self.lpm.ati_or_amd()
         {
             self.lpm.broken = true;
         }

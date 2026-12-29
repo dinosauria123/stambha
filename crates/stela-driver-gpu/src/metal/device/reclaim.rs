@@ -23,7 +23,9 @@
 //! of allocations a frame ahead of the GPU (Setup's Liquid Glass UI, which
 //! blurs full-screen RGBA16F targets) then waits for the frames it replaces
 //! rather than fails a WindowServer commit, which ends WindowServer. The
-//! share's and a test build's caps still refuse what they would not hold.
+//! share's and a test build's caps still refuse what they would not hold,
+//! as does the RAM a discrete GPU may take past its VRAM
+//! ([`share::spills`](crate::share::spills)).
 //! An allocation the wait saved leaves a note of its own
 //! ([`Device::note_saved`]).
 //!
@@ -75,6 +77,9 @@ pub struct Reclaimed {
     pub chunks: u64,
     /// Released objects a bounded retirement had left undestroyed.
     pub released: u64,
+    /// Empty backing blocks returned to the driver. May overlap resource
+    /// bytes above, so never add this to the logical resource total.
+    pub blocks: u64,
     /// The command buffers that finished while the device waited for the
     /// work in flight, and the bytes their retirement freed: released
     /// objects they held back (upload chunks they carried count in
@@ -85,7 +90,11 @@ pub struct Reclaimed {
 
 impl Reclaimed {
     fn any(&self) -> bool {
-        self.recycled != 0 || self.chunks != 0 || self.released != 0 || self.retired_bytes != 0
+        self.recycled != 0
+            || self.chunks != 0
+            || self.released != 0
+            || self.blocks != 0
+            || self.retired_bytes != 0
     }
 
     fn and(self, more: Self) -> Self {
@@ -93,6 +102,7 @@ impl Reclaimed {
             recycled: self.recycled + more.recycled,
             chunks: self.chunks + more.chunks,
             released: self.released + more.released,
+            blocks: self.blocks.saturating_add(more.blocks),
             retired: self.retired + more.retired,
             retired_bytes: self.retired_bytes + more.retired_bytes,
         }
@@ -136,6 +146,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             / 3;
         self.reclaiming(
             bytes,
+            |backend| backend.image_growth(info, request),
             |backend| backend.create_image(info, request),
             || {
                 let [width, height, depth] = info.extent;
@@ -155,6 +166,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     ) -> Result<BufferAllocation> {
         self.reclaiming(
             info.size,
+            |backend| backend.buffer_growth(info, request),
             |backend| backend.create_buffer(info, request),
             || {
                 let place = if request.mapped { "mapped" } else { "device" };
@@ -172,6 +184,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     ) -> Result<Memory> {
         self.reclaiming(
             bytes,
+            |_| Ok(bytes),
             |backend| backend.allocate_memory(bytes, request, memory_types),
             || format!("heap memory of {bytes} bytes"),
         )
@@ -180,19 +193,20 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     fn reclaiming<T>(
         &mut self,
         bytes: u64,
+        growth: impl Fn(&mut B) -> Result<u64>,
         mut make: impl FnMut(&mut B) -> Result<T>,
         what: impl FnOnce() -> String,
     ) -> Result<T> {
-        let first = if self.over_cap() || self.share_refuses(bytes) {
-            Err(Error::OutOfMemory)
-        } else {
+        let first = if self.would_hold(bytes, &growth) {
             make(&mut self.backend)
+        } else {
+            Err(Error::OutOfMemory)
         };
         if !matches!(first, Err(Error::OutOfMemory)) || self.host_call_withdrawn() {
             return first;
         }
         let mut reclaimed = self.reclaim()?;
-        let mut made = if reclaimed.any() && self.would_hold(bytes) {
+        let mut made = if reclaimed.any() && self.would_hold(bytes, &growth) {
             make(&mut self.backend)
         } else {
             first
@@ -207,7 +221,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             if retired.retired != 0 {
                 let more = retired.and(self.reclaim()?);
                 reclaimed = reclaimed.and(more);
-                if more.any() && self.would_hold(bytes) {
+                if more.any() && self.would_hold(bytes, &growth) {
                     made = make(&mut self.backend);
                     saved = made.is_ok();
                 }
@@ -232,10 +246,36 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         made
     }
 
-    /// Whether neither a test build's cap nor the share refuses an
-    /// allocation of `bytes`.
-    fn would_hold(&mut self, bytes: u64) -> bool {
-        !self.over_cap() && !self.share_refuses(bytes)
+    /// Whether neither a test build's cap, nor the share, nor the RAM a
+    /// discrete GPU may take past its VRAM refuses an allocation of `bytes`,
+    /// which adds what `growth` says to the backend's memory.
+    fn would_hold(&mut self, bytes: u64, growth: &impl Fn(&mut B) -> Result<u64>) -> bool {
+        !self.over_cap() && !self.share_refuses(bytes, growth) && !self.spill_refuses(bytes)
+    }
+
+    /// Whether an allocation of `bytes` would take more of this PC's RAM
+    /// past a discrete GPU's VRAM than the heap can give
+    /// ([`super::share::spills`]).
+    fn spill_refuses(&self, bytes: u64) -> bool {
+        self.spill.is_some_and(|free| {
+            let vram = self.capabilities.recommended_max_working_set_size;
+            super::share::spills(self.own_bytes(), bytes, vram, free())
+        })
+    }
+
+    /// Whether the share is counted in what the backend holds of the
+    /// driver, and not estimated: on a PC short of memory
+    /// ([`super::share::Budget::refuses_exact`]).
+    fn counts_exactly(&self) -> bool {
+        self.share.is_some_and(|budget| budget.tight) && self.backend.memory_held().is_some()
+    }
+
+    /// The device's own bytes as the share's budget counts them.
+    fn share_bytes(&self) -> u64 {
+        match self.backend.memory_held() {
+            Some(held) if self.counts_exactly() => held,
+            _ => self.own_bytes(),
+        }
     }
 
     /// Whether the call served now is made again when memory is short.
@@ -323,9 +363,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     }
 
     /// Whether an integrated GPU's share of RAM would not hold an
-    /// allocation of `bytes` ([`super::share::refuses`]).
-    fn share_refuses(&mut self, bytes: u64) -> bool {
-        let own = self.own_bytes();
+    /// allocation of `bytes` ([`super::share::refuses`]), or, where it is
+    /// counted exactly, what `growth` says the allocation adds.
+    fn share_refuses(&mut self, bytes: u64, growth: &impl Fn(&mut B) -> Result<u64>) -> bool {
+        let own = self.share_bytes();
+        if self.counts_exactly() {
+            // What the driver cannot say fails in the allocation itself.
+            let more = growth(&mut self.backend).unwrap_or(bytes);
+            return self
+                .share
+                .as_mut()
+                .is_some_and(|budget| budget.refuses_exact(own, more));
+        }
         self.share
             .as_mut()
             .is_some_and(|budget| budget.refuses(own, bytes))
@@ -333,7 +382,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
 
     /// Tells the share that submission `serial` went to the GPU.
     pub(super) fn share_submitted(&mut self, serial: u64) {
-        let own = self.own_bytes();
+        let own = self.share_bytes();
         if let Some(budget) = &mut self.share {
             budget.submitted(serial, own);
         }
@@ -341,7 +390,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
 
     /// Tells the share what the GPU completed.
     pub(super) fn share_completed(&mut self) {
-        let (own, completed) = (self.own_bytes(), self.completed);
+        let (own, completed) = (self.share_bytes(), self.completed);
         if let Some(budget) = &mut self.share {
             budget.completed(completed, own);
         }
@@ -366,14 +415,37 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 }
                 text
             }
-            None => String::new(),
+            None => match self.spill {
+                Some(free) => format!(
+                    "; past its VRAM the GPU may take {}M more of this PC's RAM",
+                    free() >> 20
+                ),
+                None => String::new(),
+            },
         }
+    }
+
+    /// Ties the device to what the heap can give past its VRAM of `vram`
+    /// bytes, as the platform's probe does a discrete GPU's.
+    #[cfg(test)]
+    pub(crate) fn spill_memory(&mut self, vram: u64, probe: super::share::SpillProbe) {
+        self.capabilities.recommended_max_working_set_size = vram;
+        self.spill = Some(probe);
     }
 
     /// Ties the device to a share with `probe`, as the platform's does.
     #[cfg(test)]
     pub(crate) fn share_memory(&mut self, probe: super::share::Probe) {
         self.share = Some(super::share::Budget::new(probe));
+    }
+
+    /// [`Self::share_memory`] on a PC short of memory.
+    #[cfg(test)]
+    pub(crate) fn share_low_memory(&mut self, probe: super::share::Probe) {
+        self.share = Some(super::share::Budget {
+            tight: true,
+            ..super::share::Budget::new(probe)
+        });
     }
 
     /// Holds the device to `bytes`, as a test build's cap does.
@@ -409,10 +481,19 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.trim_recycled(0, 0)?;
         let chunks = self.drop_free_chunks();
         let released = self.destroy_released();
+        // A refusal at the share or past VRAM never gets to the backend's
+        // own empty-block retry. Let the probe see any pages returned,
+        // without presuming a driver free returned them synchronously.
+        let blocks = if (self.share.is_some() || self.spill.is_some()) && !self.lost {
+            self.backend.trim_spare_blocks()
+        } else {
+            0
+        };
         Ok(Reclaimed {
             recycled,
             chunks,
             released,
+            blocks,
             ..Reclaimed::default()
         })
     }
@@ -453,10 +534,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 mib(reclaimed.retired_bytes)
             ),
         };
+        let spares = match reclaimed.blocks {
+            0 => String::new(),
+            bytes => format!(" spare_blocks={}M", mib(bytes)),
+        };
         let outcome = match reclaimed.any() {
             false => format!("it kept nothing to free{}", waited.trim_end_matches(',')),
             true => format!(
-                "it freed recycled={}M chunks={}M released={}M{waited} and tried again, which {made}",
+                "it freed recycled={}M chunks={}M released={}M{spares}{waited} and tried again, which {made}",
                 mib(reclaimed.recycled),
                 mib(reclaimed.chunks),
                 mib(reclaimed.released),

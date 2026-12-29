@@ -39,6 +39,14 @@ pub const MAX_MEDIUM_READ_AHEAD: usize = 16;
 pub const VERIFY_ON_READ: &str = "--verify-on-read";
 pub const UPDATE_RESTORE: &str = mount_interface::UPDATE_RESTORE_OPTION;
 pub const EXTERNAL_DISKS: &str = "--external-disks";
+/// Leave the guest's modeled keyboard and pointer unplugged from the native
+/// hub (`--no-guest-hid`), so macOS cannot bind a DriverKit HID driver to
+/// its three `IOUSBHostInterface`s.
+pub const NO_GUEST_HID: &str = "--no-guest-hid";
+/// Do not link the StelaGPU kext into the guest's auxiliary kernel
+/// collection (`--no-guest-gpu-kext`), so `/arm-io/stela-gpu0` has no client
+/// holding the IORegistry root busy.
+pub const NO_GUEST_GPU_KEXT: &str = "--no-guest-gpu-kext";
 /// Tether a trusted iPhone's Personal Hotspot into the guest
 /// (`--iphone-tethering`). Every boot does by default now
 /// ([`System::apply_feature_defaults`]); the option is still taken, so a
@@ -62,8 +70,12 @@ pub const TIMER_DELAY: &str = "--timer-delay-us";
 pub const TIMER_DELAY_MICROS: core::ops::RangeInclusive<u64> = 100..=100_000;
 /// The size a GPU's display is taken in (`--display-size WIDTHxHEIGHT`), in
 /// place of the monitor's preferred mode: for a capture device that cannot
-/// take the mode its EDID prefers.
+/// take the mode its EDID prefers, or a panel drawn smaller to save memory.
+/// `--display-size native` keeps the monitor's own mode where a smaller one
+/// would be chosen on its own ([`crate::display_choice`]).
 pub const DISPLAY_SIZE: &str = "--display-size";
+/// [`DISPLAY_SIZE`]'s value that keeps the monitor's own mode.
+pub const DISPLAY_SIZE_NATIVE: &str = "native";
 pub const MAINTENANCE_WRITE: &str = "--maintenance-write";
 /// The stick holds an undo journal for a macOS update in place
 /// (`stela_runtime::pc::undo_journal`), which a boot settles first.
@@ -162,6 +174,10 @@ pub const WIFI_NATIVE_PORT: &str = "--wifi-native-port";
 /// what macOS sends it on the host's speakers when a host output started
 /// ([`crate::guest_audio`]).
 pub const AUDIO: &str = "--audio";
+/// With `--audio` (or `--input`): a USB audio interface the probe bound
+/// plays the guest's sound before the HD Audio controllers are tried.
+/// Without it the HD Audio controllers alone play it, as before.
+pub const USB_AUDIO: &str = "--usb-audio";
 /// Leaves the guest without the speaker a boot with `--input` gets by
 /// default ([`System::apply_feature_defaults`]).
 pub const NO_AUDIO: &str = "--no-audio";
@@ -171,6 +187,12 @@ pub const NO_BLUETOOTH_LEND: &str = "--no-bluetooth-lend";
 /// Keeps every Intel Wi-Fi card but the AX211 at 8086:51f1 on the path it
 /// had, where every boot takes PR #48's bring-up on each CNVi function.
 pub const NO_INTEL_WIFI_WIDE: &str = "--no-intel-wifi-wide";
+/// Sets up the Bluetooth of an Intel Wireless 3165 or 7265 (USB 8087:0a2a),
+/// a legacy ROM chip whose setup is new, so it stays off without this.
+pub const INTEL_BLUETOOTH_ROM: &str = "--intel-bluetooth-rom";
+/// Starts the Wi-Fi of an Intel Wireless-AC 3165 (PCI 8086:3165 and 3166),
+/// whose driver is new, so it stays off without this.
+pub const INTEL_WIFI_7000: &str = "--intel-wifi-7000";
 /// The ESP file `--wifi` reads its key from without `--wifi-key`.
 pub const DEFAULT_WIFI_KEY: &str = "\\EFI\\stela\\wifi.key";
 /// The saved networks a boot with `--wifi` also joins when its network is
@@ -383,6 +405,13 @@ impl AsusMode {
 /// names, where `firmware` keeps it.
 pub const GPU_ASPM: &str = "--gpu-aspm";
 
+/// Puts a barrier between two draws of one pass that both read the same
+/// color attachment through storage (`--gpu-order-blends`), where they
+/// otherwise follow each other through the fragment shader interlock alone.
+/// It tells whether the interlock leaves the dark corners of issue #138, and
+/// costs GPU time in every blended draw, so it is off unless written.
+pub const GPU_ORDER_BLENDS: &str = "--gpu-order-blends";
+
 /// Keeps a GPU without multisampled storage images (Intel's, under ANV)
 /// out of Metal's Apple4 family, as before test 6
 /// (`--gpu-strict-families`). Without it such a GPU claims Apple4 and
@@ -399,6 +428,13 @@ pub const GPU_STRICT_FAMILIES: &str = "--gpu-strict-families";
 /// the options revision stays 13.
 pub const INTEL_CCS: &str = "--intel-ccs";
 
+/// Keeps APST, the NVMe disks' autonomous power saving states, off on every
+/// start (`--nvme-apst-off`), as Linux's
+/// `nvme_core.default_ps_max_latency_us=0`, for a drive that falls off PCIe
+/// from one ([`crate::nvme_power`]). A hand-written opt-in setup never
+/// writes, so the options revision stays 13.
+pub const NVME_APST_OFF: &str = "--nvme-apst-off";
+
 /// The boot log's line of what [`INTEL_CCS`] chose.
 pub const fn intel_ccs_line(on: bool) -> &'static str {
     if on {
@@ -407,6 +443,58 @@ pub const fn intel_ccs_line(on: bool) -> &'static str {
         "GPU INTEL CCS off: ANV runs with INTEL_DEBUG=noccs, as RADV runs without DCC, where \
          CCS on Iris Xe drew garbled UI and hung in 10 s context resets (found by rqffael, \
          stambha issue #35); --intel-ccs on the startup choice's line keeps it on"
+    }
+}
+
+/// Turns on the hasvk/ELK bring-up diagnostics (`STELA_TRACE=1` for Mesa;
+/// `--stela-trace`). The boot target has no environment for Mesa's
+/// `getenv` to read, so the compat libc that links Mesa (with the GPU
+/// stack, not in this crate) answers `STELA_TRACE` from this flag
+/// instead; without it every diagnostic gate stays off and the boot
+/// log carries none of the hasvk/ELK lines the bring-up relies on. A
+/// hand-written opt-in setup never writes, so the options revision stays.
+pub const STELA_TRACE: &str = "--stela-trace";
+
+/// Debug switches for the Haswell fixed-fragment shader investigation:
+/// `STELA_COLOR_OVERRIDE=1` stores opaque green at the end of every block of
+/// `fixed_frag_lph_cpf`; `STELA_STRIP_DISCARDS=1` removes its discards. Each
+/// is answered by the compat libc's `getenv` as `STELA_COLOR_OVERRIDE` /
+/// `STELA_STRIP_DISCARDS`, for the diagnostic build only.
+pub const STELA_COLOR_OVERRIDE: &str = "--stela-color-override";
+pub const STELA_STRIP_DISCARDS: &str = "--stela-strip-discards";
+/// Probe the fixed-fragment shader's read paths: output its first varying,
+/// a sampled texel, or whether its argument-table loads are nonzero.
+pub const STELA_VARYING_PROBE: &str = "--stela-varying-probe";
+pub const STELA_TEXTURE_PROBE: &str = "--stela-texture-probe";
+pub const STELA_ARGUMENT_PROBE: &str = "--stela-argument-probe";
+/// Have the fixed vertex shader write a known constant to its `VARYING_SLOT_VAR0`
+/// output, so a fragment probe tells a broken vertex input/fetch apart from a
+/// broken VS-to-FS varying path.
+pub const STELA_VERTEX_PROBE: &str = "--stela-vertex-probe";
+/// Have the fixed vertex shader output its raw `color` input (GENERIC3) instead
+/// of its converted varying, to tell a zero attribute fetch from a broken
+/// half conversion.
+pub const STELA_VERTEX_COLOR_PROBE: &str = "--stela-vertex-color-probe";
+/// Feed attribute 0's float4 position into attribute 3's color slot as a VF
+/// positive control ([`STELA_VF_POS_PROBE`]).
+pub const STELA_VF_POS_PROBE: &str = "--stela-vf-pos-probe";
+/// Read attribute 3's eight color bytes as two raw 32-bit words
+/// ([`STELA_VF_RAW_PROBE`]).
+pub const STELA_VF_RAW_PROBE: &str = "--stela-vf-raw-probe";
+/// Replace `glass_background_sdf_cr_lph` with a plain gradient
+/// ([`STELA_GLASS_FALLBACK`]): boot 74 hung in the command buffer that
+/// first ran it (CB 1059, 134x84 span), so with the fallback on, a
+/// completed CB 1059 and a shown UI would put the hang on that shader or
+/// its bind/descriptor, and a hang still would clear it.
+pub const STELA_GLASS_FALLBACK: &str = "--stela-glass-fallback";
+
+/// The boot log's line of what [`STELA_TRACE`] chose.
+pub const fn stela_trace_line(on: bool) -> &'static str {
+    if on {
+        "GPU STELA TRACE on (--stela-trace): hasvk/ELK bring-up diagnostics are logged"
+    } else {
+        "GPU STELA TRACE off: hasvk/ELK bring-up diagnostics are silent; \
+         --stela-trace on the startup choice's line turns them on"
     }
 }
 
@@ -487,6 +575,12 @@ pub const HOST_CORE: &str = "--host-core";
 /// hand-written opt-in for debugging that setup never writes, so the
 /// options revision stays 13.
 pub const KEEP_RUNNING_ON_PANIC: &str = "--keep-running-on-panic";
+
+/// Stops the run at the first crash (`--stop-on-crash`): a guest process
+/// the session reports crashed, or a GPU device that was lost. A
+/// hand-written opt-in for debugging that setup never writes, so the
+/// options revision stays 13.
+pub const STOP_ON_CRASH: &str = "--stop-on-crash";
 /// Keep the ITLB's lookup contexts across a TLBI of everything and verify
 /// each entry against the tables before any lookup uses it again, instead
 /// of forgetting them all (`--tlbi-keep on|off`, off unless given). A
@@ -573,24 +667,47 @@ pub const PACK_PRELOAD: &str = "--pack-preload";
 /// never writes, so the options revision stays 13.
 pub const HOST_CURSOR: &str = "--host-cursor";
 
+/// Allows the translation pack and pipeline store to open on an EFI system
+/// partition (`--store-esp`, off by default). Like the boot log and FDR
+/// volume, the store only reads and writes its preallocated file runs on the
+/// FAT32 volume and is never handed to the guest, but writing hundreds of
+/// MiB on an internal ESP shared with another OS requires explicit opt-in.
+/// A hand-written opt-in setup never writes, so the options revision stays 13.
+pub const STORE_ESP: &str = "--store-esp";
+
+/// Admits ACPI `_CST` System I/O C2/C3 states (`--io-cstates`, off by
+/// default): on AMD platforms whose deeper idle states (CC6) are declared as
+/// System I/O ports rather than MWAIT hints, opting in lets idle cores enter
+/// them. A hand-written opt-in setup never writes, so the options revision
+/// stays 13.
+pub const IO_CSTATES: &str = "--io-cstates";
+
 /// Cables an emulated Magic Trackpad 2 fed by the host's precision
-/// touchpads (`--trackpad mt2|builtin`): a hand-written opt-in, in a
+/// touchpads (`--trackpad off|mt2|builtin`): a hand-written opt-in, in a
 /// startup choice of its own, that setup never writes (so the options
 /// revision stays 13). A laptop with a precision touchpad takes `mt2`
-/// unasked ([`crate::laptop`]).
+/// unasked ([`crate::laptop`]); `off` skips host touchpads and keeps them
+/// off the guest, all but one on the i8042 (PS/2), which shares its
+/// controller with the keyboard.
 pub const TRACKPAD: &str = "--trackpad";
 
-/// The trackpad `--trackpad` cables: a Magic Trackpad 2 (05AC:0265), or
-/// the same device under the internal trackpad ID VoodooInput presents on
-/// macOS 12 and later (05AC:0281).
+/// The trackpad `--trackpad` cables: `off` skips host touchpads without
+/// cabling a guest trackpad; `mt2` cables a Magic Trackpad 2 (05AC:0265), or
+/// `builtin` the same device under the internal trackpad ID VoodooInput
+/// presents on macOS 12 and later (05AC:0281).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuestTrackpad {
+    Off,
     Mt2,
     Builtin,
 }
 
 impl GuestTrackpad {
-    const NAMES: [(&'static str, Self); 2] = [("mt2", Self::Mt2), ("builtin", Self::Builtin)];
+    const NAMES: [(&'static str, Self); 3] = [
+        ("off", Self::Off),
+        ("mt2", Self::Mt2),
+        ("builtin", Self::Builtin),
+    ];
 
     pub fn parse(value: &str) -> Result<Self, Error> {
         Self::NAMES
@@ -760,22 +877,56 @@ pub struct System {
     /// partition instead (`SERIAL:GUID`).
     pub preboot: Option<Target>,
     /// Allow SIP-protected filesystem writes for this explicit maintenance boot.
+    /// `--bundle-repair`'s parse sets it too: the automatic repair is a
+    /// maintenance boot with protection off, recorded at its own trigger
+    /// rather than inferred from `bundle_repair` in the engine.
     pub maintenance_write: bool,
     /// Boot the installed system single-user, for maintenance at its console.
     pub single_user: bool,
-    /// This boot is the automatic Metal plugin repair NVRAM asked for
-    /// (`--bundle-repair`, never from `stela.cfg`): single-user with
-    /// filesystem protection off, its console driven by the engine
-    /// (`bundle_repair`).
+    /// Run the repair maintenance driver at the console: the automatic
+    /// Metal plugin repair NVRAM asked for (`--bundle-repair`, never from
+    /// `stela.cfg`), and a plain `--single-user` boot, whose otherwise
+    /// unanswered shell the driver types commands into. Single-user with
+    /// filesystem protection off is the repair's alone, through
+    /// `maintenance_write`; `--single-user` keeps protection on.
     pub bundle_repair: bool,
     /// Keep the newest presented frame in host memory for a debugger to read:
     /// a passed-through GPU's picture otherwise leaves only through its port.
     pub scanout_mirror: bool,
+    /// Order draws that read one attachment through storage with barriers
+    /// ([`GPU_ORDER_BLENDS`]).
+    pub gpu_order_blends: bool,
     /// Keep a GPU without multisampled storage images out of Apple4
     /// ([`GPU_STRICT_FAMILIES`]).
     pub gpu_strict_families: bool,
     /// Keep Intel's CCS compression on ([`INTEL_CCS`]).
     pub intel_ccs: bool,
+    /// Log the hasvk/ELK bring-up diagnostics ([`STELA_TRACE`]).
+    pub stela_trace: bool,
+    /// Store opaque green at the end of every `fixed_frag_lph_cpf` block
+    /// ([`STELA_COLOR_OVERRIDE`]).
+    pub stela_color_override: bool,
+    /// Remove discards from `fixed_frag_lph_cpf` ([`STELA_STRIP_DISCARDS`]).
+    pub stela_strip_discards: bool,
+    /// Output the fixed shader's first varying ([`STELA_VARYING_PROBE`]).
+    pub stela_varying_probe: bool,
+    /// Output a sampled texel ([`STELA_TEXTURE_PROBE`]).
+    pub stela_texture_probe: bool,
+    /// Output the argument-table read status ([`STELA_ARGUMENT_PROBE`]).
+    pub stela_argument_probe: bool,
+    /// Have the fixed vertex shader write a constant varying ([`STELA_VERTEX_PROBE`]).
+    pub stela_vertex_probe: bool,
+    /// Have the fixed vertex shader output its raw color input ([`STELA_VERTEX_COLOR_PROBE`]).
+    pub stela_vertex_color_probe: bool,
+    /// Feed position bytes into the color slot as a VF control ([`STELA_VF_POS_PROBE`]).
+    pub stela_vf_pos_probe: bool,
+    /// Read the color bytes as two raw words ([`STELA_VF_RAW_PROBE`]).
+    pub stela_vf_raw_probe: bool,
+    /// Draw a plain gradient instead of `glass_background_sdf_cr_lph`
+    /// ([`STELA_GLASS_FALLBACK`]).
+    pub stela_glass_fallback: bool,
+    /// Keep the NVMe disks' APST off ([`NVME_APST_OFF`]).
+    pub nvme_apst_off: bool,
     /// The NVRAM boot volume the loader chose (`--boot-volume`), naming the
     /// Preboot disk's container and volume group.
     pub boot_volume: Option<BootVolume>,
@@ -869,6 +1020,8 @@ pub struct System {
     /// its sound to the host's audio output (`--audio`, [`AUDIO`]). Without
     /// it the guest's USB devices are exactly as they were.
     pub audio: bool,
+    /// [`USB_AUDIO`]: a USB audio interface before HD Audio.
+    pub usb_audio: bool,
     /// Keep the speaker off where a boot with `--input` gets it by
     /// default ([`NO_AUDIO`]).
     pub no_audio: bool,
@@ -904,6 +1057,9 @@ pub struct System {
     pub timer_delay: Option<u64>,
     /// The size a GPU's display is taken in ([`DISPLAY_SIZE`]).
     pub display_size: Option<(u32, u32)>,
+    /// `--display-size native`: the monitor's own mode, never a smaller one
+    /// chosen for the PC's RAM ([`crate::display_choice`]).
+    pub display_native: bool,
     /// Check owned AP startup/host resources, then stop before guest entry.
     pub native_bootstrap_check: bool,
     /// Bounded checked-memory kernel execution on the selected cores.
@@ -943,6 +1099,8 @@ pub struct System {
     pub host_core: Option<bool>,
     /// Run on after a guest kernel panic ([`KEEP_RUNNING_ON_PANIC`]).
     pub keep_running_on_panic: bool,
+    /// Stop at the first crash ([`STOP_ON_CRASH`]).
+    pub stop_on_crash: bool,
     /// [`TLBI_KEEP`]'s value, unset where the line has none
     /// ([`Self::tlbi_keep`]).
     pub tlbi_keep: Option<bool>,
@@ -974,6 +1132,12 @@ pub struct System {
     /// Show the pointer at the host's position ([`HOST_CURSOR`]): `None`
     /// unless given, which leaves it off ([`Self::host_cursor`]).
     pub host_cursor: Option<bool>,
+    /// Allow the translation and pipeline store on an EFI system partition
+    /// ([`STORE_ESP`]); off by default.
+    pub store_esp: bool,
+    /// Admit ACPI `_CST` System I/O C2/C3 states ([`IO_CSTATES`]); off by
+    /// default until tested across more firmware.
+    pub io_cstates: bool,
     /// Whether a laptop takes its laptop features unasked ([`LAPTOP`]);
     /// [`Laptop::Auto`] unless given ([`Self::laptop`]).
     pub laptop: Option<Laptop>,
@@ -1002,7 +1166,8 @@ pub struct System {
     pub cpu_balanced: bool,
     /// Hold Intel cores at their highest level (`--no-cpu-balanced`) where
     /// a low-power laptop drawing on its integrated GPU takes the balanced
-    /// request by default ([`crate::cpu_balance::decide`]); it wins over
+    /// request by default ([`crate::cpu_balance::decide`]), or while it runs
+    /// at its power limit ([`crate::cpu_balance::watches`]); it wins over
     /// `--cpu-balanced`.
     pub no_cpu_balanced: bool,
     /// Let the brightness keys drive the GPU's own Linux backlight
@@ -1019,6 +1184,13 @@ pub struct System {
     /// Keep the wide bring-up off ([`NO_INTEL_WIFI_WIDE`]), where every
     /// boot takes it by default ([`System::apply_feature_defaults`]).
     pub no_intel_wifi_wide: bool,
+    /// Patch and start an Intel legacy ROM Bluetooth controller
+    /// ([`INTEL_BLUETOOTH_ROM`], `stela_drivers`' `bluetooth::intel::rom`).
+    /// Off unless given.
+    pub intel_bluetooth_rom: bool,
+    /// Start the Wi-Fi of an Intel Wireless-AC 3165 ([`INTEL_WIFI_7000`],
+    /// `stela_drivers`' `net::wifi::intel::gen1`). Off unless given.
+    pub intel_wifi_7000: bool,
     /// The machine's ECID for a bundle built from the Preboot volume
     /// (`--ecid HEX`, nonzero).
     pub ecid: Option<u64>,
@@ -1043,6 +1215,12 @@ pub struct System {
     /// Give the guest a USB Ethernet adapter bridged to a host network
     /// adapter of its own (`--guest-network`).
     pub guest_network: bool,
+    /// Cable the guest's modeled keyboard and pointer to the native hub
+    /// (`--no-guest-hid` leaves that port disconnected).
+    pub guest_hid: bool,
+    /// Whether the guest links the StelaGPU kext (`--no-guest-gpu-kext`
+    /// leaves that IORegistry node without a client).
+    pub guest_gpu_kext: bool,
     /// Bind a trusted iPhone's USB tethering interface, whose Personal
     /// Hotspot can then be the guest's network (`--iphone-tethering`). A
     /// parsed line keeps what it says; the boot turns it on unless
@@ -1112,8 +1290,21 @@ impl Default for System {
             single_user: false,
             bundle_repair: false,
             scanout_mirror: false,
+            gpu_order_blends: false,
             gpu_strict_families: false,
             intel_ccs: false,
+            stela_trace: false,
+            stela_color_override: false,
+            stela_strip_discards: false,
+            stela_varying_probe: false,
+            stela_texture_probe: false,
+            stela_argument_probe: false,
+            stela_vertex_probe: false,
+            stela_vertex_color_probe: false,
+            stela_vf_pos_probe: false,
+            stela_vf_raw_probe: false,
+            stela_glass_fallback: false,
+            nvme_apst_off: false,
             boot_command: None,
             upgrade: false,
             recovery: None,
@@ -1143,6 +1334,7 @@ impl Default for System {
             wifi_native_port: false,
             no_wifi_native: false,
             audio: false,
+            usb_audio: false,
             no_audio: false,
             no_bluetooth_lend: false,
             native_cores: None,
@@ -1151,6 +1343,7 @@ impl Default for System {
             no_ibpb: false,
             timer_delay: None,
             display_size: None,
+            display_native: false,
             native_bootstrap_check: false,
             native_shared_check: false,
             native_artifacts: false,
@@ -1164,6 +1357,7 @@ impl Default for System {
             no_acpi_hardware: false,
             host_core: None,
             keep_running_on_panic: false,
+            stop_on_crash: false,
             tlbi_keep: None,
             i915_guc: None,
             intel_gpu_driver: None,
@@ -1175,6 +1369,8 @@ impl Default for System {
             tier2_check: false,
             pack_preload: None,
             host_cursor: None,
+            store_esp: false,
+            io_cstates: false,
             laptop: None,
             hybrid_scanout: None,
             asus_mode: None,
@@ -1187,6 +1383,8 @@ impl Default for System {
             panel_backlight: false,
             intel_wifi_wide: false,
             no_intel_wifi_wide: false,
+            intel_bluetooth_rom: false,
+            intel_wifi_7000: false,
             ecid: None,
             network_check: None,
             audio_check: None,
@@ -1196,6 +1394,8 @@ impl Default for System {
             usb4_approved: Vec::new(),
             external_disks: false,
             guest_network: false,
+            guest_hid: true,
+            guest_gpu_kext: true,
             iphone_tethering: false,
             no_iphone_tethering: false,
             battery: None,
@@ -1477,6 +1677,12 @@ impl System {
         self.host_cursor.unwrap_or(true)
     }
 
+    /// What `--display-size` says of the display's size: a size, `native`,
+    /// else auto ([`crate::display_choice::choose`]).
+    pub fn display_setting(&self) -> crate::display_choice::Setting {
+        crate::display_choice::Setting::of(self.display_size, self.display_native)
+    }
+
     /// Whether i915 may start an Intel GPU's GuC: `--i915-guc`, else auto.
     pub fn i915_guc(&self) -> crate::intel_guc::Setting {
         self.i915_guc.unwrap_or_default()
@@ -1494,10 +1700,11 @@ impl System {
     }
 
     /// The trackpad this boot cables: `--trackpad`, on the hub `--input`
-    /// cables, so none without host input. The hub's disk-port count and
-    /// the cabling both read this, so they agree.
+    /// cables, so none without host input or when `--trackpad off`. The
+    /// hub's disk-port count and the cabling both read this, so they agree.
     pub fn guest_trackpad(&self) -> Option<GuestTrackpad> {
-        self.trackpad.filter(|_| self.input)
+        self.trackpad
+            .filter(|&kind| self.input && kind != GuestTrackpad::Off)
     }
 
     /// This boot starts the macOS the Preboot disk holds, which needs a GPU;
@@ -1555,7 +1762,9 @@ impl System {
     /// plugin repair mend the installed system: none needs a battery, and a
     /// battery macOS read as empty or critical, which it shuts down at, or
     /// whose `lpem` powers the laptop off, would cut that work short. The
-    /// installed macOS takes one, in single-user and safe mode too.
+    /// installed macOS takes one, in safe mode too; a plain `--single-user`
+    /// boot selects the repair driver (see the parser) and is withheld
+    /// with it, as a repair.
     pub fn battery_withheld(&self, restoring: bool) -> Option<&'static str> {
         if restoring || self.install.is_some() || self.restore {
             Some("the macOS installer")
@@ -1784,10 +1993,32 @@ impl fmt::Display for System {
         line.flag(boot_selection::SAFE_BOOT_OPTION, self.safe_boot)?;
         line.flag(MAINTENANCE_WRITE, self.maintenance_write)?;
         line.flag(SINGLE_USER, self.single_user)?;
-        line.flag(boot_selection::BUNDLE_REPAIR_OPTION, self.bundle_repair)?;
+        // `--bundle-repair` is written only with its automatic-repair
+        // provenance (`maintenance_write`, set by that token's parse): a
+        // `bundle_repair` the parser derived from `--single-user` is
+        // written as `--single-user` alone and re-derived there, so the
+        // token never turns a single-user boot into a repair boot (with
+        // filesystem protection off) on the next parse.
+        line.flag(
+            boot_selection::BUNDLE_REPAIR_OPTION,
+            self.bundle_repair && self.maintenance_write,
+        )?;
         line.flag(SCANOUT_MIRROR, self.scanout_mirror)?;
+        line.flag(GPU_ORDER_BLENDS, self.gpu_order_blends)?;
         line.flag(GPU_STRICT_FAMILIES, self.gpu_strict_families)?;
         line.flag(INTEL_CCS, self.intel_ccs)?;
+        line.flag(STELA_TRACE, self.stela_trace)?;
+        line.flag(STELA_COLOR_OVERRIDE, self.stela_color_override)?;
+        line.flag(STELA_STRIP_DISCARDS, self.stela_strip_discards)?;
+        line.flag(STELA_VARYING_PROBE, self.stela_varying_probe)?;
+        line.flag(STELA_TEXTURE_PROBE, self.stela_texture_probe)?;
+        line.flag(STELA_ARGUMENT_PROBE, self.stela_argument_probe)?;
+        line.flag(STELA_VERTEX_PROBE, self.stela_vertex_probe)?;
+        line.flag(STELA_VERTEX_COLOR_PROBE, self.stela_vertex_color_probe)?;
+        line.flag(STELA_VF_POS_PROBE, self.stela_vf_pos_probe)?;
+        line.flag(STELA_VF_RAW_PROBE, self.stela_vf_raw_probe)?;
+        line.flag(STELA_GLASS_FALLBACK, self.stela_glass_fallback)?;
+        line.flag(NVME_APST_OFF, self.nvme_apst_off)?;
         line.flag(boot_selection::UPGRADE_OPTION, self.upgrade)?;
         line.flag(
             boot_selection::PAIRED_RECOVERY_OPTION,
@@ -1816,6 +2047,8 @@ impl fmt::Display for System {
         }
         line.flag(EXTERNAL_DISKS, self.external_disks)?;
         line.flag("--guest-network", self.guest_network)?;
+        line.flag(NO_GUEST_HID, !self.guest_hid)?;
+        line.flag(NO_GUEST_GPU_KEXT, !self.guest_gpu_kext)?;
         line.flag(IPHONE_TETHERING, self.iphone_tethering)?;
         line.flag(NO_IPHONE_TETHERING, self.no_iphone_tethering)?;
         line.flag(BATTERY, self.battery == Some(Battery::Host))?;
@@ -1846,6 +2079,7 @@ impl fmt::Display for System {
         line.flag(WIFI_NATIVE_PORT, self.wifi_native_port)?;
         line.flag(NO_WIFI_NATIVE, self.no_wifi_native)?;
         line.flag(AUDIO, self.audio)?;
+        line.flag(USB_AUDIO, self.usb_audio)?;
         line.flag(NO_AUDIO, self.no_audio)?;
         line.flag(NO_BLUETOOTH_LEND, self.no_bluetooth_lend)?;
         line.flag("--idle-skip", self.idle_skip)?;
@@ -1858,8 +2092,11 @@ impl fmt::Display for System {
         line.value(TIMER_DELAY, self.timer_delay)?;
         line.value(
             DISPLAY_SIZE,
-            self.display_size
-                .map(|(width, height)| alloc::format!("{width}x{height}")),
+            match (self.display_size, self.display_native) {
+                (Some((width, height)), _) => Some(alloc::format!("{width}x{height}")),
+                (None, true) => Some(alloc::string::String::from(DISPLAY_SIZE_NATIVE)),
+                (None, false) => None,
+            },
         )?;
         line.flag("--native-rounds", self.native_rounds)?;
         line.flag("--native-artifacts", self.native_artifacts)?;
@@ -1879,6 +2116,7 @@ impl fmt::Display for System {
             self.host_core.map(|on| if on { "on" } else { "off" }),
         )?;
         line.flag(KEEP_RUNNING_ON_PANIC, self.keep_running_on_panic)?;
+        line.flag(STOP_ON_CRASH, self.stop_on_crash)?;
         line.value(
             TLBI_KEEP,
             self.tlbi_keep.map(|keep| if keep { "on" } else { "off" }),
@@ -1905,6 +2143,8 @@ impl fmt::Display for System {
             HOST_CURSOR,
             self.host_cursor.map(|on| if on { "on" } else { "off" }),
         )?;
+        line.flag(STORE_ESP, self.store_esp)?;
+        line.flag(IO_CSTATES, self.io_cstates)?;
         line.value(LAPTOP, self.laptop.map(Laptop::name))?;
         line.value(
             HYBRID_SCANOUT,
@@ -1923,6 +2163,8 @@ impl fmt::Display for System {
         line.flag("--panel-backlight", self.panel_backlight)?;
         line.flag("--intel-wifi-wide", self.intel_wifi_wide)?;
         line.flag(NO_INTEL_WIFI_WIDE, self.no_intel_wifi_wide)?;
+        line.flag(INTEL_BLUETOOTH_ROM, self.intel_bluetooth_rom)?;
+        line.flag(INTEL_WIFI_7000, self.intel_wifi_7000)?;
         line.flag("--monitor-trace", self.monitor_trace)?;
         line.flag("--display-trace", self.display_trace)?;
         line.value("--network-check", self.network_check.as_deref())?;

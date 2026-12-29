@@ -290,7 +290,7 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
             .wire
             .switched(target, operation, definition.width)
             .map_err(Error::Codec)?;
-        let token = s.roc_token.checked_add(1).ok_or(Error::NeedsDrain)?;
+        let token = crate::wifi::mediatek::bootstrap::client::radio::next_roc_token(s.roc_token);
         let codec = Self::codec(s);
         let request = codec.roc(target, token, 4000).map_err(Error::Codec)?;
         let abort = codec.abort_roc(target, token).map_err(Error::Codec)?;

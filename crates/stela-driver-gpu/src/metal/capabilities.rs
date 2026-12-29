@@ -367,6 +367,12 @@ pub struct Capabilities {
     /// stencil from copies of the attachments' samples where the pass ends,
     /// and Vulkan's rendering resolves the depth alone.
     pub stencil_follows_depth: bool,
+    /// `supportsExtendedXR10Formats`: an Apple3 device whose `BGR10_XR`
+    /// textures over IOSurfaces ('w30r', a CAMetalLayer's drawables) render
+    /// and sample ([`Device::new_extended_word_texture`]).
+    ///
+    /// [`Device::new_extended_word_texture`]: crate::metal::device::Device::new_extended_word_texture
+    pub extended_range_surfaces: bool,
     counter_sampling: [bool; 5],
     /// Sparse 3D textures, with Vulkan's 3D residency and block shapes.
     sparse_volumes: bool,
@@ -831,6 +837,19 @@ pub fn set_strict_families(strict: bool) {
 /// Whether the boot asked for the strict Apple families.
 pub fn strict_families() -> bool {
     STRICT_FAMILIES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether draws that read one attachment through storage are ordered with a
+/// barrier each, not by their interlock alone ([`set_ordered_blends`]).
+static ORDERED_BLENDS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Says once, before any device exists, whether such draws get a barrier.
+pub fn set_ordered_blends(ordered: bool) {
+    ORDERED_BLENDS.store(ordered, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn ordered_blends() -> bool {
+    ORDERED_BLENDS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// The boot option that keeps a device without multisampled storage images
@@ -1343,6 +1362,7 @@ impl Derivation<'_> {
             fragment_tests,
             stencil_export: limits.stencil_export,
             stencil_follows_depth,
+            extended_range_surfaces: false,
             counter_sampling,
             sparse_volumes,
             sparse_samples,
@@ -1361,6 +1381,19 @@ impl Derivation<'_> {
             },
         };
         capabilities.families = self.families(&capabilities);
+        capabilities.extended_range_surfaces = capabilities.supports_family(GpuFamily::Apple3)
+            && [PixelFormat::Bgr10Xr, PixelFormat::Bgr10XrSrgb]
+                .into_iter()
+                .all(|format| {
+                    let words = format.extended_words().unwrap_or(format);
+                    capabilities.format(format).contains(
+                        FormatCapabilities::READ
+                            | FormatCapabilities::COLOR
+                            | FormatCapabilities::BLEND,
+                    ) && capabilities
+                        .format(words)
+                        .contains(FormatCapabilities::READ | FormatCapabilities::LINEAR)
+                });
         capabilities.gaps = self.gaps;
         capabilities
     }

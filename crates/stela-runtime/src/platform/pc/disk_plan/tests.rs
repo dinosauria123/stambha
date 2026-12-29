@@ -126,7 +126,9 @@ impl Sparse {
 
     /// The disk's GPT blocks, as the picker reads them.
     pub(in crate::platform::pc) fn ends(&self) -> Ends {
-        let [head, tail] = Ends::spans(gpt::geometry(&self.identity)).unwrap();
+        let (primary, backup) = (self.block_at(1), self.block_at(self.last()));
+        let [head, tail] =
+            Ends::spans_for(gpt::geometry(&self.identity), &primary, &backup).unwrap();
         Ends {
             head: self.bytes(head.lba, head.blocks),
             tail: self.bytes(tail.lba, tail.blocks),
@@ -261,6 +263,7 @@ fn layout(block: u64) -> Table {
             ),
         ],
         slots: vec![0, 1, 2, 4, 5],
+        names: Default::default(),
     }
 }
 
@@ -329,7 +332,7 @@ fn written(plan: &Plan) -> Table {
     let info = shared::parse_header(plan.geometry, 1, at(1))
         .unwrap()
         .unwrap();
-    shared::parse_entries(&info, at(2)).unwrap()
+    shared::parse_entries(&info, at(info.entries_lba)).unwrap()
 }
 
 /// `plan` with its table encoded again after `edit`, and its partition
@@ -449,6 +452,8 @@ fn installs_beside(mut disk: Sparse, what: &str) -> Plan {
     let block = geometry.block_bytes as usize;
     let table = gpt::read(&mut disk).unwrap();
     let before = disk.ends();
+    let arrays = before.arrays(geometry);
+    let was_blocks = disk.blocks.clone();
     let made = planned(&disk, &table, free_after(&disk, &table), Mode::Check);
     let (result, lines) = checked(&made, &mut disk);
     assert!(result.is_ok(), "{what}: {result:?}\n{lines:#?}");
@@ -459,7 +464,13 @@ fn installs_beside(mut disk: Sparse, what: &str) -> Plan {
     };
     made.apply(&mut disk)
         .unwrap_or_else(|error| panic!("{what}: {error}"));
-    let [head, tail] = Ends::spans(geometry).unwrap();
+    let gpt_blocks = [
+        (0, 1),
+        (1, 1),
+        (arrays.primary, geometry.entry_blocks()),
+        (arrays.backup, geometry.entry_blocks()),
+        (geometry.blocks - 1, 1),
+    ];
     let (first, end) = (
         made.partition.first_lba,
         made.partition.first_lba + made.partition.blocks,
@@ -469,26 +480,35 @@ fn installs_beside(mut disk: Sparse, what: &str) -> Plan {
             panic!("{what}: {change:?}");
         };
         assert!(
-            lba + blocks <= head.blocks || lba >= tail.lba || (lba >= first && lba + blocks <= end),
+            gpt_blocks.contains(&(lba, blocks)) || (lba >= first && lba + blocks <= end),
             "{what}: {change:?}"
         );
     }
+    // Every block outside the GPT's own and the new partition is as it was.
+    let own = |lba: u64| {
+        gpt_blocks
+            .iter()
+            .any(|&(at, blocks)| (at..at + blocks).contains(&lba))
+            || (first..end).contains(&lba)
+    };
+    for (lba, bytes) in disk.blocks.iter().filter(|(lba, _)| !own(**lba)) {
+        assert_eq!(was_blocks.get(lba), Some(bytes), "{what}: block {lba}");
+    }
     let after = disk.ends();
     assert_eq!(after.head[..block], before.head[..block], "{what}");
-    let entries = geometry.entry_blocks() as usize * block;
-    let array = |ends: &Ends| ends.head[2 * block..2 * block + entries].to_vec();
+    let array = |ends: &Ends| ends.array_at(geometry, arrays.primary).unwrap().to_vec();
     let (was, now) = (array(&before), array(&after));
     let changed: Vec<usize> = (0..128)
         .filter(|slot| was[slot * 128..][..128] != now[slot * 128..][..128])
         .collect();
     assert_eq!(changed.len(), 1, "{what}");
     assert!(was[changed[0] * 128..][..128].iter().all(|&byte| byte == 0));
-    assert_eq!(after.tail[..entries], now[..], "{what}");
+    assert_eq!(after.arrays(geometry), arrays, "{what}");
+    let copy = after.array_at(geometry, arrays.backup);
+    assert_eq!(copy, Some(&now[..]), "{what}");
     let headers = |ends: &Ends| {
-        (
-            ends.head[block..2 * block].to_vec(),
-            ends.tail[entries..].to_vec(),
-        )
+        let (primary, backup) = ends.headers(geometry).unwrap();
+        (primary.to_vec(), backup.to_vec())
     };
     let (was_headers, now_headers) = (headers(&before), headers(&after));
     for (was, now) in [
@@ -554,6 +574,7 @@ fn table_of(partitions: Vec<Partition>) -> Table {
         disk_guid: guid(DISK),
         partitions,
         slots: Vec::new(),
+        names: Default::default(),
     }
 }
 
@@ -1801,6 +1822,27 @@ fn a_disk_each_tool_partitioned_takes_macos() {
 }
 
 #[test]
+fn a_disk_with_old_bytes_after_a_partitions_name_takes_macos() {
+    // A Windows disk whose "Basic data partition" was renamed from a longer
+    // name: the field holds the rest of that name after the NUL.
+    let mut table = pny();
+    let mut name = [0u8; 72];
+    for (bytes, unit) in name
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(format!("{}\0older name", table.partitions[0].name).encode_utf16())
+    {
+        bytes.copy_from_slice(&unit.to_le_bytes());
+    }
+    table.names = vec![(table.partitions[0].unique_guid, name)];
+    let disk = Sparse::laid_out(512, PNY, &table, standard);
+    assert_eq!(disk.block_at(2)[56..128], name);
+    let made = installs_beside(disk, "old bytes after a name");
+    assert_eq!(written(&made).slots, [0, 1, 2]);
+}
+
+#[test]
 fn layouts_a_rewrite_does_not_keep_are_refused_naming_the_field() {
     let table = pny();
     let last = PNY - 1;
@@ -2029,4 +2071,338 @@ fn a_partition_past_a_narrowed_last_usable_is_not_written() {
         "a narrowed last usable LBA",
     );
     assert!(made.partition.first_lba + made.partition.blocks - 1 <= narrowed);
+}
+
+/// Every plan, check line, change and block an ordinary disk ends with,
+/// its entry array at LBA 2, is what 0.6.7 Beta 3 made of it: the digest was
+/// taken with that code.
+#[test]
+fn a_disk_with_its_entry_array_at_lba_2_is_written_as_before() {
+    let mut digest = Sha256::new();
+    let cases: Vec<(u64, u64, Table, bool)> = vec![
+        (512, PNY, pny(), true),
+        (512, PNY, layout(512), false),
+        (512, EVO, table_of(Vec::new()), true),
+        (4096, PNY / 8, layout(4096), false),
+        (4096, BYTES / 4096, table_of(Vec::new()), true),
+    ];
+    for (block, blocks, table, from_1_mib) in cases {
+        let mut disk = Sparse::laid_out(block, blocks, &table, |lba, header: &mut [u8]| {
+            if from_1_mib {
+                fdisk(block)(lba, header)
+            }
+        });
+        let read = gpt::read(&mut disk).unwrap();
+        let made = planned(&disk, &read, free_after(&disk, &read), Mode::Install);
+        digest.update(made.encode());
+        let mut say = |line: &str| digest.update(line.as_bytes());
+        made.apply_saying(&mut disk, &mut say).unwrap();
+        digest.update(format!("{:?}", disk.done).as_bytes());
+        for (lba, bytes) in &disk.blocks {
+            digest.update(lba.to_le_bytes());
+            digest.update(bytes);
+        }
+    }
+    let digest: String = (digest.finalize().iter())
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        digest,
+        "ebef8d080be4e09c251015bd9660bcd3817252135a0db2712fbfdf7109db9a52"
+    );
+}
+
+/// Put `disk`'s entry arrays at these blocks, their headers naming them, as
+/// a tool that chose them does. Old bytes are left in the ordinary places,
+/// and in the blocks between the header and the primary array.
+fn move_arrays(disk: &mut Sparse, primary: u64, backup: u64) {
+    let geometry = gpt::geometry(&disk.identity);
+    let blocks = geometry.entry_blocks();
+    let ordinary = shared::Arrays::ordinary(geometry);
+    for (header_lba, from, to) in [
+        (1, ordinary.primary, primary),
+        (disk.last(), ordinary.backup, backup),
+    ] {
+        let array = disk.bytes(from, blocks);
+        if from != to {
+            disk.put(from, &vec![0x6b; array.len()]);
+        }
+        disk.put(to, &array);
+        let mut header = disk.block_at(header_lba);
+        relabel(&mut header, 72, &to.to_le_bytes());
+        disk.put(header_lba, &header);
+    }
+}
+
+/// The WD Green 120 GB (WDS120G2G0B) of manan61668153's Acer: Windows, its
+/// usable blocks from 1 MiB and the primary's entry array at LBA 2016, just
+/// below them; 60 GB free.
+const WD_GREEN: u64 = 234_441_648;
+
+fn wd_green() -> (Table, Sparse) {
+    let table = table_of(vec![
+        blocks_partition(ESP, 1, 2048, 206_847, "EFI system partition"),
+        blocks_partition(
+            RESERVED,
+            2,
+            206_848,
+            239_615,
+            "Microsoft reserved partition",
+        ),
+        blocks_partition(WINDOWS, 3, 239_616, 104_857_599, "Basic data partition"),
+    ]);
+    let mut disk = Sparse::laid_out(512, WD_GREEN, &table, fdisk(512));
+    move_arrays(&mut disk, 2016, WD_GREEN - 33);
+    (table, disk)
+}
+
+#[test]
+fn a_disk_with_its_entry_array_below_the_first_mib_takes_macos_and_keeps_it() {
+    let (_, disk) = wd_green();
+    let made = installs_beside(disk, "an entry array at LBA 2016");
+    let lbas: Vec<u64> = made.table.iter().map(|write| write.lba).collect();
+    assert_eq!(lbas, [WD_GREEN - 33, WD_GREEN - 1, 2016, 1]);
+    assert_eq!(Plan::decode(&made.encode()).as_ref(), Some(&made));
+    assert_eq!(made.ends.head.len(), 2048 * 512);
+    // The lines name the array where it is.
+    let (_, mut disk) = wd_green();
+    let lines = checked(&made, &mut disk).1;
+    for line in [
+        "PLAN write 4: the primary GPT entries, LBA 2016-2047 (32 blocks, 16384 bytes)",
+        "PASS both GPT copies are whole and alike: headers at LBA 1 and 234441647, 128 entries \
+         of 128 bytes at LBA 2016 and 234441615, usable LBA 2048-234441614, 3 partitions",
+    ] {
+        assert!(lines.iter().any(|said| said == line), "{line}\n{lines:#?}");
+    }
+}
+
+#[test]
+fn entry_arrays_elsewhere_between_header_and_usable_blocks_are_kept_too() {
+    for (block, blocks, primary, backup_back, last_back) in [
+        // The backup's further from its header, the usable blocks ending
+        // before it.
+        (512, PNY, 2, 2048, 4096),
+        (512, PNY, 100, 2048, 4096),
+        // 4096-byte blocks, usable from 1 MiB.
+        (4096, BYTES / 4096, 252, 5, 6),
+        (4096, BYTES / 4096, 6, 300, 512),
+    ] {
+        let last_usable = blocks - last_back;
+        let mut disk = Sparse::laid_out(block, blocks, &table_of(Vec::new()), |lba, header| {
+            fdisk(block)(lba, header);
+            relabel(header, 48, &last_usable.to_le_bytes());
+        });
+        move_arrays(&mut disk, primary, blocks - backup_back);
+        installs_beside(
+            disk,
+            &format!("{block}: arrays at {primary} and -{backup_back}"),
+        );
+    }
+}
+
+#[test]
+fn a_moved_entry_array_that_does_not_add_up_is_refused_as_before() {
+    let (_, mut clean) = wd_green();
+    let read = gpt::read(&mut clean).unwrap();
+    let place = free_after(&clean, &read);
+    let whole = planned(&clean, &read, place, Mode::Install);
+    let last = WD_GREEN - 1;
+    let array = |lba: u64, found| {
+        shared::misplaced(
+            gpt::geometry(
+                &Sparse::laid_out(512, WD_GREEN, &table_of(Vec::new()), standard).identity,
+            ),
+            lba,
+            found,
+        )
+    };
+    let edit_header = |disk: &mut Sparse, lba: u64, at: usize, value: &[u8]| {
+        let mut header = disk.block_at(lba);
+        relabel(&mut header, at, value);
+        disk.put(lba, &header);
+    };
+    type Edit<'a> = Box<dyn Fn(&mut Sparse) + 'a>;
+    let cases: Vec<(&str, Edit<'_>, u64, shared::Unkept)> = vec![
+        (
+            "the primary array reaches into the usable blocks",
+            Box::new(|disk| move_arrays(disk, 2017, last - 32)),
+            1,
+            array(1, 2017),
+        ),
+        (
+            "the usable blocks start inside the array",
+            Box::new(|disk| {
+                for lba in [1, last] {
+                    edit_header(disk, lba, 40, &2040u64.to_le_bytes());
+                }
+            }),
+            1,
+            array(1, 2016),
+        ),
+        (
+            "the primary array lies in a partition",
+            Box::new(|disk| move_arrays(disk, 300_000, last - 32)),
+            1,
+            array(1, 300_000),
+        ),
+        (
+            "the array does not hold what the header says",
+            Box::new(|disk| {
+                let mut entries = disk.block_at(2016);
+                entries[60] ^= 1;
+                disk.put(2016, &entries);
+            }),
+            1,
+            array(1, 2016),
+        ),
+        (
+            "the backup array reaches into the usable blocks",
+            Box::new(|disk| move_arrays(disk, 2016, last - 33)),
+            last,
+            array(last, last - 33),
+        ),
+        (
+            "the backup array reaches over its header",
+            Box::new(|disk| edit_header(disk, last, 72, &(last - 31).to_le_bytes())),
+            last,
+            array(last, last - 31),
+        ),
+        (
+            "64 entries",
+            Box::new(|disk| edit_header(disk, 1, 80, &64u32.to_le_bytes())),
+            1,
+            shared::Unkept::Field {
+                field: "entry count",
+                found: 64,
+                kept: shared::Kept::Exactly(128),
+            },
+        ),
+        (
+            "entries of 256 bytes",
+            Box::new(|disk| edit_header(disk, 1, 84, &256u32.to_le_bytes())),
+            1,
+            shared::Unkept::Field {
+                field: "entry size",
+                found: 256,
+                kept: shared::Kept::Exactly(128),
+            },
+        ),
+        (
+            "another backup header",
+            Box::new(|disk| edit_header(disk, 1, 32, &(last - 100).to_le_bytes())),
+            1,
+            shared::Unkept::Field {
+                field: "other copy's LBA",
+                found: last - 100,
+                kept: shared::Kept::Exactly(last),
+            },
+        ),
+        (
+            "the copies disagree on the usable blocks",
+            Box::new(|disk| edit_header(disk, last, 40, &4096u64.to_le_bytes())),
+            last,
+            shared::Unkept::Disagree {
+                field: "first usable LBA",
+                primary: 2048,
+                backup: 4096,
+            },
+        ),
+    ];
+    for (what, edit, lba, why) in cases {
+        let (_, mut disk) = wd_green();
+        edit(&mut disk);
+        let ends = disk.ends();
+        assert_eq!(
+            plan(&decision(&disk, &ends, Some(&read), place), &mut || guid(
+                NEW
+            )),
+            Err(PlanError::Layout { lba, why }),
+            "{what}"
+        );
+        // A plan made anyway writes nothing.
+        let refused = as_read(&whole, &disk).apply(&mut disk);
+        let expected = error(Step::Check, Some(lba), Cause::Layout(why));
+        assert_eq!(refused, Err(expected), "{what}");
+        assert_eq!(disk.done, [], "{what}");
+    }
+    // Further from its header than the ends reach.
+    let far = MAX_END_BYTES / 512;
+    let mut disk = Sparse::laid_out(512, WD_GREEN, &table_of(Vec::new()), |_, header| {
+        relabel(header, 40, &(2 * far).to_le_bytes())
+    });
+    move_arrays(&mut disk, far, last - 32);
+    let read = gpt::read(&mut disk).unwrap();
+    let (ends, place) = (disk.ends(), free_after(&disk, &read));
+    assert_eq!(ends.head.len(), 34 * 512);
+    assert_eq!(
+        plan(&decision(&disk, &ends, Some(&read), place), &mut || guid(
+            NEW
+        )),
+        Err(PlanError::Layout {
+            lba: 1,
+            why: array(1, far)
+        })
+    );
+    // Whole, but not the primary's copy: the check stops, as for any disk.
+    let (table, mut disk) = wd_green();
+    let mut other = table.clone();
+    other.partitions[0].attributes = 1;
+    let theirs = shared::encode(gpt::geometry(&disk.identity), &other).unwrap();
+    disk.put(last - 32, &theirs[0].bytes);
+    edit_header(
+        &mut disk,
+        last,
+        88,
+        &shared::crc32(&theirs[0].bytes).to_le_bytes(),
+    );
+    let made = planned(&disk, &table, free_after(&disk, &table), Mode::Install);
+    let refused = made.apply(&mut disk).unwrap_err();
+    let copy = Cause::Copies("the backup GPT is not the primary's copy");
+    assert_eq!(refused, error(Step::Check, Some(last - 32), copy));
+    assert_eq!(disk.done, []);
+    // The message a person reads stays.
+    let (_, mut disk) = wd_green();
+    move_arrays(&mut disk, 2017, last - 32);
+    let ends = disk.ends();
+    let place = free_after(&disk, &table);
+    let refused = plan(&decision(&disk, &ends, Some(&table), place), &mut || {
+        guid(NEW)
+    });
+    assert!(
+        refused
+            .unwrap_err()
+            .to_string()
+            .ends_with("its entry array LBA is 2017, where a rewrite keeps 2")
+    );
+}
+
+/// Power lost, or a write that fails, at each of the table's writes leaves
+/// the old table or the new one, whole, wherever the arrays are.
+#[test]
+fn a_stop_at_any_write_of_a_moved_table_leaves_one_whole_table() {
+    let (_, mut clean) = wd_green();
+    let old = gpt::read(&mut clean).unwrap();
+    let made = planned(&clean, &old, free_after(&clean, &old), Mode::Install);
+    let new = written(&made);
+    for (index, write) in made.table.iter().enumerate() {
+        for lost in [false, true] {
+            let (_, mut disk) = wd_green();
+            if lost {
+                disk.lost = write.lba..write.lba + 1;
+            } else {
+                disk.fails_at = Some(write.lba);
+            }
+            assert!(made.apply(&mut disk).is_err(), "{index} {lost}");
+            // The primary's entries are the new table's by its header's turn.
+            let left = if index < 3 { &old } else { &new };
+            assert_eq!(&gpt::read(&mut disk).unwrap(), left, "{index} {lost}");
+        }
+        // Up to this write and no further.
+        let (_, mut disk) = wd_green();
+        for done in &made.table[..=index] {
+            disk.put(done.lba, &done.bytes);
+        }
+        let expected = if index < 2 { &old } else { &new };
+        assert_eq!(&gpt::read(&mut disk).unwrap(), expected, "{index}");
+    }
 }

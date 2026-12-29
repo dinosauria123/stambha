@@ -19,6 +19,19 @@ mod smbios;
 mod wifi;
 use stela_drivers::net::wifi::intel::platform::VARIABLE_DESCRIPTORS;
 
+/// The bytes of RAM the SMBIOS table says are installed, 0 where it does not
+/// say, in the loader once [`read`] captured it.
+static INSTALLED: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of RAM installed as the firmware's SMBIOS table says, in the
+/// loader after [`read`]; the engine has them in the handoff.
+pub(crate) fn installed_ram() -> Option<u64> {
+    match INSTALLED.load(Ordering::Relaxed) {
+        0 => None,
+        bytes => Some(bytes),
+    }
+}
+
 /// At most 4096 siblings per path component; no unbounded directory scans or
 /// variable-length firmware metadata allocations.
 const MAX_DIRECTORY_ENTRIES: usize = 4096;

@@ -4,7 +4,9 @@
 //! size or a refresh rate that macOS was not offered is answered by this
 //! line: the mode was not listed, or it was and the line says what it lost
 //! to.
-use super::{Error, Fits, INTERLACED, ModeInfo, PREFERRED, Port, refresh, size_of_mode};
+use super::{
+    Error, Fits, INTERLACED, ModeInfo, PREFERRED, Port, USER_DEFINED, refresh, size_of_mode,
+};
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -139,6 +141,8 @@ struct Listed {
     size: (u32, u32),
     interlaced: bool,
     preferred: bool,
+    /// Made here, not listed by the driver ([`USER_DEFINED`]).
+    made: bool,
     /// In millihertz.
     refresh: u32,
     verdict: Verdict,
@@ -274,6 +278,7 @@ impl Listing {
                 size: size_of_mode(mode),
                 interlaced: mode.flags & INTERLACED != 0,
                 preferred: mode.kind & PREFERRED != 0,
+                made: mode.kind & USER_DEFINED != 0,
                 refresh: refresh(mode),
                 verdict,
             })
@@ -371,7 +376,7 @@ pub(super) fn follows(
 
 /// EDID's extension tags: CTA-861 and DisplayID.
 const CTA_EXTENSION: u8 = 0x02;
-const DISPLAYID_EXTENSION: u8 = 0x70;
+pub(super) const DISPLAYID_EXTENSION: u8 = 0x70;
 /// A CTA data block's tag for an extended tag in its first byte, and for
 /// a vendor's block, whose first three bytes are its IEEE OUI, low byte
 /// first: HDMI's and the HDMI Forum's.
@@ -391,7 +396,7 @@ const DISPLAYID_UNREAD: [u8; 4] = [0x04, 0x05, 0x06, 0x23];
 const DISPLAYID_FORMULA: [u8; 2] = [0x24, 0x2a];
 /// DisplayID's type I and type VII detailed timing blocks, which Linux
 /// reads.
-const DISPLAYID_DETAILED: [u8; 2] = [0x03, 0x22];
+pub(super) const DISPLAYID_DETAILED: [u8; 2] = [0x03, 0x22];
 
 /// The timing blocks of `edid`'s extensions that Linux lists no mode from
 /// (`drm_edid.c`, `add_displayid_detailed_modes` and `add_cea_modes`): a
@@ -416,7 +421,7 @@ fn unread(edid: &[u8]) -> Vec<Unread> {
 /// revision and its bytes: a section header of four bytes after the
 /// extension's tag, then data blocks of a tag, a revision and a length.
 /// A block past the section ends the read, as Linux's iterator does.
-fn displayid_blocks(extension: &[u8], mut each: impl FnMut(u8, u8, &[u8])) {
+pub(super) fn displayid_blocks(extension: &[u8], mut each: impl FnMut(u8, u8, &[u8])) {
     let end = (5 + usize::from(extension[2])).min(extension.len() - 1);
     let mut at = 5;
     while at + 3 <= end {
@@ -590,7 +595,8 @@ fn hdmi_tmds(edid: &[u8]) -> Option<u32> {
 /// The detailed timings of `edid` for which a connector of `kind` lists
 /// none of `modes`, each with why; the reason is nouveau's where `nouveau`
 /// drives it. A mode of the timing's size and refresh, to half a hertz,
-/// is its own.
+/// is its own, except one made here: a panel's own 60 Hz timing the driver
+/// refused is named beside the 60 Hz one made for it.
 fn missed(edid: &[u8], modes: &[Listed], kind: u32, nouveau: bool) -> Vec<(Timing, Missed)> {
     let tmds = hdmi_tmds(edid);
     timings(edid)
@@ -598,6 +604,7 @@ fn missed(edid: &[u8], modes: &[Listed], kind: u32, nouveau: bool) -> Vec<(Timin
         .filter(|timing| {
             !modes.iter().any(|mode| {
                 !mode.interlaced
+                    && !mode.made
                     && mode.size == timing.size
                     && mode.refresh.abs_diff(timing.refresh) <= 500
             })

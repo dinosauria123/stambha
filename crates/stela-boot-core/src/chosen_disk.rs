@@ -1,11 +1,15 @@
-//! Whether the partition Install macOS chose for the Mac's SSD
-//! (`EFI/stela/disk.cfg`, `SERIAL:GUID`) is still the one to boot.
+//! Whether a partition Install macOS chose for a Mac's SSD
+//! (`EFI/stela/disk.cfg`, one `SERIAL:GUID` per line) is still the one to
+//! boot.
 //!
-//! The USB keeps that record when the disk is later replaced, wiped,
-//! repartitioned or unplugged, and when the USB moves to another PC. Such a
-//! record is stale: the macOS choice is left out, Install macOS chooses a
-//! disk again, and the record is replaced only when a new disk is
-//! confirmed. Only a store that cannot be read on a partition that is
+//! The USB keeps one line per PC whose disk was chosen, so installing on
+//! another PC adds its disk and does not forget earlier PCs: a disk later
+//! replaced, wiped, repartitioned or unplugged is stale, but the USB can
+//! still boot the Mac on another PC (and the PC whose recorded disk is gone
+//! can find its own macOS and record it). A record on this PC that no
+//! longer starts macOS leaves the macOS choice out, Install macOS chooses a
+//! disk again, and the record is kept (another line is added when a new disk
+//! is confirmed). Only a store that cannot be read on a partition that is
 //! otherwise the chosen one, with a Mac system on it, still stops the boot.
 
 use alloc::string::String;
@@ -128,6 +132,115 @@ pub fn adopt(recorded: bool, found: &[bool]) -> Adopted {
         (None, _) => Adopted::None,
         (Some((index, _)), 0) => Adopted::One(index),
         (Some(_), more) => Adopted::Several(more + 1),
+    }
+}
+
+/// What one line of `disk.cfg` is on this PC: its recorded partition
+/// starts macOS, its disk or partition is here but starts no macOS now, or
+/// no disk of this PC is the one recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordState {
+    /// The recorded partition is on this PC and starts macOS.
+    Ready,
+    /// The record names a disk or partition on this PC, but not one that
+    /// starts macOS now: it was wiped, repartitioned, an install did not
+    /// finish, or it could not be read. Keep this line as this PC's choice.
+    Present,
+    /// No disk on this PC is the one recorded: the line belongs to another
+    /// PC (or its disk was unplugged).
+    Absent,
+}
+
+/// What the macOS choice starts from, given the state of each recorded disk
+/// and whether each macOS partition found on this PC starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Picked {
+    /// Recorded disk `n`: the last record on this PC that starts macOS,
+    /// else the last record on this PC that is still here.
+    Record(usize),
+    /// No record names a disk on this PC: the one macOS partition found on
+    /// this PC that starts, by its place among those found.
+    Found(usize),
+    /// No record names a disk on this PC and several macOS partitions on it
+    /// start: none can be told to be the one meant.
+    Several(usize),
+    /// No record names a disk on this PC and no macOS partition here starts.
+    None,
+}
+
+/// What the macOS choice starts from with several records: a record on
+/// this PC keeps the choice even while its disk starts nothing (so an
+/// unfinished or wiped install still offers Install macOS, not another
+/// disk's macOS). Only when every record names another PC's disk is the one
+/// macOS partition found here adopted, as a USB with no record does.
+pub fn pick(records: &[RecordState], found: &[bool]) -> Picked {
+    if let Some((index, _)) = records
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, state)| **state == RecordState::Ready)
+    {
+        return Picked::Record(index);
+    }
+    if let Some((index, _)) = records
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, state)| **state == RecordState::Present)
+    {
+        return Picked::Record(index);
+    }
+    match adopt(false, found) {
+        Adopted::One(index) => Picked::Found(index),
+        Adopted::Several(count) => Picked::Several(count),
+        Adopted::None | Adopted::Recorded => Picked::None,
+    }
+}
+
+/// Why the menu offers no macOS on a PC whose disks do hold a macOS
+/// partition of Stela's. The menu says so in place of "no disk is chosen":
+/// a PC with a whole macOS then showed only Install macOS, which erases it,
+/// and not a word about the partition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotOffered {
+    /// Several partitions start macOS and the USB records none.
+    Several,
+    /// The USB records another disk or partition, which is not there.
+    OtherDisk,
+    /// The partition's install did not finish, or its NVRAM holds it in
+    /// recovery mode.
+    Unfinished,
+    /// The partition holds no installed system.
+    NoSystem,
+    /// What the partition holds could not be read.
+    Unread,
+}
+
+impl NotOffered {
+    /// The two lines the menu shows.
+    pub fn screen(self) -> &'static str {
+        match self {
+            Self::Several => {
+                "This PC has more than one macOS, and this USB does not know which one to \
+                 start.\nIf they are on separate disks, disconnect the other one and start again."
+            }
+            Self::OtherDisk => {
+                "This PC has a macOS partition, but this USB is set up for another one.\nMaking \
+                 the USB again with Stambha lets it find the macOS on this PC."
+            }
+            Self::Unfinished => {
+                "This PC has a macOS partition, but its install did not finish.\nInstall macOS \
+                 can install it again."
+            }
+            Self::NoSystem => {
+                "This PC has a macOS partition, but no installed macOS was found on it.\nInstall \
+                 macOS can install it again."
+            }
+            Self::Unread => {
+                "This PC has a macOS partition, but it could not be read.\nInstall macOS would \
+                 erase it: save the log with `stambha log` and ask for help first."
+            }
+        }
     }
 }
 
@@ -326,6 +439,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_macos_partition_that_is_not_offered_says_why_in_two_short_lines() {
+        for why in [
+            NotOffered::Several,
+            NotOffered::OtherDisk,
+            NotOffered::Unfinished,
+            NotOffered::NoSystem,
+            NotOffered::Unread,
+        ] {
+            let lines: alloc::vec::Vec<_> = why.screen().lines().collect();
+            assert_eq!(lines.len(), 2, "{why:?}");
+            assert!(lines[0].starts_with("This PC has "), "{why:?}");
+            assert!(lines.iter().all(|line| line.len() <= 90), "{lines:?}");
+        }
+    }
+
+    #[test]
     fn a_slow_disk_is_marked_but_not_refused() {
         // The caution (`disk_speed::caution`) is no refusal: a spinning disk
         // of any size and a unique serial can still be chosen.
@@ -433,6 +562,29 @@ mod tests {
         assert_eq!(disk_for(true, Some("A:1"), false), Some("A:1"));
         assert_eq!(disk_for(false, Some("A:1"), false), Some("A:1"));
         assert_eq!(disk_for(false, None, false), None);
+    }
+
+    #[test]
+    fn a_record_on_this_pc_keeps_the_choice_and_another_pcs_record_does_not() {
+        use RecordState::{Absent, Present, Ready};
+        // A USB with records for two PCs picks the one present here, newest
+        // first when several are.
+        assert_eq!(pick(&[Ready, Absent], &[false]), Picked::Record(0));
+        assert_eq!(pick(&[Absent, Ready], &[false]), Picked::Record(1));
+        assert_eq!(pick(&[Ready, Ready], &[false]), Picked::Record(1));
+        // A record that is here but starts nothing still keeps the choice,
+        // so another disk's macOS is not adopted over it.
+        assert_eq!(pick(&[Present, Absent], &[true]), Picked::Record(0));
+        assert_eq!(pick(&[Absent, Present], &[false, true]), Picked::Record(1));
+        // A record that is ready beats a newer one that is only here.
+        assert_eq!(pick(&[Ready, Present], &[false]), Picked::Record(0));
+        // No record names a disk on this PC: the USB adopts the one macOS
+        // on it, as one with no record does.
+        assert_eq!(pick(&[Absent], &[true]), Picked::Found(0));
+        assert_eq!(pick(&[Absent, Absent], &[false, true]), Picked::Found(1));
+        assert_eq!(pick(&[Absent], &[true, false, true]), Picked::Several(2));
+        assert_eq!(pick(&[], &[true]), Picked::Found(0));
+        assert_eq!(pick(&[Absent], &[false]), Picked::None);
     }
 
     #[test]

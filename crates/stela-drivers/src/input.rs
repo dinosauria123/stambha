@@ -17,6 +17,7 @@ pub mod ptp_frames;
 pub mod rmi;
 pub mod sfh;
 pub mod touchpad;
+mod trackstick;
 pub mod virtio;
 
 pub use device::{InputDevice, InputError, Ps2Counters};

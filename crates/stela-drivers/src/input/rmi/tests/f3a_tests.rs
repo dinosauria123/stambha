@@ -116,7 +116,16 @@ fn f3a_empty_count_missing_irq_query_direction_and_late_irq_faults_fail_readines
     let mut d = control_device(&h);
     d.initialize_control().unwrap();
     assert_eq!(d.initialize_f3a(), Err(Error::InterruptLimit));
-    for offset in 1..=4 {
+    // Each read of a start that succeeds, failed in turn.
+    let h = hardware();
+    install(&h, 127);
+    let mut d = control_device(&h);
+    d.initialize_control().unwrap();
+    let before = h.borrow().reads;
+    d.initialize_f3a().unwrap();
+    let reads = h.borrow().reads - before;
+    assert!(reads > 0);
+    for offset in 1..=reads {
         let h = hardware();
         install(&h, 127);
         let mut d = control_device(&h);

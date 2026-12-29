@@ -5058,6 +5058,38 @@ fn storage_draws_of_a_3d_plane_run_on_its_copy() {
     assert_eq!((back.src_offset, back.dst_offset), ([0; 3], [0, 0, 2]));
 }
 
+/// Draws that read one attachment through storage follow each other through
+/// their interlock; `--gpu-order-blends` puts a barrier between each two.
+#[test]
+fn storage_draws_in_a_row_get_barriers_only_where_the_boot_asks() {
+    // One follows what the pass loaded and one goes before what it stores.
+    for (every, barriers) in [(false, 2), (true, 4)] {
+        let color = texture(PixelFormat::Rgba8Unorm);
+        let mut resolver = MockResolver::default();
+        let mut commands = CommandBuffer::new(FEATURES);
+        commands
+            .begin_render(
+                &mut resolver,
+                pass(&color, StoreAction::Store, false),
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        for _ in 0..3 {
+            commands.order_paths(1, 0, every).unwrap();
+        }
+        commands.end_encoding(&mut resolver).unwrap();
+        let recording = commit(commands, &mut resolver, (Semaphore(1), 1));
+        let found = recording
+            .segments
+            .iter()
+            .flat_map(|segment| &segment.commands)
+            .filter(|command| matches!(command, Command::RegionBarrier(_)))
+            .count();
+        assert_eq!(found, barriers, "every={every}");
+    }
+}
+
 /// A set call that binds the value already bound keeps the uploaded table;
 /// any changed value, offset-only changes included, makes it upload again,
 /// and a new encoder's empty bindings always upload.
@@ -5115,4 +5147,35 @@ fn table_rebind_of_the_bound_value_keeps_the_upload() {
         .set_texture(Stage::Vertex, ResourceId::default(), 1)
         .unwrap();
     assert!(!clean(&bindings), "a new encoder's table always uploads");
+}
+
+/// A pass that draws nothing leaves an attachment Metal did not load as
+/// it was, as an Apple GPU does (measured on an M4: a magenta texture stays
+/// magenta), rather than clear it to zero as a pass that draws does.
+#[test]
+fn a_pass_that_draws_nothing_leaves_what_it_did_not_load() {
+    let color = texture(PixelFormat::Rgba8Unorm);
+    let mut resolver = MockResolver::default();
+    let mut commands = CommandBuffer::new(FEATURES);
+    let mut plan = pass(&color, StoreAction::Store, false);
+    let attachment = plan.color[0].as_mut().unwrap();
+    attachment.zeroed = true;
+    attachment.load_op = AttachmentLoadOp::Clear;
+    commands
+        .begin_render(&mut resolver, plan, None, Vec::new())
+        .unwrap();
+    commands.end_encoding(&mut resolver).unwrap();
+    let recording = commit(commands, &mut resolver, (Semaphore(1), 5));
+    let rendering = recording.segments[0]
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            Command::BeginRendering(rendering) => Some(rendering.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        rendering.color[0].unwrap().load_op,
+        AttachmentLoadOp::DontCare
+    );
 }

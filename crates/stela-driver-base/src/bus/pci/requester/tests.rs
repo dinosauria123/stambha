@@ -529,7 +529,7 @@ fn pcix_versioned_bodies_cannot_hide_an_overlapping_capability() {
 }
 
 #[test]
-fn translation_features_require_inactive_controls_and_stopped_pri() {
+fn translation_features_require_inactive_controls() {
     for (id, control, active) in [(ATS, 6, 0x8000), (PRI, 4, 1), (PRI, 4, 2), (PASID, 6, 1)] {
         let mut function = endpoint();
         ext(&mut function, 0x100, id, 1, 0);
@@ -557,9 +557,12 @@ fn translation_features_require_inactive_controls_and_stopped_pri() {
     }
     let mut function = endpoint();
     ext(&mut function, 0x100, PRI, 1, 0);
+    // Disabled without Stopped, as Intel HD Graphics 520 reads.
+    assert_eq!(validate_stopped(&mut function), Ok(()));
+    function.config().write16(0x106, u16::MAX).unwrap();
     assert_eq!(
         validate_stopped(&mut function),
-        Err(ClaimError::Active { offset: 0x106 })
+        Err(ClaimError::ReadFailed { offset: 0x106 })
     );
     for (id, bytes) in [(ATS, 8), (PRI, 16), (PASID, 8)] {
         let mut function = endpoint();

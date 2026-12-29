@@ -248,6 +248,13 @@ fn kind_name(kind: u8) -> &'static str {
 }
 
 impl Memory {
+    /// The bytes installed: every module's size, `None` where the table
+    /// lists none or leaves one's size unsaid.
+    pub fn installed(&self) -> Option<u64> {
+        let known = !self.modules.is_empty() && self.modules.iter().all(|module| module.mib != 0);
+        known.then(|| self.modules.iter().map(|module| module.mib << 20).sum())
+    }
+
     /// Channels: the distinct ones the locators name when every populated
     /// module names one, one for a single module, else unknown.
     pub fn channels(&self) -> Option<usize> {
@@ -770,6 +777,20 @@ mod tests {
             device(8192, 0x1a, 3200, 3200, "ChannelA-DIMM1"),
         ]);
         assert_eq!(shared.channels(), Some(1));
+    }
+
+    #[test]
+    fn the_installed_bytes_are_every_modules_or_unsaid() {
+        let one = |size| device(size, 0x1e, 4267, 4267, "BANK 0");
+        // Soldered RAM is often listed as four chips.
+        let soldered = [one(2048), one(2048), one(2048), one(2048)];
+        assert_eq!(memory_of(&soldered).installed(), Some(8 << 30));
+        // An empty slot adds nothing.
+        assert_eq!(memory_of(&[one(8192), one(0)]).installed(), Some(8 << 30));
+        // A size the firmware does not know, and no module at all.
+        assert_eq!(memory_of(&[one(8192), one(0xffff)]).installed(), None);
+        assert_eq!(memory_of(&[one(0)]).installed(), None);
+        assert_eq!(memory_of(&[]).installed(), None);
     }
 
     fn memory_of(devices: &[Vec<u8>]) -> Memory {

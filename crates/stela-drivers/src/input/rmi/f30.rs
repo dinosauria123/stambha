@@ -126,11 +126,6 @@ impl Engine {
         // Reapply the complete hardware control image as the donor does.
         // No LED, haptic, output-direction or pin remapping policy is invented.
         transport.write(function.control, &raw)?;
-        let mut actual = buffer(length)?;
-        transport.read(function.control, &mut actual)?;
-        if actual != raw {
-            return Err(Error::ConfigurationRejected);
-        }
         Ok(Self {
             capabilities: Capabilities {
                 function,

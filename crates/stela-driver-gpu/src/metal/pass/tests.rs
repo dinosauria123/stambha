@@ -439,3 +439,94 @@ fn tiles_take_apple_sizes() {
         48
     );
 }
+
+#[test]
+fn color_attachments_metal_does_not_load_begin_from_zero() {
+    // An Apple GPU begins them from its tile memory's zeros (measured on
+    // an M4), whatever the texture held and whatever clear color was set.
+    let color = texture(TextureType::D2, PixelFormat::Rgba16Float, 1);
+    let mut memoryless = texture(TextureType::D2, PixelFormat::Bgra8Unorm, 1);
+    memoryless.options.storage_mode = StorageMode::Memoryless;
+    let depth = texture(TextureType::D2, PixelFormat::Depth32Float, 1);
+    let mut descriptor = pass();
+    descriptor.color_attachments[0] = Some(AttachmentDescriptor {
+        load_action: LoadAction::DontCare,
+        ..attachment(target(1, &color), StoreAction::Store, [0.3, 0.6, 0.9, 0.5])
+    });
+    descriptor.color_attachments[1] = Some(AttachmentDescriptor {
+        load_action: LoadAction::DontCare,
+        ..attachment(target(2, &memoryless), StoreAction::DontCare, [1.0; 4])
+    });
+    descriptor.color_attachments[2] = Some(AttachmentDescriptor {
+        load_action: LoadAction::Load,
+        ..attachment(target(3, &color), StoreAction::Store, [1.0; 4])
+    });
+    descriptor.depth_attachment = Some(AttachmentDescriptor {
+        load_action: LoadAction::DontCare,
+        ..attachment(target(4, &depth), StoreAction::DontCare, 1.0)
+    });
+    let plan = render_pass(&capabilities(), &descriptor).unwrap();
+    for index in [0, 1] {
+        let color = plan.color[index].unwrap();
+        assert_eq!(color.load_op, AttachmentLoadOp::Clear);
+        assert_eq!(color.clear, ClearValue::Float([0.0; 4]));
+    }
+    assert_eq!(plan.color[2].unwrap().load_op, AttachmentLoadOp::Load);
+    // Depth begins at the far plane.
+    let depth = plan.depth.unwrap();
+    assert_eq!(depth.load_op, AttachmentLoadOp::Clear);
+    assert!(depth.zeroed);
+    assert_eq!(
+        depth.clear,
+        ClearValue::DepthStencil {
+            depth: 1.0,
+            stencil: 0
+        }
+    );
+    assert!(!plan.color[2].unwrap().zeroed);
+}
+
+#[test]
+fn a_stencil_attachment_metal_does_not_load_begins_from_zero() {
+    let stencil = texture(TextureType::D2, PixelFormat::Stencil8, 1);
+    let mut descriptor = pass();
+    descriptor.stencil_attachment = Some(AttachmentDescriptor {
+        load_action: LoadAction::DontCare,
+        ..attachment(target(1, &stencil), StoreAction::Store, 7)
+    });
+    let plan = render_pass(&capabilities(), &descriptor).unwrap();
+    let stencil = plan.stencil.unwrap();
+    assert_eq!(stencil.load_op, AttachmentLoadOp::Clear);
+    assert_eq!(
+        stencil.clear,
+        ClearValue::DepthStencil {
+            depth: 0.0,
+            stencil: 0
+        }
+    );
+}
+
+#[test]
+fn clears_round_to_the_codes_an_apple_gpu_stores() {
+    // Measured on an M4: 0.3 and 0.5 in 8 bits are 0x4d and 0x80, 0.5 in
+    // a 2-bit alpha is 2 of 3, 0.3 in a half float is 0x34cd.
+    let color = [0.3, 0.6, 0.9, 0.5];
+    let rgba8 = apple_clear(PixelFormat::Rgba8Unorm, color);
+    assert_eq!(
+        rgba8.map(|c| (c * 255.0).round() as u32),
+        [0x4d, 0x99, 0xe5, 0x80]
+    );
+    let rgb10a2 = apple_clear(PixelFormat::Rgb10A2Unorm, color);
+    assert_eq!((rgb10a2[3] * 3.0).round() as u32, 2);
+    let snorm = apple_clear(PixelFormat::Rgba8Snorm, color);
+    assert_eq!((snorm[3] * 127.0).round() as i32, 64);
+    let srgb = apple_clear(PixelFormat::Bgra8UnormSrgb, color);
+    assert_eq!(srgb[..3], color[..3]);
+    let half = apple_clear(PixelFormat::Rgba16Float, color);
+    assert_eq!(half[0] as f32, f32::from_bits(0x3e99a000));
+    assert_eq!(nearest_half(-0.3), -(half[0]));
+    assert_eq!(nearest_half(1e-7), 2.0 / 16_777_216.0);
+    assert_eq!(nearest_half(1e9), 1e9);
+    // Formats without codes keep the color.
+    assert_eq!(apple_clear(PixelFormat::Rgba32Float, color), color);
+}

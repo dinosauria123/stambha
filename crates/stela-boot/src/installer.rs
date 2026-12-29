@@ -173,8 +173,12 @@ impl Disk {
     /// (`disk_plan::Ends`), which Stela's own driver must read too before
     /// the plan writes anything.
     fn ends(&mut self) -> Result<disk_plan::Ends> {
-        let [head, tail] = disk_plan::Ends::spans(self.geometry)
+        let ordinary = disk_plan::Ends::spans(self.geometry)
             .ok_or(refuse!("the disk is too small for a partition table"))?;
+        // As far as the entry arrays its headers name.
+        let (primary, backup) = (self.read(1, 1)?, self.read(self.geometry.blocks - 1, 1)?);
+        let [head, tail] =
+            disk_plan::Ends::spans_for(self.geometry, &primary, &backup).unwrap_or(ordinary);
         Ok(disk_plan::Ends {
             head: self.read(head.lba, head.blocks)?,
             tail: self.read(tail.lba, tail.blocks)?,

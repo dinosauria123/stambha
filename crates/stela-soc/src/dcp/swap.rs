@@ -391,7 +391,7 @@ impl Record {
                 ));
             }
             let format = PixelFormat::from_fourcc(self.format).ok_or(refuse!(
-                "DCP swap surface format is not BGRA, &BGA, RGBA or l10r"
+                "DCP swap surface format is not BGRA, &BGA, RGBA, l10r or w30r"
             ))?;
             (format, self.stride, self.offset)
         };
@@ -775,6 +775,21 @@ pub mod tests {
         }
         bytes[HAS_COMPRESSION] = 1;
         bytes
+    }
+
+    /// A `w30r` surface, a CAMetalLayer's BGR10_XR drawable, is shown as
+    /// its rows of codes; a `w40a` one, whose texels are 64 bits, refuses.
+    #[test]
+    fn opaque_extended_range_surfaces_are_shown_and_wide_ones_refused() {
+        let mut bytes = record(1920, 1080, PixelFormat::Xr10);
+        assert_eq!(&bytes[FORMAT..FORMAT + 4], b"r03w");
+        let surface = Record::parse(&bytes).unwrap().surface(0x4000).unwrap();
+        assert_eq!(
+            (surface.format, surface.stride, surface.iova),
+            (PixelFormat::Xr10, 7680, 0x4000)
+        );
+        bytes[FORMAT..FORMAT + 4].copy_from_slice(b"a04w");
+        assert!(Record::parse(&bytes).unwrap().surface(0x4000).is_err());
     }
 
     /// The planes IOSurface gave a 1280 x 800 and a 2560 x 1440 `&b38`

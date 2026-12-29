@@ -55,6 +55,11 @@ pub enum Control {
     AcpiVideo,
 }
 
+/// The name nouveau gives the backlight of a panel that takes its level over
+/// DisplayPort AUX, by Stela's patch; its other backlights are
+/// `nv_backlight`.
+pub const NOUVEAU_AUX: &str = "nv_edp_backlight";
+
 /// [`choose`]'s pick and the boot log's line saying why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
@@ -70,9 +75,11 @@ pub struct Choice {
 /// leaves the panel to the GPU's driver and its `_BCM` may reach nothing,
 /// or where ACPI has no display output with `_BCL` and `_BCM`
 /// (`acpi_video`); else ACPI video. With `--panel-backlight` (`asked`) the
-/// GPU's own whenever it has one. nouveau's own is taken only when asked,
+/// GPU's own whenever it has one. nouveau's PWM is taken only when asked,
 /// as GSP-RM may refuse its brightness controls, where an NVIDIA-driven
-/// panel's `_BCM` is the firmware's own way.
+/// panel's `_BCM` is the firmware's own way. A panel nouveau dims over
+/// DisplayPort AUX ([`NOUVEAU_AUX`]) answered it, and is the GPU's as any
+/// other: OmAjitJadhav's `_BCM` took 100 of 100 and lit nothing (#149).
 pub fn choose(raw: Option<Raw<'_>>, osi_windows: u8, acpi_video: bool, asked: bool) -> Choice {
     let video = |line: String| Choice {
         control: Control::AcpiVideo,
@@ -101,7 +108,7 @@ pub fn choose(raw: Option<Raw<'_>>, osi_windows: u8, acpi_video: bool, asked: bo
              _BCM is left alone"
         ));
     }
-    if raw.owner.starts_with("nouveau ") {
+    if raw.owner.starts_with("nouveau ") && !raw.name.starts_with(NOUVEAU_AUX) {
         return video(format!(
             "BACKLIGHT keys: {device} takes the brightness keys only with --panel-backlight, so \
              they step ACPI video's _BCM"
@@ -431,6 +438,20 @@ mod tests {
         assert_eq!(
             choose(Some(nouveau), 0x17, true, true).control,
             Control::Native
+        );
+        // One the panel itself takes over AUX is used as any GPU's own.
+        let aux = Raw {
+            name: "nv_edp_backlight1",
+            max: 2047,
+            ..nouveau
+        };
+        assert_eq!(
+            choose(Some(aux), 0x17, true, false).control,
+            Control::Native
+        );
+        assert_eq!(
+            choose(Some(aux), 0x0b, true, false).control,
+            Control::AcpiVideo
         );
     }
 

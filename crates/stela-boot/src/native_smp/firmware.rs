@@ -32,7 +32,6 @@ const CR4_OSXSAVE: u64 = 1 << 18;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Error {
-    NoMpServices,
     ProcessorInventory,
     Topology(topology::Refusal),
     CoreCount,
@@ -50,7 +49,6 @@ pub(crate) enum Error {
 impl Error {
     pub(crate) fn message(self) -> &'static str {
         match self {
-            Self::NoMpServices => "native cores need UEFI MP Services source identity",
             Self::ProcessorInventory => "native processor inventory is invalid",
             Self::Topology(refusal) => match refusal {
                 topology::Refusal::NoBootstrapProcessor => {
@@ -450,9 +448,12 @@ pub(crate) fn capture_inventory() -> Result<(Region, usize), Error> {
 }
 
 pub(crate) fn capture(requested: usize) -> Result<Region, Error> {
-    let handle = boot::get_handle_for_protocol::<MpServices>().map_err(|_| Error::NoMpServices)?;
-    let mp =
-        boot::open_protocol_exclusive::<MpServices>(handle).map_err(|_| Error::NoMpServices)?;
+    let mp = match boot::get_handle_for_protocol::<MpServices>()
+        .and_then(boot::open_protocol_exclusive::<MpServices>)
+    {
+        Ok(mp) => mp,
+        Err(_) => return capture_without_mp(requested),
+    };
     let count = mp
         .get_number_of_processors()
         .map_err(|_| Error::ProcessorInventory)?;
@@ -595,6 +596,81 @@ pub(crate) fn capture(requested: usize) -> Result<Region, Error> {
         .iter()
         .map(|&index| observations[index].ok_or(Error::SnapshotCallback))
         .collect::<Result<_, _>>()?;
+    record(
+        &processors,
+        count.enabled as u32,
+        logical.len(),
+        selected,
+        &snapshots,
+    )
+}
+
+/// The capture on firmware without UEFI MP Services (lunarsheep-125's ASUS
+/// P8Z68-V PRO, a 2011 AMI board with an i7-2600K, which stopped at "native
+/// cores need UEFI MP Services source identity"). No AP can run Stela's
+/// observation before ExitBootServices, so macOS runs on the boot processor
+/// alone; the other processors the ACPI MADT lists get INIT at the handoff
+/// and stay stopped ([`topology::madt_inventory`]), as Linux sends INIT to
+/// every one it lists. Without a usable MADT the inventory is the boot
+/// processor alone and the others are left as the firmware left them.
+fn capture_without_mp(requested: usize) -> Result<Region, Error> {
+    // SAFETY: UEFI executes the loader at CPL0 on the boot processor.
+    let snapshot = unsafe { observe() }?;
+    let bsp = u64::from(snapshot.apic_id().ok_or(Error::ProcessorIdentity)?);
+    let madt = crate::storage::rsdp().and_then(|rsdp| {
+        // SAFETY: the firmware's RSDP, its tables mapped while boot services last.
+        unsafe { stela_runtime::pc::acpi::find(rsdp, b"APIC") }.ok()
+    });
+    let listed = madt.and_then(|madt| topology::madt_inventory(madt, bsp));
+    let from_madt = listed.is_some();
+    let mut processors = listed.unwrap_or_else(|| {
+        alloc::vec![Processor {
+            processor_number: 0,
+            apic_id: bsp,
+            flags: topology::BSP | topology::ENABLED | topology::HEALTHY,
+            topology_version: 1,
+            ..Processor::default()
+        }]
+    });
+    topology::place_by_apic_id(&mut processors, apic_id_shifts());
+    let stopped = processors.len() - 1;
+    crate::output::arguments(format_args!(
+        "HOST PROCESSORS FALLBACK the firmware has no UEFI MP Services: macOS runs on the boot \
+         processor alone (APIC ID {bsp:#x}), slower than on all of them; {}\n",
+        if from_madt {
+            alloc::format!(
+                "the other {stopped} processors the ACPI MADT lists are stopped at the handoff"
+            )
+        } else {
+            alloc::string::String::from(
+                "the ACPI MADT lists no processors here, so the others are left as the firmware left them",
+            )
+        }
+    ));
+    let logical = topology::select(&processors).map_err(Error::Topology)?;
+    if requested == 0 || requested > logical.len() {
+        return Err(Error::CoreCount);
+    }
+    let enabled = processors
+        .iter()
+        .filter(|processor| processor.flags & topology::ENABLED != 0)
+        .count() as u32;
+    record(&processors, enabled, logical.len(), &logical, &[snapshot])
+}
+
+/// Write the capture record into fresh firmware pages: the whole
+/// `processors` inventory, `enabled` of them enabled and `logical` of them
+/// selectable, and the `selected` ones' `snapshots`, slot by slot.
+fn record(
+    processors: &[Processor],
+    enabled: u32,
+    logical: usize,
+    selected: &[usize],
+    snapshots: &[Snapshot],
+) -> Result<Region, Error> {
+    if selected.len() != snapshots.len() || selected.len() > topology::MAX_CORES {
+        return Err(Error::SnapshotCapacity);
+    }
     let pages = record_pages(processors.len()).ok_or(Error::Memory)?;
     let memory = crate::firmware::any_pages(pages).map_err(|_| Error::Memory)?;
     // SAFETY: fresh owned firmware pages; all-zero is valid for this closed
@@ -606,10 +682,10 @@ pub(crate) fn capture(requested: usize) -> Result<Region, Error> {
         capture.magic = MAGIC;
         capture.version = VERSION;
         capture.processor_count = processors.len() as u32;
-        capture.enabled_count = count.enabled as u32;
+        capture.enabled_count = enabled;
         capture.core_count = selected.len() as u32;
-        capture.logical_count = logical.len() as u32;
-        capture.processors.copy_from_slice(&processors);
+        capture.logical_count = logical as u32;
+        capture.processors.copy_from_slice(processors);
         for (slot, &index) in selected.iter().enumerate() {
             capture.selected[slot] = index as u32;
             capture.snapshots[slot] = snapshots[slot];

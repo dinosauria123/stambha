@@ -202,6 +202,39 @@ pub enum Progress {
     Unreadable(String),
 }
 
+/// The span a command buffer stopped in, as a line says it.
+fn stopped(index: usize, count: usize, shape: &str, pipelines: &[String]) -> String {
+    let mut text = format!("span {index} of {count} started and never ended {shape}");
+    if pipelines.is_empty() {
+        text.push_str(", binding no pipeline");
+    } else {
+        let _ = write!(text, ", binding {}", pipelines.join(", "));
+    }
+    text
+}
+
+/// Fault `fault`'s line of command buffer `serial`, which the GPU was
+/// running when it stopped: its driver ended it by a reset of the GPU's
+/// context and so reported it complete, before the next submission said the
+/// device was lost, so it is no unfinished command buffer by then. `None`
+/// unless `progress` shows the span it stopped in.
+pub fn ended_by_reset(fault: u32, serial: u64, progress: &Progress) -> Option<String> {
+    let Progress::Stopped {
+        index,
+        count,
+        shape,
+        pipelines,
+    } = progress
+    else {
+        return None;
+    };
+    Some(format!(
+        "{PREFIX}{fault} command buffer {serial} is the one the GPU was running when it stopped \
+         (its driver ended it by a reset and reported it complete): {}",
+        stopped(*index, *count, shape, pipelines)
+    ))
+}
+
 /// Fault `fault`'s line of command buffer `serial`'s [`Progress`].
 pub fn progress(fault: u32, serial: u64, progress: &Progress) -> String {
     let opening = format!("{PREFIX}{fault} command buffer {serial}");
@@ -214,16 +247,7 @@ pub fn progress(fault: u32, serial: u64, progress: &Progress) -> String {
             count,
             shape,
             pipelines,
-        } => {
-            let mut line =
-                format!("{opening}: span {index} of {count} started and never ended {shape}");
-            if pipelines.is_empty() {
-                line.push_str(", binding no pipeline");
-            } else {
-                let _ = write!(line, ", binding {}", pipelines.join(", "));
-            }
-            line
-        }
+        } => format!("{opening}: {}", stopped(*index, *count, shape, pipelines)),
         Progress::Ended { count } => {
             format!("{opening}: all {count} spans ended (its own work finished)")
         }

@@ -900,6 +900,7 @@ impl BareHost<'_> {
     /// Wait for an interrupt with this core halted, sending queued serial
     /// output meanwhile.
     fn halt_for_interrupt(&mut self) {
+        super::follow_performance();
         crate::native_mmio::shootdown::service();
         local::clear_interrupt();
         // The wait sends queued serial output until an interrupt comes,

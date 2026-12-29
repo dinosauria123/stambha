@@ -17,6 +17,7 @@ use super::{
     Input, cyapa, elan,
     hid_i2c::Interrupt,
     rmi::{self, FunctionReport},
+    trackstick::Trackstick,
 };
 use crate::{
     Clock,
@@ -369,6 +370,10 @@ impl core::fmt::Display for Error {
 pub struct TouchpadInput {
     driver: Driver,
     translator: Translator,
+    /// The TrackPoint on an RMI4 pad's PS/2 port.
+    stick: Option<(rmi::Function, Trackstick)>,
+    /// The buttons of the pad's own pins, the TrackPoint's included.
+    pins: u8,
     clock: Clock,
     pub name: String,
 }
@@ -392,11 +397,20 @@ impl TouchpadInput {
                 .map(|c| Geometry::resolution(c.maximum, c.resolution_per_mm)),
             Driver::Rmi(device) => Some(rmi_geometry(device)),
         };
+        let stick = match &driver {
+            Driver::Rmi(device) => device
+                .f03_capabilities()
+                .next()
+                .map(|capabilities| (capabilities.function, Trackstick::new())),
+            _ => None,
+        };
         Self {
             driver,
             translator: Translator::new(
                 geometry.unwrap_or_else(|| Geometry::new((0, 0), None, None)),
             ),
+            stick,
+            pins: 0,
             clock,
             name,
         }
@@ -466,6 +480,11 @@ impl TouchpadInput {
                     }
                 },
                 Driver::Rmi(device) => {
+                    if let Some((function, stick)) = &mut self.stick
+                        && let Some(byte) = stick.send(now)
+                    {
+                        device.write_f03(*function, byte).map_err(Error::Rmi)?;
+                    }
                     let poll = device.poll_input();
                     let (_, maximum_y) = rmi_maximum(device);
                     let polled = !poll.reports.is_empty();
@@ -489,16 +508,35 @@ impl TouchpadInput {
                                     .map(|c| (c.x, maximum_y.saturating_sub(c.y))),
                             ),
                             FunctionReport::F30(frame) => {
-                                self.translator.buttons(rmi_buttons(&frame.buttons), inputs);
+                                let pressed =
+                                    frame.buttons.iter().map(|b| (b.gpio_index, b.pressed));
+                                self.pins = match &self.stick {
+                                    Some(_) => rmi_stick_buttons_of(pressed),
+                                    None => rmi_buttons_of(pressed),
+                                };
+                                let stick = self.stick.as_ref().map_or(0, |(_, s)| s.buttons());
+                                self.translator.buttons(self.pins | stick, inputs);
+                                continue;
+                            }
+                            FunctionReport::F03(frame) => {
+                                if let Some((_, stick)) = &mut self.stick {
+                                    for byte in frame.received() {
+                                        stick.receive(byte, inputs);
+                                        self.translator
+                                            .buttons(self.pins | stick.buttons(), inputs);
+                                    }
+                                }
                                 continue;
                             }
                             FunctionReport::F3A(frame) => {
                                 let pressed =
                                     frame.buttons.iter().map(|b| (b.gpio_index, b.pressed));
-                                self.translator.buttons(rmi_buttons_of(pressed), inputs);
+                                self.pins = rmi_buttons_of(pressed);
+                                let stick = self.stick.as_ref().map_or(0, |(_, s)| s.buttons());
+                                self.translator.buttons(self.pins | stick, inputs);
                                 continue;
                             }
-                            FunctionReport::F03(_) | FunctionReport::F1A(_) => continue,
+                            FunctionReport::F1A(_) => continue,
                         };
                         self.translator.frame(touch, buttons, now, inputs);
                     }
@@ -553,14 +591,25 @@ fn rmi_maximum(device: &RmiSmbus) -> (u16, u16) {
         .unwrap_or((0, 0))
 }
 
-/// Mouse buttons from F30 GPIO buttons: the first three valid buttons are
-/// left, right and middle, as `rmi_f30_map_gpios` maps them from BTN_LEFT.
-fn rmi_buttons(buttons: &[rmi::f30::Button]) -> u8 {
-    rmi_buttons_of(buttons.iter().map(|b| (b.gpio_index, b.pressed)))
+/// The F30 pins of a TrackPoint's own buttons on a pad that has one
+/// (`TRACKSTICK_RANGE_START` to `TRACKSTICK_RANGE_END`).
+const STICK_PINS: core::ops::Range<u8> = 3..6;
+
+/// [`rmi_buttons_of`] on a pad with a TrackPoint: its buttons, above the pad,
+/// count from left again, as `rmi_f30_map_gpios` maps them.
+fn rmi_stick_buttons_of(buttons: impl Iterator<Item = (u8, bool)> + Clone) -> u8 {
+    let of = |stick: bool| {
+        rmi_buttons_of(
+            buttons
+                .clone()
+                .filter(move |(pin, _)| STICK_PINS.contains(pin) == stick),
+        )
+    };
+    of(false) | of(true)
 }
 
-/// Mouse buttons from GPIO buttons in their pin order, the first three left,
-/// right and middle.
+/// Mouse buttons from F30 or F3A GPIO buttons in their pin order, the first
+/// three left, right and middle, as `rmi_f30_map_gpios` maps them.
 fn rmi_buttons_of(buttons: impl Iterator<Item = (u8, bool)>) -> u8 {
     buttons
         .take(3)
@@ -756,6 +805,14 @@ mod tests {
         assert_eq!(pressed(&[(0, true)]), 1);
         assert_eq!(pressed(&[(2, false), (5, true)]), 2);
         assert_eq!(pressed(&[(0, true), (1, true), (2, true), (3, true)]), 7);
+    }
+
+    #[test]
+    fn a_trackpoints_buttons_count_from_left_beside_the_pads() {
+        let pressed = |pins: &[(u8, bool)]| rmi_stick_buttons_of(pins.iter().copied());
+        let pins = |held: u8| [0, 3, 4, 5].map(|pin| (pin, pin == held));
+        assert_eq!([0, 3, 4, 5].map(|held| pressed(&pins(held))), [1, 1, 2, 4]);
+        assert_eq!(pressed(&pins(7)), 0);
     }
 
     #[test]

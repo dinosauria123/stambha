@@ -1096,12 +1096,13 @@ mod attach {
     }
 
     /// What the namespace and tables say about memory around the root
-    /// bridge `root`: its `_CRS` windows, and as claims every other present
-    /// device's `_CRS` memory (other root bridges' windows included), the
-    /// ranges the remapping, ECAM, interrupt controller and timer tables
-    /// list, and x86's fixed decode. Linux's PNP system driver reserves the
-    /// motherboard resources among those claims. A `_CRS` that cannot be
-    /// read refuses, naming its device: what it holds is unknown.
+    /// bridge `root`: its `_CRS` windows, the windows of the other root
+    /// bridges apart (a PC with two root bridges may declare the same
+    /// window for both), and as claims every other present device's `_CRS`
+    /// memory, the ranges the remapping, ECAM, interrupt controller and
+    /// timer tables list, and x86's fixed decode. Linux's PNP system driver
+    /// reserves the motherboard resources among those claims. A `_CRS` that
+    /// cannot be read refuses, naming its device: what it holds is unknown.
     fn firmware_view(session: &Session, root: Handle<'_>) -> Result<placement::Firmware, String> {
         let name = |device: Handle<'_>| device.path().unwrap_or_else(|_| String::from("a device"));
         let crs = |device: Handle<'_>| -> Result<Option<Vec<placement::AcpiMemory>>, String> {
@@ -1136,12 +1137,25 @@ mod attach {
         let devices = session
             .all_devices()
             .map_err(|error| format!("the namespace's device walk: {error}"))?;
+        let mut roots = Vec::new();
+        for id in ["PNP0A08", "PNP0A03"] {
+            roots.extend(
+                session
+                    .devices(id)
+                    .map_err(|error| format!("the namespace's root bridges: {error}"))?,
+            );
+        }
         for device in devices {
             if device == root {
                 continue;
             }
+            let bridge = roots.contains(&device);
             for memory in crs(device)?.into_iter().flatten() {
-                firmware.claimed.extend(memory.claim);
+                if bridge && memory.producer {
+                    firmware.others.extend(memory.claim);
+                } else {
+                    firmware.claimed.extend(memory.claim);
+                }
             }
         }
         for signature in [b"DMAR", b"IVRS", b"MCFG", b"APIC", b"HPET"] {

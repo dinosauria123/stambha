@@ -339,9 +339,15 @@ pub struct AirCompiler {
     /// A call that would wait in its turn for a job's use of LLVM waits
     /// for this job, which runs after it, instead.
     waiting: Waiting,
-    /// Keys whose compilation outside the lock failed: they compile in the
-    /// call, whose failure is then the call's.
+    /// Keys whose compilation outside the lock failed for want of memory,
+    /// and reflections that failed there: they run in the call, whose
+    /// failure is then the call's.
     failed: alloc::collections::BTreeSet<[u8; 32]>,
+    /// Compilations the service refused, by key. A key names all a
+    /// compilation reads, so its refusal stays true: a call that asks again,
+    /// as every commit that draws with the shader does, has its answer from
+    /// here instead of compiling to the same refusal.
+    refused: BTreeMap<[u8; 32], (Error, Refusal)>,
     lock: alloc::sync::Arc<CompileLock>,
     /// What a holder of the compile lock runs while another holds it.
     relax: fn(),
@@ -372,6 +378,10 @@ pub struct AirCompiler {
 /// Keys [`AirCompiler::compiled_keys`] remembers; past this it forgets them
 /// all, which only undercounts `recompiled` for a while.
 const COMPILED_KEYS: usize = 1 << 14;
+
+/// Refusals [`AirCompiler::refused`] remembers; past this it forgets them
+/// all, which costs one more compilation each.
+const REFUSALS: usize = 1 << 10;
 
 /// Where a compilation's serialized NIR goes for the next boot, by key.
 pub type Persist = fn(&[u8; 32], &[u8]);
@@ -485,6 +495,7 @@ impl AirCompiler {
             listed: None,
             waiting: Waiting::default(),
             failed: alloc::collections::BTreeSet::new(),
+            refused: BTreeMap::new(),
             lock: alloc::sync::Arc::new(CompileLock::new()),
             relax: core::hint::spin_loop,
             reflected: 0,
@@ -643,11 +654,25 @@ impl AirCompiler {
                     unsafe { release_nir(self.service.release, code) };
                 }
             }
-            Err(()) => {
+            // Memory may do for the call's own try.
+            Err((Error::OutOfMemory, _)) => {
                 self.failed.insert(key);
             }
+            Err((error, refusal)) => self.remember_refusal(key, error, refusal),
         }
         self.release_doomed();
+    }
+
+    /// Keeps the service's refusal of `key` for the calls that ask again,
+    /// unless memory ran short, which passes.
+    fn remember_refusal(&mut self, key: [u8; 32], error: Error, refusal: Refusal) {
+        if error == Error::OutOfMemory {
+            return;
+        }
+        if self.refused.len() >= REFUSALS {
+            self.refused.clear();
+        }
+        self.refused.insert(key, (error, refusal));
     }
 
     /// Holds the compile lock for a use of LLVM in a call's turn: LLVM is
@@ -1389,10 +1414,12 @@ impl AirCompiler {
         // no stored NIR deserializes. A call that goes on past a deferral,
         // as a commit does to find every compilation it misses, leaves a
         // job for each, up to a bound; past it, and for a key whose job
-        // failed, it does nothing in a turn whose work does not stay.
+        // failed or was refused, it does nothing in a turn whose work does
+        // not stay.
         if self.deferring {
             if let Some(key) = job.key
                 && !self.failed.contains(&key)
+                && !self.refused.contains_key(&key)
                 && self.deferred.len() < LEFT_PER_CALL
                 && !self.deferred.iter().any(|left| left.key == Some(key))
             {
@@ -1407,6 +1434,10 @@ impl AirCompiler {
             if self.deferred() {
                 return Err(DEFERRED);
             }
+        }
+        if let Some((error, refusal)) = job.key.and_then(|key| self.refused.get(&key)) {
+            self.refusal = Some(refusal.clone());
+            return Err(*error);
         }
         if let Some((shader, bytes)) = self.restore(&job) {
             let key = job.key.expect("restored by its key");
@@ -1438,7 +1469,14 @@ impl AirCompiler {
                 }
                 Ok(shader)
             }
-            Err(error) => Err(refuse(&mut self.refusal, entry, &error)),
+            Err(error) => {
+                let (error, refusal) = refusal_of(entry, &error);
+                self.refusal = Some(refusal.clone());
+                if let Some(key) = job.key {
+                    self.remember_refusal(key, error, refusal);
+                }
+                Err(error)
+            }
         }
     }
 
@@ -1790,10 +1828,10 @@ fn reflection_digest(key: &ReflectionKey) -> [u8; 32] {
 }
 
 /// What a deferred [`CompileJob`] made, for [`AirCompiler::adopt`]: the
-/// shader with its NIR's bytes, or a failure the call's next run repeats.
+/// shader with its NIR's bytes, or the refusal the call's next run answers.
 pub struct Finished {
     key: [u8; 32],
-    result: core::result::Result<(CompiledShader, usize), ()>,
+    result: core::result::Result<(CompiledShader, usize), (Error, Refusal)>,
     /// Its NIR, serialized for the next boot, when that keeps it.
     serialized: Option<Vec<u8>>,
     /// Deserialized rather than compiled: `true` from this boot's NIR,
@@ -1828,7 +1866,7 @@ impl CompileJob {
         };
         Finished {
             key: self.key.expect("a deferred compilation has its key"),
-            result: result.map_err(|_| ()),
+            result: result.map_err(|error| refusal_of(&self.name, &error)),
             serialized,
             restored: None,
         }
@@ -2428,13 +2466,20 @@ impl Selected<'_> {
 
 /// Records the service's refusal and names what it refused.
 fn refuse(refusal: &mut Option<Refusal>, entry: &str, error: &ffi::AirError) -> Error {
+    let (error, told) = refusal_of(entry, error);
+    *refusal = Some(told);
+    error
+}
+
+/// What the service's refusal of `entry` fails a call with, and its account.
+fn refusal_of(entry: &str, error: &ffi::AirError) -> (Error, Refusal) {
     use ffi::kind;
-    *refusal = Some(Refusal {
+    let refusal = Refusal {
         entry: entry.to_string(),
         instruction: error.instruction,
         detail: error.detail(),
-    });
-    match error.kind {
+    };
+    let error = match error.kind {
         kind::INPUT => Error::Invalid("compiler request"),
         kind::ALLOCATION => Error::OutOfMemory,
         unsupported => Error::Unsupported(match unsupported {
@@ -2451,7 +2496,8 @@ fn refuse(refusal: &mut Option<Refusal>, entry: &str, error: &ffi::AirError) -> 
             kind::LIMIT => "AIR beyond the compiler's limits",
             _ => "AIR",
         }),
-    }
+    };
+    (error, refusal)
 }
 
 /// The first `count` of a reflection's rows.

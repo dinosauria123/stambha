@@ -70,7 +70,7 @@ use core::{
     mem::ManuallyDrop,
     num::NonZeroU64,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use physical::{Extensions, FeatureChain};
 use stela_contracts::gate::MemoryRange;
@@ -606,6 +606,27 @@ struct Executables {
     representations: bool,
 }
 
+/// On a small shared ANV heap, a 64 MiB block per pool reserves a large
+/// part of Linux's page allowance. During Setup on an 8 GiB PC, four
+/// such blocks held only 91 MiB of placements. Use the pinned system
+/// block size there, including when planning a deferred allocation.
+/// A device with separate heaps or dedicated VRAM keeps its policy.
+fn small_anv_heap(snapshot: &PhysicalDevice) -> bool {
+    snapshot.identity.driver_id == DriverId::IntelOpenSourceMesa
+        && snapshot.identity.device_type == super::vulkan::PhysicalDeviceType::IntegratedGpu
+        && matches!(snapshot.memory.heaps.as_slice(), [heap] if heap.size < 2 << 30)
+}
+
+/// Whether the device's pools are small ones: on a PC planned for low
+/// memory (`low`, [`crate::share::low_memory`]), and nowhere else, beside a
+/// [`small_anv_heap`], or RADV on an integrated GPU, whose buffers are pages
+/// of the same share.
+fn small_pools(snapshot: &PhysicalDevice, low: bool) -> bool {
+    let radv = snapshot.identity.driver_id == DriverId::MesaRadv
+        && snapshot.identity.device_type == super::vulkan::PhysicalDeviceType::IntegratedGpu;
+    low && (radv || small_anv_heap(snapshot))
+}
+
 /// Whether the fault dump may ask `driver` for a pipeline's internal
 /// representations, which Stela's pipelines are created without asking to
 /// capture: NVK answers them (Mesa patch 0043), while the Vulkan spec makes
@@ -771,6 +792,9 @@ pub struct NativeBackend {
     mappings: BTreeMap<u64, Mapping>,
     /// What each [`Memory`] value names, and the blocks resources share.
     memories: memory::Memories,
+    /// Resources share small blocks, and only small ones do
+    /// ([`small_pools`]).
+    small_pools: bool,
     exporter: ManuallyDrop<Arc<dyn MemoryExporter>>,
     /// The driver work calls do outside the service's turn: imports'
     /// exports and allocations, and frees of evicted kept imports.
@@ -994,6 +1018,7 @@ impl NativeBackend {
             }
         }
         let memories = memory::Memories::new(snapshot.limits.buffer_image_granularity);
+        let small_pools = small_pools(&snapshot, crate::share::low_memory());
         let zeroing = zero::Zeroing::new(snapshot.limits.max_buffer_size, loader.log);
         let exporter: Arc<dyn MemoryExporter> = Arc::from(exporter);
         // SAFETY: `physical` came from this instance.
@@ -1026,6 +1051,7 @@ impl NativeBackend {
             unsignaled: Vec::new(),
             mappings: BTreeMap::new(),
             memories,
+            small_pools,
             outside,
             exporter: ManuallyDrop::new(exporter),
             imports: BTreeMap::new(),
@@ -1060,6 +1086,13 @@ impl NativeBackend {
             idle: IdleProof::Unknown,
             idle_waited: 0,
         };
+        if small_pools {
+            let block = blocks::block_bytes(backend.snapshot.memory.heaps[0].size, false);
+            (loader.log)(&format!(
+                "shared heap of a PC short of memory: {} KiB blocks, trim spares on shortage",
+                block >> 10
+            ));
+        }
         // Dropping a partly built backend destroys what was created.
         let kernels = kernels?;
         backend.create_layout(family)?;
@@ -1354,6 +1387,7 @@ impl NativeBackend {
                     let memory = self.memories.insert(memory::Allocation::Whole {
                         memory: device_memory,
                         resource: false,
+                        bytes: size,
                     });
                     if let Err(error) = self.zero_range(device_memory, 0, size) {
                         self.free_memory(memory);
@@ -1452,6 +1486,7 @@ impl NativeBackend {
         let memory = self.memories.insert(memory::Allocation::Whole {
             memory: made.memory,
             resource: true,
+            bytes: made.size,
         });
         let adopted = (self.ticks)();
         let result = self.adopt_image(image, info);
@@ -1513,6 +1548,7 @@ impl NativeBackend {
     ) -> Vec<Candidate> {
         let memory = &self.snapshot.memory;
         let atom = self.snapshot.limits.non_coherent_atom_size.max(1);
+        let small = self.small_pools;
         objects::memory_candidates(memory, requirements.memory_type_bits, request)
             .into_iter()
             .map(|index| {
@@ -1524,13 +1560,39 @@ impl NativeBackend {
                 let device_local =
                     properties.contains(super::vulkan::MemoryProperties::DEVICE_LOCAL);
                 let coherent = properties.contains(super::vulkan::MemoryProperties::HOST_COHERENT);
+                let block_bytes = blocks::block_bytes(heap, device_local && !small);
                 Candidate {
                     memory_type: index,
-                    block_bytes: blocks::block_bytes(heap, device_local),
+                    block_bytes,
+                    placed_bytes: blocks::placed_bytes(block_bytes, small),
                     atom: if request.mapped && !coherent { atom } else { 1 },
                 }
             })
             .collect()
+    }
+
+    /// The driver's memory [`Self::allocate_resource`] would add for a
+    /// resource of `requirements`: none for a place in a block that has
+    /// room, a new block's, or the resource's own.
+    fn growth_bytes(
+        &self,
+        requirements: vk::MemoryRequirements,
+        resource: Resource,
+        request: MemoryRequest,
+    ) -> u64 {
+        let needs = Needs {
+            size: requirements.size,
+            alignment: requirements.alignment.max(resource.alignment),
+            tiling: resource.tiling,
+            own: resource.own,
+        };
+        let candidates = self.candidates(requirements, request);
+        let blocks = &self.memories.blocks;
+        match blocks.growth(needs, request.mapped, &candidates) {
+            blocks::Growth::None => 0,
+            blocks::Growth::Block(candidate) => candidate.block_bytes,
+            blocks::Growth::Own(_) => requirements.size,
+        }
     }
 
     /// Memory for a buffer or image of `requirements`: a place in a block,
@@ -1579,6 +1641,7 @@ impl NativeBackend {
                 let memory = self.memories.insert(memory::Allocation::Whole {
                     memory: own,
                     resource: true,
+                    bytes: requirements.size,
                 });
                 Ok((memory, own, 0, requirements.size))
             }
@@ -1635,6 +1698,7 @@ impl NativeBackend {
         self.memories.insert(memory::Allocation::Whole {
             memory,
             resource: false,
+            bytes: 0,
         })
     }
 
@@ -1667,6 +1731,7 @@ impl NativeBackend {
             return Ok(self.memories.insert(memory::Allocation::Whole {
                 memory: kept.memory,
                 resource: false,
+                bytes: 0,
             }));
         }
         let exported = self.exporter.export(ranges)?;
@@ -1696,7 +1761,9 @@ impl NativeBackend {
             self.image_dedicated.remove(&raw(memory));
             self.foreign.remove(&raw(memory));
         }
-        if let memory::Allocation::Whole { memory, resource } = allocation
+        if let memory::Allocation::Whole {
+            memory, resource, ..
+        } = allocation
             && let Some((exported, token, ranges)) = self.imports.remove(&raw(memory))
         {
             if resource {
@@ -1710,11 +1777,17 @@ impl NativeBackend {
                 self.free_after_turn(Freed {
                     memory: evicted.memory,
                     exported: Some(evicted.exported),
+                    bytes: 0,
                 });
             }
             return;
         }
-        if let memory::Allocation::Whole { memory, resource } = allocation {
+        if let memory::Allocation::Whole {
+            memory,
+            resource,
+            bytes,
+        } = allocation
+        {
             if resource {
                 self.memories.blocks.release_own();
             }
@@ -1723,6 +1796,7 @@ impl NativeBackend {
             self.free_after_turn(Freed {
                 memory,
                 exported: None,
+                bytes,
             });
             return;
         }
@@ -2310,6 +2384,7 @@ impl Drop for NativeBackend {
         let kept = self.import_cache.drain().map(|kept| Freed {
             memory: kept.memory,
             exported: Some(kept.exported),
+            bytes: 0,
         });
         let Upkeep {
             frees,
@@ -2446,6 +2521,8 @@ unsafe impl Send for MadeImport {}
 struct Freed {
     memory: vk::DeviceMemory,
     exported: Option<ExportedMemory>,
+    /// The driver's memory that comes free with it; zero for an import.
+    bytes: u64,
 }
 
 // SAFETY: as for `MadeImport`; frees pass between processors only through
@@ -2485,6 +2562,8 @@ pub(crate) struct NativeOutside {
     state: UnsafeCell<Upkeep>,
     locked: AtomicBool,
     frees_count: AtomicU32,
+    /// The driver's memory the waiting frees still hold.
+    frees_bytes: AtomicU64,
     spares_count: AtomicU32,
     doomed_count: AtomicU32,
     /// A service runs the work after its calls' turns.
@@ -2531,6 +2610,7 @@ impl NativeOutside {
             state: UnsafeCell::new(Upkeep::default()),
             locked: AtomicBool::new(false),
             frees_count: AtomicU32::new(0),
+            frees_bytes: AtomicU64::new(0),
             spares_count: AtomicU32::new(0),
             doomed_count: AtomicU32::new(0),
             enabled: AtomicBool::new(false),
@@ -2619,6 +2699,10 @@ impl NativeOutside {
         let result = body(state);
         self.frees_count
             .store(state.frees.len() as u32, Ordering::Release);
+        self.frees_bytes.store(
+            state.frees.iter().map(|freed| freed.bytes).sum(),
+            Ordering::Release,
+        );
         self.spares_count
             .store(state.spares.len() as u32, Ordering::Release);
         self.doomed_count
@@ -2877,6 +2961,60 @@ impl Backend for NativeBackend {
         })
     }
 
+    fn memory_held(&self) -> Option<u64> {
+        Some(self.memories.held() + self.outside.frees_bytes.load(Ordering::Acquire))
+    }
+
+    fn buffer_growth(&mut self, info: &BufferInfo, request: MemoryRequest) -> Result<u64> {
+        let (needs, own) = objects::buffer(info, |create| {
+            let info = vk::DeviceBufferMemoryRequirements::default().create_info(create);
+            let mut dedicated = vk::MemoryDedicatedRequirements::default();
+            let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+            // SAFETY: the create info and the chain outlive the call.
+            unsafe {
+                self.device
+                    .get_device_buffer_memory_requirements(&info, &mut requirements)
+            };
+            let needs = requirements.memory_requirements;
+            Ok((needs, own(&dedicated)))
+        })?;
+        let resource = Resource {
+            tiling: Tiling::Linear,
+            alignment: LINEAR_PLACEMENT,
+            own,
+        };
+        Ok(self.growth_bytes(needs, resource, request))
+    }
+
+    fn image_growth(&mut self, info: &ImageInfo, request: MemoryRequest) -> Result<u64> {
+        // Made by a job for this call: its memory is allocated already.
+        if self.premade.holds(&premade::image_key(info, request)) {
+            return Ok(0);
+        }
+        let (needs, own) = objects::image(info, |create| {
+            let info = vk::DeviceImageMemoryRequirements::default().create_info(create);
+            let mut dedicated = vk::MemoryDedicatedRequirements::default();
+            let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+            // SAFETY: the create info and the chain outlive the call.
+            unsafe {
+                self.device
+                    .get_device_image_memory_requirements(&info, &mut requirements)
+            };
+            let needs = requirements.memory_requirements;
+            Ok((needs, own(&dedicated)))
+        })?;
+        let tiling = match info.tiling {
+            super::vulkan::ImageTiling::Optimal => Tiling::Optimal,
+            _ => Tiling::Linear,
+        };
+        let resource = Resource {
+            tiling,
+            alignment: 1,
+            own,
+        };
+        Ok(self.growth_bytes(needs, resource, request))
+    }
+
     fn create_buffer(
         &mut self,
         info: &BufferInfo,
@@ -2960,6 +3098,7 @@ impl Backend for NativeBackend {
         Ok(self.memories.insert(memory::Allocation::Whole {
             memory,
             resource: false,
+            bytes: 0,
         }))
     }
 
@@ -3865,6 +4004,30 @@ impl Backend for NativeBackend {
         self.memories.blocks.report()
     }
 
+    fn trim_spare_blocks(&mut self) -> u64 {
+        if !self.small_pools {
+            return 0;
+        }
+        let mut source = memory::Allocator {
+            device: &self.device,
+            types: &self.snapshot.memory.types,
+            mappings: &mut self.mappings,
+            zeroing: &mut self.zeroing,
+            mapped: false,
+            dedicated: None,
+        };
+        let spares = self.memories.blocks.release_spares(&mut source);
+        // Memory of a resource's own that waits to be freed after the turn
+        // is what the allocation is short of too.
+        let waiting = self.outside.frees_bytes.load(Ordering::Acquire);
+        while self.outside.frees_bytes.load(Ordering::Acquire) != 0 {
+            if self.outside.run_frees() == 0 {
+                break;
+            }
+        }
+        spares + waiting.saturating_sub(self.outside.frees_bytes.load(Ordering::Acquire))
+    }
+
     fn whole_memory(&self, memory: Memory) -> bool {
         self.memories
             .resolve(memory)
@@ -3948,7 +4111,12 @@ fn flush(
     // call; the queue is used only by this backend.
     let submitted = unsafe { device.queue_submit2(queue, pending, vk::Fence::null()) };
     pending.clear();
-    submitted.map_err(failure)
+    submitted.map_err(|result| match result {
+        // A command buffer of the call before the one i915 never saw may
+        // run, and submitting them all again would run it twice.
+        vk::Result::NOT_READY => Error::DeviceLost,
+        result => failure(result),
+    })
 }
 
 /// Keep the Vulkan packet for a single ordinary segment on the stack.
@@ -3973,7 +4141,15 @@ fn submit_single_segment(
         .signal_semaphore_infos(signal.as_slice())];
     // SAFETY: the backend owns the queue and recorded buffer. All packet
     // arrays stay alive for the call, which consumes their contents.
-    Some(unsafe { device.queue_submit2(queue, &submits, vk::Fence::null()) }.map_err(failure))
+    let submitted = unsafe { device.queue_submit2(queue, &submits, vk::Fence::null()) };
+    Some(submitted.map_err(|result| match result {
+        // ANV's answer to an execbuf that never reached i915 (Mesa patch
+        // 0050). Only this one command buffer was in the call, so nothing
+        // of the submission runs; a part of a longer one might, and that
+        // one's loss stays a loss ([`flush`]).
+        vk::Result::NOT_READY => Error::NotTaken,
+        result => failure(result),
+    }))
 }
 
 impl NativeBackend {

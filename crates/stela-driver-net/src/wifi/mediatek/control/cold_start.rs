@@ -1,21 +1,34 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
 // Copyright (C) 2023 MediaTek Inc.
 // Copyright (C) 2016 Felix Fietkau <nbd@nbd.name>
-//! Initial MT7925 WLAN reset from Linux mt792x_wfsys_reset_default. This private
+//! Initial WLAN reset from Linux mt792x_wfsys_reset_default. This private
 //! install step provides neither runtime recovery nor shared reset permission.
 use super::{BarIo, Control, Error, Observation};
 use crate::wifi::mediatek::identity::Chip;
 use stela_driver_base::stepped::until;
 
 const WFSYS: u32 = 0x7c000140;
-/// `mt792x_wfsys_reset`'s address on the MT7921 family, MT7902 among them.
+/// `mt792x_wfsys_reset`'s address on the MT7921 family (`is_connac2`): the
+/// MT7902, MT7920, MT7921 and MT7922.
 pub(super) const WFSYS_MT7921: u32 = 0x18000140;
 const RESET_B: u32 = 1;
 const INIT_DONE: u32 = 1 << 4;
 
 impl<I: BarIo> Control<I> {
+    /// The chip's WLAN subsystem reset register.
+    pub(super) fn wfsys(&self) -> u32 {
+        if self.registers.chip() == Chip::Mt7925 {
+            WFSYS
+        } else {
+            WFSYS_MT7921
+        }
+    }
+    /// The WLAN subsystem reset `mt7921_pci_probe` and `mt7925_pci_probe`
+    /// give every chip once the driver owns it, before its DMA is set up:
+    /// an earlier system can leave the subsystem running or its WFDMA busy.
+    ///
     /// # Safety
-    /// This is the initial exclusive MT7925 WLAN install epoch, before
+    /// This is the initial exclusive WLAN install epoch, before
     /// any rings/engine publication, with no old WLAN firmware/DMA/IRQ users.
     /// External shared power/reset operations still require retirement of all
     /// affected functions; this WLAN observation grants no such permission.
@@ -23,13 +36,6 @@ impl<I: BarIo> Control<I> {
         &mut self,
     ) -> Result<Observation, Error> {
         self.guard(true)?;
-        // MT7902 as mt7921e's probe does since "fix possible probe failure
-        // after reboot": a warm restart leaves its WFDMA busy otherwise.
-        let wfsys = match self.registers.chip() {
-            Chip::Mt7925 => WFSYS,
-            Chip::Mt7902 => WFSYS_MT7921,
-            _ => return Err(Error::InitialResetRefused),
-        };
         if self.initial_reset_attempted {
             return Err(Error::InitialResetRefused);
         }
@@ -37,6 +43,7 @@ impl<I: BarIo> Control<I> {
         // also enters terminal quarantine before the first ownership request.
         self.initial_reset_attempted = true;
         self.dma_stopped = false;
+        let wfsys = self.wfsys();
         let result = self.reset_wfsys(wfsys).await;
         self.finish(result)
     }
@@ -69,6 +76,62 @@ impl<I: BarIo> Control<I> {
         }
         unreachable!("the final failed observation returns above")
     }
+
+    /// Linux's `mt7921_pci_shutdown` and `mt7925_pci_shutdown`, which run
+    /// `remove` before every reboot and power-off: `__mt792x_mcu_drv_pmctrl`
+    /// (the driver owns the chip), `mt792x_dma_cleanup` (WFDMA stopped, its
+    /// logic reset) and `mt792x_wfsys_reset` (the WLAN subsystem, its
+    /// firmware with it, reset), so the next system does not find this
+    /// boot's firmware running. Whether that keeps an MT7922 from refusing
+    /// the next driver is not known.
+    /// Each step is tried even when an earlier one failed, as `remove`
+    /// ignores their results; the first failure is returned with what did
+    /// run.
+    ///
+    /// # Safety
+    /// Nothing uses the controller's rings, engine or firmware again: the
+    /// PC restarts or powers off next.
+    pub(in crate::wifi::mediatek) async unsafe fn hand_back(&mut self, aspm: bool) -> HandedBack {
+        // A failed step poisons the control; the next one still runs.
+        let unpoison = |control: &mut Self| control.poisoned = false;
+        let owned = self
+            .request_driver_own(aspm)
+            .await
+            .map(|owned| owned.attempts);
+        self.driver_owned = owned.is_ok();
+        unpoison(self);
+        let dma = if self.driver_owned {
+            let stopped = self.stop_dma(true).await.map(|_| ());
+            unpoison(self);
+            stopped
+        } else {
+            Err(Error::NotDriverOwned)
+        };
+        let wfsys = self.wfsys();
+        let reset = self.reset_wfsys(wfsys).await.map(|_| ());
+        // The chip is left to its firmware's reset state, owned by none of
+        // this boot's paths.
+        self.driver_owned = false;
+        self.dma_stopped = false;
+        self.poisoned = true;
+        HandedBack { owned, dma, reset }
+    }
+}
+
+/// What [`Control::hand_back`] did: how many requests ownership took, and
+/// whether WFDMA stopped and the WLAN subsystem reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandedBack {
+    pub owned: Result<u8, Error>,
+    pub dma: Result<(), Error>,
+    pub reset: Result<(), Error>,
+}
+
+impl HandedBack {
+    /// Every step done.
+    pub fn complete(&self) -> bool {
+        self.owned.is_ok() && self.dma.is_ok() && self.reset.is_ok()
+    }
 }
 
 #[cfg(test)]
@@ -81,6 +144,8 @@ mod tests {
 
     struct Model {
         value: u32,
+        /// The MT7921 family's L1 remap selector (BAR offset 0xfe24c).
+        selector: u32,
         ack_after: Option<u32>,
         polls: u32,
         asserted: bool,
@@ -89,14 +154,24 @@ mod tests {
         unavailable: bool,
         clock: crate::Clock,
     }
+    impl Model {
+        /// Whether `offset` reaches the subsystem's reset register: the
+        /// MT7925's fixed window, or the MT7921 family's L1 window with
+        /// 0x18000000 selected.
+        fn is_wfsys(&self, offset: u32) -> bool {
+            offset == 0xf0140 || (offset == 0x40140 && self.selector & 0xffff == 0x1800)
+        }
+    }
     // SAFETY: the model answers only for this test's simulated device; nothing else reaches its
     // state.
     unsafe impl BarIo for Model {
         fn read32(&mut self, offset: u32) -> Result<u32, registers::Error> {
             let value = if offset == 0xe0010 {
                 0
+            } else if offset == 0xfe24c {
+                self.selector
             } else {
-                assert_eq!(offset, 0xf0140);
+                assert!(self.is_wfsys(offset), "{offset:#x}");
                 if self.asserted {
                     self.polls += 1;
                     if self.ack_after.is_some_and(|n| self.polls >= n) {
@@ -120,7 +195,9 @@ mod tests {
             if self.fail_at == Some(self.log.len()) {
                 return Err(registers::Error::AccessFailed);
             }
-            if offset == 0xf0140 {
+            if offset == 0xfe24c {
+                self.selector = value;
+            } else if self.is_wfsys(offset) {
                 self.value = value;
                 if value & RESET_B == 0 {
                     self.value &= !INIT_DONE;
@@ -140,6 +217,7 @@ mod tests {
         };
         let m = Model {
             value: initial,
+            selector: 0,
             ack_after,
             polls: 0,
             asserted: false,
@@ -220,15 +298,39 @@ mod tests {
     }
     #[test]
     fn reset_requires_initial_chip_ownership_and_failures_cannot_retry() {
-        for chip in [Chip::Mt7921, Chip::Mt7922, Chip::Mt7925] {
-            let mut c = setup(chip, 0, Some(1));
+        // Every chip is reset once the driver owns it, and once only, as
+        // mt792x_wfsys_reset runs in both probes for the whole family.
+        for (chip, address, offset) in [
+            (Chip::Mt7902, WFSYS_MT7921, 0x40140),
+            (Chip::Mt7920, WFSYS_MT7921, 0x40140),
+            (Chip::Mt7921, WFSYS_MT7921, 0x40140),
+            (Chip::Mt7922, WFSYS_MT7921, 0x40140),
+            (Chip::Mt7925, WFSYS, 0xf0140),
+        ] {
+            let mut c = setup(chip, 1, Some(1));
             assert_eq!(run(&mut c), Err(Error::NotDriverOwned));
             assert!(c.registers.test_io().log.is_empty());
-            if chip != Chip::Mt7925 {
-                block_on(c.driver_own(false)).unwrap();
-                assert_eq!(run(&mut c), Err(Error::InitialResetRefused));
-                assert!(c.registers.test_io().log.iter().all(|v| v.1 != 0xf0140));
-            }
+            block_on(c.driver_own(false)).unwrap();
+            assert_eq!(
+                run(&mut c),
+                Ok(Observation {
+                    address,
+                    value: RESET_B | INIT_DONE,
+                    reads: 1,
+                })
+            );
+            let writes: Vec<_> = c
+                .registers
+                .test_io()
+                .log
+                .iter()
+                .filter(|v| v.0 == 1 && v.1 == offset)
+                .map(|v| v.2)
+                .collect();
+            assert_eq!(writes, [0, RESET_B], "{chip:?}");
+            let n = c.registers.test_io().log.len();
+            assert_eq!(run(&mut c), Err(Error::InitialResetRefused));
+            assert_eq!(c.registers.test_io().log.len(), n);
         }
         // Two RMWs and the first poll: fail every MMIO boundary.
         for fail in 1..=5 {

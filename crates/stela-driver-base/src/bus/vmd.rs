@@ -57,6 +57,17 @@ pub enum Error {
         register: u16,
         value: u16,
     },
+    /// A BAR, bridge window or bus range below VMD that does not route:
+    /// the check that failed, the child it failed for by bus, device and
+    /// function, and the values it compared, in the order `check` names
+    /// them (0 where it names fewer).
+    Unroutable {
+        check: &'static str,
+        bus: u8,
+        device: u8,
+        function: u8,
+        values: [u64; 3],
+    },
     PciPower(crate::bus::pci::power::Error),
 }
 
@@ -86,6 +97,16 @@ impl core::fmt::Display for Error {
                 f,
                 "child {bus:02x}:{device:02x}.{function} behind VMD kept DMA or interrupts on \
                  after a stop: its register {register:#x} still reads {value:#06x}"
+            ),
+            Self::Unroutable {
+                check,
+                bus,
+                device,
+                function,
+                values: [a, b, c],
+            } => write!(
+                f,
+                "child {bus:02x}:{device:02x}.{function}: {check}: {a:#x}, {b:#x}, {c:#x}"
             ),
             Self::PciPower(error) => write!(f, "VMD power timing {error:?}"),
         }
@@ -211,6 +232,18 @@ pub struct Address {
     pub bus: u8,
     pub device: u8,
     pub function: u8,
+}
+impl Address {
+    /// This child's refusal by `check`, which names `values` in order.
+    fn unroutable(self, check: &'static str, values: [u64; 3]) -> Error {
+        Error::Unroutable {
+            check,
+            bus: self.bus,
+            device: self.device,
+            function: self.function,
+            values,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Child {

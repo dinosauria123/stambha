@@ -585,6 +585,10 @@ pub struct E1000e {
     pub location: String,
     /// Whether MSI-X vector 0 sends the handoff's completion signal.
     signalled: bool,
+    /// Why the link's power saving could not be turned off before the start,
+    /// if it could not: Linux goes on then too, so the adapter starts
+    /// with it as it is.
+    pub link_power_failed: Option<BlockError>,
     /// The watchdog's PHY check or reset under way.
     work: Option<Work>,
 }
@@ -626,7 +630,9 @@ impl E1000e {
         }
         // SAFETY: the constructor's caller owns segment configuration and
         // the mapped ECAM handoff. Do this before enabling device decoding.
-        unsafe { pci::disable_aspm_link(function, handoff)? };
+        // Linux's `__e1000e_disable_aspm` returns nothing: a link whose power
+        // saving could not be changed is no reason to have no network.
+        let link_power_failed = unsafe { pci::disable_aspm_link(function, handoff) }.err();
         function.power_up(clock.minimum())?;
         let bars = function.bars()?;
         let device = registers(handoff, bars[0], 0, REGISTER_BYTES)?;
@@ -668,6 +674,7 @@ impl E1000e {
             timing_failure: None,
             location: format!("{} Intel 82574L", function.address),
             signalled,
+            link_power_failed,
             work: None,
         };
         net.start();

@@ -250,6 +250,23 @@ pub fn pillar_pixel(x: u32, y: u32, side: u32) -> Option<u32> {
     pillar_colour(x, y).map(|colour| shine(colour, x, y))
 }
 
+/// The middle of sample `i` of `side`, in tenths of the icon's units.
+fn unit_at(i: u32, side: u32) -> i64 {
+    (2 * i64::from(i) + 1) * i64::from(SQUARE / 2) / i64::from(side.max(1))
+}
+
+/// [`logo_pixel`] in the holidays: with snow and a star on its pillar.
+pub fn festive_logo_pixel(x: u32, y: u32, side: u32) -> Option<u32> {
+    let plain = logo_pixel(x, y, side)?;
+    Some(crate::festive::ornament(unit_at(x, side), unit_at(y, side)).unwrap_or(plain))
+}
+
+/// [`pillar_pixel`] in the holidays: with snow and a star.
+pub fn festive_pillar_pixel(x: u32, y: u32, side: u32) -> Option<u32> {
+    crate::festive::ornament(unit_at(x, side), unit_at(y, side))
+        .or_else(|| pillar_pixel(x, y, side))
+}
+
 /// The pillar's colour at (`x`, `y`), in tenths of the icon's units:
 /// gold to saffron over its height; `None` off it.
 fn pillar_colour(x: i64, y: i64) -> Option<u32> {

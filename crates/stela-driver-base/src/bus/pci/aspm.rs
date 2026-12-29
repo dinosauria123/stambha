@@ -80,13 +80,11 @@ fn l1ss_control_of<C: ConfigSpace + ?Sized>(config: &C) -> Result<Option<(u16, u
     let mut found = None;
     for entry in super::capability::extended_capabilities(config) {
         let entry = entry?;
-        if entry.id != EXT_CAPABILITY_L1SS {
+        // The first one, whatever its version, as Linux finds it by its ID
+        // alone (`pci_find_ext_capability`): a later version keeps version
+        // 1's registers. The rest of the list is still checked.
+        if entry.id != EXT_CAPABILITY_L1SS || found.is_some() {
             continue;
-        }
-        if found.is_some() || entry.version != 1 {
-            return Err(BlockError::Unsupported(
-                "invalid or duplicate PCI L1SS capability",
-            ));
         }
         let capability = config.read32(entry.offset + 4)?;
         let control = config.read32(entry.offset + L1SS_CONTROL1)?;

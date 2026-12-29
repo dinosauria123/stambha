@@ -14,6 +14,7 @@ use crate::wifi::intel::{
 };
 use crate::wifi::network::{Network, Secret};
 use crate::wifi::sae::{Derivation, Exchange, Frame, H2E_RSNXE, Template};
+use crate::wifi::security::ReplaySeed;
 use crate::wifi::station::{
     Phase as Peering,
     wire::multi_link::{Basic, Profile},
@@ -997,16 +998,14 @@ fn bring_up_scans_for_the_network_and_readies_its_station() {
     assert_ne!(wifi.address(), Mac::default());
 }
 
-#[test]
-fn a_country_update_notification_during_scan_does_not_abort_bring_up() {
-    if crate::test_process::isolate_model() {
-        return;
-    }
+/// Bring a station up whose firmware names a new country in every scan, as
+/// one that hears a beacon with a country does.
+fn told_a_country_while_scanning(cnvi: bool, country: Option<[u8; 2]>) {
     let native = Native::default();
     let secret = Secret::Psk(Zeroizing::new([0; 32]));
     let (mut wifi, mut device) = setup_station(
         &native,
-        Some(*b"US"),
+        country,
         vec![b"test"],
         0,
         OPEN,
@@ -1019,7 +1018,9 @@ fn a_country_update_notification_during_scan_does_not_abort_bring_up() {
         false,
     );
     device.notify_country_on_scan = true;
-    wifi.radio_mut().assume_cnvi_bring_up();
+    if cnvi {
+        wifi.radio_mut().assume_cnvi_bring_up();
+    }
     let mut phase = Phase::Booting;
     for _ in 0..600 {
         wifi.carrier();
@@ -1036,6 +1037,25 @@ fn a_country_update_notification_during_scan_does_not_abort_bring_up() {
         wifi.selected().unwrap().bss.ssid.as_deref(),
         Some(b"test".as_slice())
     );
+}
+
+#[test]
+fn a_country_update_notification_during_scan_does_not_abort_bring_up() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    told_a_country_while_scanning(true, Some(*b"US"));
+}
+
+/// eternity5510's AX200 (8086:2723) under the world rules: each boot of its
+/// firmware ended in its first scan with `Scan(StaleNotification)`, and
+/// macOS's Wi-Fi menu had no network after 0 scans.
+#[test]
+fn a_discrete_card_told_a_country_while_scanning_goes_on_and_joins() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    told_a_country_while_scanning(false, None);
 }
 
 #[test]
@@ -1131,6 +1151,55 @@ fn a_station_associates_answers_the_handshake_and_leaves_with_its_ap() {
     assert!(device.commands.contains(&(3, 0x0c)));
     assert_eq!(keys(&device), 4);
     assert_eq!(wifi.radio().station().phase(), Peering::Idle);
+}
+
+/// The AP renews its group key every so often, at the two indices in turn,
+/// and then the link's own: the port stays open on the newest, where the
+/// second renewal ended all data of an AX201 whose link stayed up.
+#[test]
+fn data_goes_on_under_each_renewed_key() {
+    if crate::test_process::isolate_model() {
+        return;
+    }
+    let native = Native::default();
+    let (mut wifi, mut device) = connect(&native, false);
+    // A frame of the link's own and one of the group's come, and one goes.
+    let goes_on = |wifi: &mut Station<Model, ClockBios>,
+                   device: &mut Device<'_>,
+                   value: u8,
+                   own: (u8, u8),
+                   group: (u8, u8)| {
+        let everyone = [1, 0, 0x5e, 0, 0, 1];
+        for (receiver, value, key) in [(LOCAL, value, own), (everyone, value + 1, group)] {
+            device.inject(
+                wifi.radio().rom().unwrap(),
+                &data(receiver, false, [8, 0], &[value; 46], Some(key)),
+            );
+        }
+        let up = [value + 2; 46];
+        let ethernet = [&[9; 6][..], &LOCAL, &[8, 0], &up].concat();
+        wifi.transmit(&ethernet).unwrap();
+        settle(wifi, device);
+        assert_eq!(delivered(wifi), [value, value + 1], "{own:?} {group:?}");
+        let sent = device.air.iter().filter(|frame| frame.ends_with(&up));
+        assert_eq!(sent.count(), 1, "{own:?} {group:?}");
+    };
+    for (round, index) in [2u8, 1, 2, 1].into_iter().enumerate() {
+        let round = round as u8;
+        wifi.radio_mut()
+            .install_key(false, index, &[0x70 + round; 16], ReplaySeed::ZERO)
+            .unwrap();
+        settle(&mut wifi, &mut device);
+        let value = 0x10 + 4 * round;
+        goes_on(&mut wifi, &mut device, value, (0, 1 + round), (index, 1));
+    }
+    // The link's own key starts its packet numbers over.
+    wifi.radio_mut()
+        .install_key(true, 0, &[0x7f; 16], ReplaySeed::ZERO)
+        .unwrap();
+    settle(&mut wifi, &mut device);
+    goes_on(&mut wifi, &mut device, 0x30, (0, 1), (1, 2));
+    assert!(wifi.carrier());
 }
 
 #[test]
@@ -2316,7 +2385,7 @@ fn moved_mld(native: &Native) -> (Station<Model, ClockBios>, Device<'_>, Mac, us
         device.sae.as_ref().unwrap().pmk().unwrap(),
         Mac(AP_MLD),
         Mac(LOCAL),
-        security.element(),
+        [&security.element()[..], &H2E_RSNXE].concat(),
     )
     .naming_station_mld()
     .naming_links(core::slice::from_ref(&other));
@@ -3122,7 +3191,7 @@ fn an_ap_mld_takes_the_station_on_a_link_of_its_own_and_gives_it_back() {
         device.sae.as_ref().unwrap().pmk().unwrap(),
         Mac(AP_MLD),
         Mac(LOCAL),
-        security.element(),
+        [&security.element()[..], &H2E_RSNXE].concat(),
     )
     .naming_station_mld();
     let local = data(LINK, false, [0x88, 0x8e], &ap.message_1(), None);

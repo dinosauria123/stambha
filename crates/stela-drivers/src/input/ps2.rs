@@ -1294,7 +1294,9 @@ impl<R: Registers, T: Timer> Controller<R, T> {
     }
     /// Take the mouse port back from its SMBus companion: the selected
     /// protocol is set up again and reporting enabled, as Linux's rescan
-    /// restores a PS/2 device whose companion is gone.
+    /// restores a PS/2 device whose companion is gone. A pointer that ran
+    /// behind a Synaptics touchpad, a ThinkPad's TrackPoint, is started
+    /// again too; where it does not start, the touchpad goes on without it.
     pub fn reclaim_mouse(&mut self) -> Result<(), Error> {
         self.ready()?;
         if !self.companion {
@@ -1302,12 +1304,21 @@ impl<R: Registers, T: Timer> Controller<R, T> {
         }
         self.observed_response = None;
         let result = (|| {
-            self.reset_mouse()?;
-            self.companion = false;
-            self.set_up_mouse()?;
-            self.device_command(Port::Mouse, ENABLE_REPORTING, &[])
+            self.restore_mouse()?;
+            if self.synaptics_mouse_stopped() && !self.restart_synaptics_mouse() {
+                self.restore_mouse()?;
+            }
+            Ok(())
         })();
         result.map_err(|kind| self.recover(kind))
+    }
+    /// Reset the mouse port's device, set its protocol up and enable its
+    /// reporting.
+    fn restore_mouse(&mut self) -> Result<(), ErrorKind> {
+        self.reset_mouse()?;
+        self.companion = false;
+        self.set_up_mouse()?;
+        self.device_command(Port::Mouse, ENABLE_REPORTING, &[])
     }
     /// Reset, test, initialize and enable only the configured attached ports.
     /// Ownership remains in this object on failure; a faulted object cannot

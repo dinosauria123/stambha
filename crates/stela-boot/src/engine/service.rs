@@ -124,10 +124,11 @@ const NETWORK_IDLE_MILLIS: u64 = 3;
 const INPUTS: usize = 0;
 const LOGS: usize = 1;
 const NETWORK: usize = 2;
-const BLUETOOTH: usize = 3;
-const NOR: usize = 4;
-const RESTORE: usize = 5;
-const TURN_PARTS: usize = 6;
+const HOST_NETWORK: usize = 3;
+const BLUETOOTH: usize = 4;
+const NOR: usize = 5;
+const RESTORE: usize = 6;
+const TURN_PARTS: usize = 7;
 
 /// The host interfaces the service owns for the whole run.
 pub(super) struct Service {
@@ -212,7 +213,7 @@ impl Service {
 
     /// Store what the guest committed since the last service, the caller
     /// waiting: at the stop, before the PC restarts or turns off.
-    pub(super) fn stop(&mut self) {
+    pub(super) fn stop(&mut self, before: &str) {
         if let Some(nor) = self.nor.as_mut() {
             let repair = super::bundle_repair::change_pending();
             let (mut dirty, anchor, image) = self.devices.with(|devices| {
@@ -239,6 +240,10 @@ impl Service {
         // A host Bluetooth controller lent to the guest is shut down as
         // Linux closes one, so the next system finds it (its drop).
         drop(self.bluetooth.take());
+        // A MediaTek Wi-Fi, started or not, is handed back as Linux's
+        // shutdown hands it back, not left with this boot's firmware
+        // running.
+        super::storage::hand_back_wifi(before);
     }
 
     /// One service: its quick parts first, the restore's copy of what it
@@ -252,12 +257,12 @@ impl Service {
             match mode {
                 Shutdown::Forced => {
                     super::update::guest_stopped();
-                    self.stop();
+                    self.stop("power-off");
                     self.power.power_off();
                 }
                 Shutdown::Restart => {
                     super::update::guest_stopped();
-                    self.stop();
+                    self.stop("restart");
                     self.power.restart();
                 }
                 Shutdown::Orderly => self
@@ -337,6 +342,10 @@ impl Service {
             let arrived = usb.poll();
             if let Some(input) = input.as_mut() {
                 input.add(arrived);
+            }
+            let links = usb.take_links();
+            if !links.is_empty() {
+                network::arrived(network.as_mut(), links, usb.root());
             }
             // The part's time holds the console's input before it: the
             // host's port is read outside every lock.
@@ -491,14 +500,37 @@ impl Service {
                 )
             });
         }
+        let mut bluetooth_cut = false;
+        // An install's own network, which its restore uses minutes apart.
+        if let Some(experiment) = restore
+            .as_mut()
+            .filter(|experiment| experiment.network_due() && due(HOST_NETWORK, true, &mut turn))
+        {
+            let slowest = experiment.keep_network(network.as_mut());
+            lap.part_of(Part::Network, |_| {
+                let keeper = slowest.map_or(String::from("-"), |(step, us)| {
+                    format!("{}:{us}", step.replace(' ', "_"))
+                });
+                format!(" install_network keeper={keeper}")
+            });
+        }
         if let Some(bluetooth) = bluetooth
             .as_mut()
             .filter(|_| due(BLUETOOTH, true, &mut turn))
         {
             let (packets, room, status) = devices.with(|devices| bluetooth.queued(devices));
             bluetooth.status(status);
-            bluetooth.transmit(packets);
-            let received = bluetooth.receive(room);
+            // The part's own time (`PIECE_MICROS`), as the network's: the
+            // controller's wait for one packet can take half a second, which
+            // kept the boot PE's guest from its slice for as long, against
+            // XNU's half-second watchdog. The rest waits in the link for a
+            // later turn. `allows` compares raw TSCs, so the start is one
+            // taken now (`stamp` counts at `COUNTER_HZ`, not at `tsc_hz`).
+            let started = host::rdtsc();
+            let mut budget = Budget::new(started, *tsc_hz / 1_000_000 * PIECE_MICROS);
+            bluetooth.transmit(packets, &mut || budget.allows(host::rdtsc()));
+            let received = bluetooth.receive(room, &mut || budget.allows(host::rdtsc()));
+            bluetooth_cut = budget.cut();
             if !received.is_empty() || bluetooth.failure_due() {
                 devices.serve(|devices| bluetooth.deliver(devices, received));
             }
@@ -598,8 +630,9 @@ impl Service {
             }
             // Frames the budget left: the next turn starts at the network,
             // and the host stays starved so that it follows at the next
-            // slice, as a step that left parts does.
-            None if network_cut => {
+            // slice, as a step that left parts does. Bluetooth packets the
+            // budget left come back at that turn too.
+            None if network_cut || bluetooth_cut => {
                 *next = NETWORK;
                 false
             }

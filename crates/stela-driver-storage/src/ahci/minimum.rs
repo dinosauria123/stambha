@@ -37,6 +37,19 @@ impl Control {
     pub(super) fn fail(&self, error: BlockError) {
         *self.phase.borrow_mut() = Phase::Failed(error);
     }
+    /// A port's start has ended. One that used up its start budget ends
+    /// alone: the wait it failed at ran in full
+    /// (`stela_driver_base::budget::Bounded`), so the controller's timing
+    /// holds for its other ports. Any other timing failure stays.
+    pub(super) fn port_ended(&self) {
+        let mut phase = self.phase.borrow_mut();
+        if matches!(
+            &*phase,
+            Phase::Failed(BlockError::PciPower(power::Error::StartBudget))
+        ) {
+            *phase = Phase::Ready;
+        }
+    }
     pub(super) fn check(&self) -> Result<(), BlockError> {
         self.ready()?;
         *self.phase.borrow_mut() = Phase::Acting;

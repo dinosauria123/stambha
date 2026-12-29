@@ -185,7 +185,7 @@ pub(super) fn locate(environment: &Environment<'_>, lookup: &Lookup<'_>) -> Resu
     let directories = lookup.directories(environment);
     if let Some(path) = directories
         .iter()
-        .find_map(|directory| cached(directory, lookup))
+        .find_map(|directory| cached(environment, directory, lookup))
     {
         return Ok(Source::Cached(path));
     }
@@ -384,13 +384,13 @@ pub(super) fn cached_image(
     lookup
         .directories(environment)
         .iter()
-        .find_map(|directory| cached(directory, &lookup))
+        .find_map(|directory| cached(environment, directory, &lookup))
 }
 
 /// A complete image of `lookup`'s build and model in `directory`, or for
 /// boot files also a boot archive: the one a command downloaded, or the
 /// one a first setup left.
-fn cached(directory: &Path, lookup: &Lookup<'_>) -> Option<PathBuf> {
+fn cached(environment: &Environment<'_>, directory: &Path, lookup: &Lookup<'_>) -> Option<PathBuf> {
     let (build, model) = (lookup.build, lookup.model);
     let mut candidates = Vec::new();
     if lookup.need == Need::BootFiles {
@@ -419,8 +419,10 @@ fn cached(directory: &Path, lookup: &Lookup<'_>) -> Option<PathBuf> {
     candidates.into_iter().find(|path| {
         path.is_file()
             && restore::payload::identity(path, model).is_ok_and(|(_, found)| found == build)
-            && (lookup.need == Need::BootFiles
-                || restore::payload::holds_system_image(path).unwrap_or(false))
+            && match lookup.need {
+                Need::BootFiles => super::inputs::complete(environment, path, model),
+                _ => restore::payload::holds_system_image(path).unwrap_or(false),
+            }
     })
 }
 
@@ -445,10 +447,7 @@ pub(super) fn image_caches() -> Vec<PathBuf> {
                 _ => "/root",
             })));
         for home in homes {
-            let home = home.into_os_string();
-            if let Some(cache) = super::prepare::cache_dir_in(std::env::consts::OS, |name| {
-                (name == "HOME").then(|| home.clone())
-            }) {
+            if let Some(cache) = cache_in(home) {
                 let images = cache.join("images");
                 if !directories.contains(&images) {
                     directories.push(images);
@@ -458,6 +457,29 @@ pub(super) fn image_caches() -> Vec<PathBuf> {
         directories
     };
     directories
+}
+
+/// The cache in the home directory `home`.
+#[cfg(unix)]
+fn cache_in(home: PathBuf) -> Option<PathBuf> {
+    let home = home.into_os_string();
+    super::prepare::cache_dir_in(std::env::consts::OS, |name| {
+        (name == "HOME").then(|| home.clone())
+    })
+}
+
+/// The cache in the home of the user who ran the command, the same one with
+/// `sudo` and without: Linux's `sudo` gives a run root's `HOME`.
+#[cfg(unix)]
+pub(crate) fn person_cache() -> Option<PathBuf> {
+    let invoker = super::elevation::is_administrator()
+        .then(|| std::env::var("SUDO_USER").ok())
+        .flatten()
+        .filter(|user| !user.is_empty() && user != "root");
+    match invoker {
+        Some(user) => cache_in(home_of(&user)?),
+        None => cache_in(std::env::var_os("HOME").map(PathBuf::from)?),
+    }
 }
 
 /// The home directory of the user `name`: `/etc/passwd`'s, or macOS's

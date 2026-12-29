@@ -19,7 +19,10 @@ use crate::{
         BlockDevice, BlockError, Command, DiscardLimits, Features, Finished, Identity, Rotation,
         Transport, WriteZeroes, ascii,
     },
-    bus::{dma::DmaAllocator, pci::Function},
+    bus::{
+        dma::DmaAllocator,
+        pci::{ConfigError, Function, link_report::LinkEnd},
+    },
     registers,
 };
 use alloc::{boxed::Box, format, rc::Rc, vec::Vec};
@@ -31,13 +34,15 @@ pub mod owned;
 pub mod parts;
 mod quirks;
 mod recovery;
+mod silence;
 pub mod vmd;
 use core::{
     cell::RefCell,
     sync::atomic::{Ordering, fence},
 };
 use owned::{Buffer, RegisterIo};
-pub use quirks::Quirks;
+pub use quirks::{Quirks, set_apst_off};
+pub use silence::Silence;
 use stela_driver_core::firmware::smbios::SystemIdentity;
 
 pub const CLASS: [u8; 3] = [0x01, 0x08, 0x02];
@@ -255,7 +260,27 @@ const _: () = assert!(POOL_PAGES >= pages_for(BOUNCE_BYTES) && POOL_PAGES <= u16
 // Linux PCI NVME_MAX_BYTES bounds the logical command range independently of
 // payload storage. Write Zeroes transfers no host data through the bounce pool.
 const MAX_COMMAND_BYTES: usize = 8 * 1024 * 1024;
-const COMMAND_TIMEOUT_US: u64 = 30_000_000;
+/// An I/O command's first deadline, after which it is aborted. Linux's
+/// `io_timeout` is 30 s, but the guest's IONVMeController panics once a
+/// command it gave Apple's NVMe model runs about 35 s ("nvme: ID=0 ARG1=0x0
+/// ... @IONVMeController.cpp:6323"), and a host disk that stopped answering
+/// every command (a TUF A16's WD SSD, 15b7:5036) was only aborted at 30 s
+/// and reset at 60: macOS panicked first. Aborted at 10 s and reset by
+/// 15 s ([`ABORT_TIMEOUT_US`]), the commands run again on a revived
+/// controller well inside that time. A command of a healthy disk ends in
+/// milliseconds; a slow one the abort reaches is retried. A flush and a
+/// discard have [`LONG_COMMANDS`] times as long.
+const COMMAND_TIMEOUT_US: u64 = 10_000_000;
+/// A flush's and a discard's deadline over another command's: Linux's 30 s.
+/// A cheap SSD takes seconds to erase what one large discard names or to
+/// empty its cache, and answers when done; reset at 15 s it would only
+/// begin again. A disk that stopped answering is found by the reads and
+/// writes beside them, whose reset runs these again too.
+const LONG_COMMANDS: u64 = 3;
+/// How long an aborted I/O command waits for its Abort to end it before the
+/// controller is reset, as Linux's second `nvme_timeout`: an abort the
+/// controller answers comes back in microseconds.
+const ABORT_TIMEOUT_US: u64 = 5_000_000;
 /// Linux `NVME_ADMIN_TIMEOUT`.
 const ADMIN_TIMEOUT_US: u64 = 60_000_000;
 /// Linux `nvme_max_retries`: a command the controller's reset interrupted,
@@ -1007,9 +1032,15 @@ pub fn attach(
         errand: None,
         limits: Limits::default(),
         quirks: Quirks::for_device(function.vendor, function.device)
-            | Quirks::for_platform(function.vendor, function.device, platform),
+            | Quirks::for_platform(function.vendor, function.device, platform)
+            | Quirks::for_boot(),
     };
-    start_after_stop(&mut controller, |_| {
+    // Both steps reach the function's configuration, one after the other.
+    let address = function.address;
+    let function = RefCell::new(function);
+    let link = || crate::bus::pci::link_report::read(function.borrow_mut().config());
+    let silence = start_after_stop(&mut controller, link, |_| {
+        let mut function = function.borrow_mut();
         function.enable_bus_master()?;
         let Some((message, msix, table)) = msix else {
             return Ok(false);
@@ -1023,7 +1054,9 @@ pub fn attach(
         })?;
         Ok(true)
     })?;
-    discover(controller, format!("{}", function.address), &mut { dma })
+    let mut attached = discover(controller, format!("{address}"), &mut { dma })?;
+    attached.silence = silence;
+    Ok(attached)
 }
 
 /// Stop the controller, then `enable_dma`, then start it with its admin
@@ -1032,14 +1065,27 @@ pub fn attach(
 /// firmware exits, until CSTS.RDY clears, so bus mastering (and the MSI-X
 /// message, whose answer says whether completions are signalled) comes
 /// only after. Linux enables bus mastering first; the owned path's
-/// lifecycle orders it the same way as this.
+/// lifecycle orders it the same way as this. A controller whose registers
+/// read all ones once it was told to stop is waited for while `link` says
+/// the function still answers in configuration space ([`silence::outlast`]),
+/// and is started only if it came back stopped.
 fn start_after_stop(
     controller: &mut Controller,
+    link: impl FnMut() -> Result<LinkEnd, ConfigError>,
     enable_dma: impl FnOnce(&Controller) -> Result<bool, BlockError>,
-) -> Result<(), BlockError> {
-    controller.stop()?;
+) -> Result<Option<Silence>, BlockError> {
+    let silence = match controller.stop() {
+        Err(error) if error == removed().at(DISABLE_WAIT) => {
+            Some(silence::outlast(controller, link)?)
+        }
+        stopped => {
+            stopped?;
+            None
+        }
+    };
     controller.signalled = enable_dma(controller)?;
-    controller.start_admin()
+    controller.start_admin()?;
+    Ok(silence)
 }
 
 /// Linux `nvme_wait_ready`'s bound for a ready timeout in 500 ms units:
@@ -1122,6 +1168,7 @@ fn discover(
         failures: Vec::new(),
         quirks: controller.quirks,
         sequential: None,
+        silence: None,
     };
     let scanned = namespaces.min(SEQUENTIAL_SCAN_LIMIT);
     let (candidates, sequential) = match listed {
@@ -1394,13 +1441,14 @@ impl core::fmt::Display for SequentialScan {
 }
 
 /// The namespaces of one controller, those it cannot serve, the quirks it
-/// runs with and the sequential scan that replaced a refused or garbage
-/// active namespace list.
+/// runs with, the sequential scan that replaced a refused or garbage active
+/// namespace list, and the silence after its stop that the start waited out.
 pub struct Attached {
     pub namespaces: Vec<Namespace>,
     pub failures: Vec<(u32, BlockError)>,
     pub quirks: Quirks,
     pub sequential: Option<SequentialScan>,
+    pub silence: Option<Silence>,
 }
 
 /// A namespace's size and its in-use LBA format.

@@ -66,9 +66,35 @@ pub fn largest(free: &[(u64, u64)], runs: usize) -> Vec<u64> {
     sizes
 }
 
+/// The parts of `free` (`(start, pages)`) below `limit`, in the same form:
+/// a range across the limit is cut at it, one wholly above is left out.
+pub fn below(free: &[(u64, u64)], limit: u64) -> Vec<(u64, u64)> {
+    free.iter()
+        .filter_map(|&(start, pages)| {
+            let end = start.saturating_add(pages.saturating_mul(PAGE)).min(limit);
+            (start < end).then(|| (start, (end - start) / PAGE))
+        })
+        .filter(|&(_, pages)| pages != 0)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_part_below_the_limit_counts() {
+        let free = [
+            (0x10_0000, 0x100),
+            (4 * GIB - 0x1_0000, 0x20),
+            (4 * GIB, 0x1000),
+        ];
+        assert_eq!(
+            below(&free, 4 * GIB),
+            [(0x10_0000, 0x100), (4 * GIB - 0x1_0000, 0x10)]
+        );
+        assert!(below(&[(u64::MAX - 0xfff, u64::MAX)], 4 * GIB).is_empty());
+    }
 
     const GIB: u64 = 1 << 30;
 

@@ -472,3 +472,78 @@ fn a_pulled_cable_gives_the_network_back_to_wifi() {
     assert_eq!(wifi_home(9000, Some(0), true, &[false]), None);
     assert_eq!(wifi_home(9000, Some(0), false, &[false]), None);
 }
+
+/// GitHub #162: an install's Wi-Fi is polled as often as the guest's idle
+/// Wi-Fi is while nothing uses it, and a wired link only for its lease; a
+/// transfer's owner polls it itself.
+#[test]
+fn an_unused_wifi_link_is_polled_steadily() {
+    assert_eq!(keep_every_ms(true, false), 3);
+    assert_eq!(keep_every_ms(true, true), 100);
+    assert_eq!(keep_every_ms(false, false), 100);
+    assert_eq!(keep_every_ms(false, true), 100);
+}
+
+/// GitHub #162: a dropped Wi-Fi link gets its whole time to join again
+/// before the request's attempt counts, and each attempt gets it anew.
+#[test]
+fn a_request_waits_for_a_dropped_link_before_its_attempt_fails() {
+    let mut wait = LinkWait::default();
+    assert_eq!(wait.step(5, true, 45_000, Search::Idle), LinkStep::Go);
+    // Back after 9 s: the request goes, and nothing was looked for.
+    assert_eq!(
+        wait.step(1_000, false, 45_000, Search::Idle),
+        LinkStep::Wait
+    );
+    assert_eq!(
+        wait.step(9_999, false, 45_000, Search::Idle),
+        LinkStep::Wait
+    );
+    assert_eq!(wait.step(10_000, true, 45_000, Search::Idle), LinkStep::Go);
+    // Gone again, for good, with no other adapter: twice the same.
+    for start in [20_000, 80_000] {
+        let end = start + 45_000;
+        for now in [start, end - 1] {
+            assert_eq!(wait.step(now, false, 45_000, Search::Idle), LinkStep::Wait);
+        }
+        assert_eq!(
+            wait.step(end, false, 45_000, Search::Idle),
+            LinkStep::Search
+        );
+        assert_eq!(wait.step(end, false, 45_000, Search::Asked), LinkStep::Wait);
+        assert_eq!(
+            wait.step(end, false, 45_000, Search::Nowhere),
+            LinkStep::Fail
+        );
+    }
+    // A link that needs no wait (a wired one) is looked past at once.
+    let mut wired = LinkWait::default();
+    assert_eq!(wired.step(7, false, 0, Search::Idle), LinkStep::Search);
+    assert_eq!(wired.step(8, false, 0, Search::Nowhere), LinkStep::Fail);
+}
+
+/// Another adapter gets a wait of its own for its address, and one that
+/// never gets it ends the attempt: two dead adapters do not take turns
+/// without end.
+#[test]
+fn a_move_to_another_adapter_waits_once_more_and_then_fails() {
+    let mut wait = LinkWait::default();
+    assert_eq!(wait.step(0, false, 100, Search::Idle), LinkStep::Wait);
+    assert_eq!(wait.step(100, false, 100, Search::Idle), LinkStep::Search);
+    assert_eq!(wait.step(101, false, 500, Search::Found), LinkStep::Wait);
+    assert_eq!(wait.step(600, false, 500, Search::Idle), LinkStep::Wait);
+    assert_eq!(wait.step(601, false, 500, Search::Idle), LinkStep::Fail);
+    // The next attempt may move again.
+    assert_eq!(wait.step(700, false, 100, Search::Idle), LinkStep::Wait);
+    assert_eq!(wait.step(800, false, 100, Search::Idle), LinkStep::Search);
+    assert_eq!(wait.step(801, false, 100, Search::Found), LinkStep::Wait);
+    assert_eq!(wait.step(802, true, 100, Search::Idle), LinkStep::Go);
+}
+
+/// A link that ends every request is forgiven a few times, not forever.
+#[test]
+fn a_link_that_keeps_dropping_is_forgiven_three_times() {
+    let mut wait = LinkWait::default();
+    let forgiven: Vec<bool> = (0..5).map(|_| wait.forgive()).collect();
+    assert_eq!(forgiven, [true, true, true, false, false]);
+}

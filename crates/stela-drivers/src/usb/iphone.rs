@@ -27,7 +27,7 @@ use crate::{
     Deadline,
     block::BlockError,
     bus::dma::{DmaAllocator, DmaBuffer},
-    net::{Link, LinkError, MAX_FRAME, Mac},
+    net::{HEADER, Link, LinkError, MAX_FRAME, Mac},
 };
 use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
 
@@ -244,7 +244,7 @@ fn decode(bytes: &[u8], framing: Framing, dropped: &mut u64) -> Vec<Vec<u8>> {
     }
     match framing {
         Framing::Legacy => {
-            if bytes.len() <= IP_ALIGN {
+            if bytes.len() < IP_ALIGN + HEADER {
                 *dropped = dropped.saturating_add(1);
                 return Vec::new();
             }
@@ -291,7 +291,7 @@ fn ncm_frames(bytes: &[u8], dropped: &mut u64) -> Vec<Vec<u8>> {
         if length == 0 {
             continue;
         }
-        if length > MAX_FRAME {
+        if !(HEADER..=MAX_FRAME).contains(&length) {
             *dropped = dropped.saturating_add(1);
             continue;
         }
@@ -621,6 +621,11 @@ impl Link for UsbIphone {
             return Err(LinkError::Adapter(String::from(
                 "frame above the Ethernet maximum",
             )));
+        }
+        // The phone takes nothing while request 0x45 says its link is down:
+        // Linux `ipheth_carrier_set` stops the queue then.
+        if !self.up {
+            return Err(LinkError::NoCarrier);
         }
         if !idle || !self.sent()? {
             return Err(LinkError::Busy);

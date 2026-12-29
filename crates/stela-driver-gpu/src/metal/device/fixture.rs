@@ -202,6 +202,8 @@ pub(crate) struct MockBackend {
     /// The bytes of memory the driver has: an allocation past them fails
     /// as out of memory until memory is destroyed.
     pub(crate) memory_limit: Option<u64>,
+    /// Empty block backing still charged against the driver limit.
+    pub(crate) spare_bytes: u64,
     /// A wait on a semaphore lets the GPU finish everything submitted
     /// first ([`Self::finish`]), as a GPU still running does while the
     /// caller waits; the waits made, by semaphore, value and timeout.
@@ -276,10 +278,15 @@ pub(crate) struct MockBackend {
     /// The bytes of each host image copy into an image, which copies out
     /// of it read back.
     pub(crate) image_bytes: BTreeMap<u64, Vec<u8>>,
+    /// The image views made, in order.
+    pub(crate) image_views: Vec<(ImageView, Image, ImageViewInfo)>,
     /// The host's view of each memory mapped through `host_bytes`, which a
     /// submitted copy of an image to its buffer fills from `image_bytes`,
     /// as the GPU would.
     pub(crate) host: BTreeMap<u64, Box<[u8]>>,
+    /// The bytes free in the backend's blocks, when a test has it count
+    /// what it holds of the driver: what fits them adds nothing.
+    pub(crate) free_places: Option<u64>,
 }
 
 impl MockBackend {
@@ -327,13 +334,17 @@ impl MockBackend {
     fn take_memory(&self, bytes: u64) -> Result<()> {
         let live: u64 = self.live_memory.values().sum();
         match self.memory_limit {
-            Some(limit) if live + bytes > limit => Err(Error::OutOfMemory),
+            Some(limit) if live + bytes + self.spare_bytes > limit => Err(Error::OutOfMemory),
             _ => Ok(()),
         }
     }
 }
 
 impl Backend for MockBackend {
+    fn trim_spare_blocks(&mut self) -> u64 {
+        core::mem::take(&mut self.spare_bytes)
+    }
+
     fn acknowledge_idle(&mut self) -> Result<()> {
         self.idle_calls += 1;
         self.idle_error.map_or(Ok(()), Err)
@@ -357,6 +368,20 @@ impl Backend for MockBackend {
         let id = self.id();
         self.live_memory.insert(id, bytes);
         Ok(Memory(id))
+    }
+    fn memory_held(&self) -> Option<u64> {
+        let live: u64 = self.live_memory.values().sum();
+        self.free_places
+            .map(|places| live + places + self.spare_bytes)
+    }
+    fn buffer_growth(&mut self, info: &BufferInfo, _: MemoryRequest) -> Result<u64> {
+        let places = self.free_places.unwrap_or(0);
+        Ok(if info.size <= places { 0 } else { info.size })
+    }
+    fn image_growth(&mut self, info: &ImageInfo, _: MemoryRequest) -> Result<u64> {
+        let size = self.image_requirements(info)?.size;
+        let places = self.free_places.unwrap_or(0);
+        Ok(if size <= places { 0 } else { size })
     }
     fn memory_heaps(&mut self) -> Vec<crate::metal::vulkan::backend::HeapUse> {
         self.heap_queries += 1;
@@ -483,8 +508,10 @@ impl Backend for MockBackend {
         };
         Ok((Image(self.id()), requirements))
     }
-    fn create_image_view(&mut self, _: Image, _: &ImageViewInfo) -> Result<ImageView> {
-        Ok(ImageView(self.id()))
+    fn create_image_view(&mut self, image: Image, info: &ImageViewInfo) -> Result<ImageView> {
+        let view = ImageView(self.id());
+        self.image_views.push((view, image, *info));
+        Ok(view)
     }
     fn create_buffer_view(&mut self, _: Buffer, _: &BufferViewInfo) -> Result<BufferView> {
         Ok(BufferView(self.id()))

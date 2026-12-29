@@ -54,6 +54,8 @@ pub struct Snapshot<'a> {
     pub phase: Phase,
     /// The installer's step, as the screen names it.
     pub step: Option<&'a str>,
+    /// Seconds it has been on that step.
+    pub on_step: u64,
     /// The image's bytes sent and its size.
     pub image: Option<(u64, u64)>,
     pub percent: Option<u8>,
@@ -69,6 +71,8 @@ pub struct Progress {
     hz: u64,
     started: u64,
     step: Option<String>,
+    /// When it began that step.
+    step_at: u64,
     image: Option<Image>,
     /// When the next `INSTALL PROGRESS` line is due.
     next_log: u64,
@@ -108,6 +112,7 @@ impl Progress {
             hz,
             started: now,
             step: None,
+            step_at: now,
             image: None,
             next_log: now.saturating_add(LOG_SECONDS * hz),
         }
@@ -121,6 +126,7 @@ impl Progress {
             return None;
         }
         self.step = Some(String::from(step));
+        self.step_at = now;
         Some(format!(
             "INSTALL STAGE step={} elapsed={} s image={}",
             token(step),
@@ -171,6 +177,7 @@ impl Progress {
         let mut snapshot = Snapshot {
             phase: Phase::Preparing,
             step: self.step.as_deref(),
+            on_step: now.saturating_sub(self.step_at) / self.hz,
             image: None,
             percent: None,
             rate: Rate::Unknown,
@@ -296,16 +303,51 @@ impl Snapshot<'_> {
 
     /// The lines Stela's console shows under its running step while macOS
     /// draws nothing new: plain ASCII, as its font has no more.
+    ///
+    /// Once the whole image is sent, macOS unpacks and checks it for many
+    /// minutes and nothing more is sent: a speed of 0.0 MiB/s beside 100%
+    /// read as a stuck install, so the panel then says what goes on and how
+    /// long the step has run instead.
     pub fn panel(&self) -> Vec<String> {
-        let image = match (self.phase, self.image) {
-            (Phase::Finishing, Some(_)) => format!("{}, all sent", self.image_of()),
-            (_, Some(_)) => self.image_of(),
-            (_, None) => String::from("not started yet"),
+        let elapsed = match self.elapsed {
+            0..60 => String::from("under 1 min"),
+            seconds => minutes(seconds / 60),
+        };
+        let field = |label: &str, value: &str| format!("{label:<15}{value}");
+        let headline =
+            String::from("macOS is being installed. This is normal; installs can take 1-2 hours.");
+        let idle = String::from(
+            "macOS has drawn nothing new for a minute; its screen comes back when it does.",
+        );
+        if self.phase == Phase::Finishing {
+            let step = match self.on_step {
+                0..60 => String::from(self.step.unwrap_or("finishing")),
+                seconds => format!(
+                    "{} (for {})",
+                    self.step.unwrap_or("finishing"),
+                    minutes(seconds / 60)
+                ),
+            };
+            return vec![
+                headline,
+                String::new(),
+                field("Now:", "macOS is unpacking itself and checking its files"),
+                field("Step:", &step),
+                field("System image:", "all copied"),
+                field("Time left:", "not known; this part can take a while"),
+                field("Elapsed:", &elapsed),
+                String::new(),
+                String::from("Please leave the PC on. It goes on by itself when this is done."),
+                idle,
+            ];
+        }
+        let image = match self.image {
+            Some(_) => self.image_of(),
+            None => String::from("not started yet"),
         };
         let speed = match (self.phase, self.rate) {
             (Phase::Preparing, _) => String::from("not measured yet"),
             (_, Rate::BytesPerSecond(rate)) => mib_per_second(rate),
-            (Phase::Finishing, _) => String::from("not measured"),
             (_, Rate::Waiting { seconds }) => format!(
                 "waiting for data (none for {})",
                 match seconds {
@@ -317,18 +359,12 @@ impl Snapshot<'_> {
         };
         let left = match (self.phase, self.rate, self.eta) {
             (Phase::Preparing, ..) => String::from("unknown until the image starts"),
-            (Phase::Finishing, ..) => String::from("the installer is finishing"),
             (_, _, Some(seconds)) => format!("about {}", minutes(seconds.div_ceil(60))),
             (_, Rate::Waiting { .. }, None) => String::from("unknown while it waits"),
             (..) => String::from("not known yet"),
         };
-        let elapsed = match self.elapsed {
-            0..60 => String::from("under 1 min"),
-            seconds => minutes(seconds / 60),
-        };
-        let field = |label: &str, value: &str| format!("{label:<15}{value}");
         vec![
-            String::from("macOS is being installed. This is normal; installs can take 1-2 hours."),
+            headline,
             String::new(),
             field("Step:", self.step.unwrap_or("starting")),
             field("System image:", &image),
@@ -336,9 +372,7 @@ impl Snapshot<'_> {
             field("Time left:", &left),
             field("Elapsed:", &elapsed),
             String::new(),
-            String::from(
-                "macOS has drawn nothing new for a minute; its screen comes back when it does.",
-            ),
+            idle,
         ]
     }
 
@@ -441,6 +475,7 @@ mod tests {
             Snapshot {
                 phase: Phase::Preparing,
                 step: None,
+                on_step: 125,
                 image: None,
                 percent: None,
                 rate: Rate::Unknown,
@@ -627,16 +662,21 @@ mod tests {
         assert!(!line.contains("waiting"), "{line}");
         let panel = finishing.panel();
         for expected in [
-            "System image:  1000 of 1000 MiB (100%), all sent",
-            "Time left:     the installer is finishing",
+            "Now:           macOS is unpacking itself and checking its files",
+            "Step:          restore image (for 18 min)",
+            "System image:  all copied",
         ] {
             assert!(
                 panel.iter().any(|line| line == expected),
                 "{expected:?} in {panel:?}"
             );
         }
-        let waiting = panel.iter().any(|line| line.contains("waiting"));
-        assert!(!waiting, "{panel:?}");
+        // Nothing there reads as a stuck install.
+        for wrong in ["waiting", "MiB/s", "100%"] {
+            let shown = panel.iter().any(|line| line.contains(wrong));
+            assert!(!shown, "{wrong:?} in {panel:?}");
+        }
+        assert!(panel.iter().all(|line| line.is_ascii()));
     }
 
     #[test]
@@ -756,8 +796,9 @@ mod tests {
         progress.image(100 * MIB, 100 * MIB, at(250));
         let sent = progress.snapshot(at(250)).panel();
         for expected in [
-            "System image:  100 of 100 MiB (100%), all sent",
-            "Time left:     the installer is finishing",
+            "Step:          finishing (for 4 min)",
+            "System image:  all copied",
+            "Time left:     not known; this part can take a while",
         ] {
             assert!(
                 sent.iter().any(|line| line == expected),

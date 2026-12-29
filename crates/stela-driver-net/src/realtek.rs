@@ -224,6 +224,10 @@ pub enum Warning {
     /// (`Ring::receive_ring`): the ring runs on packed 2 KiB buffers,
     /// without Linux's descriptor fetch mode ([`receive_config_for`]).
     PackedReceiveBuffers,
+    /// The link's power saving (ASPM L0s and L1) could not be turned off:
+    /// the chip starts with it as it is, as Linux r8169 goes on when
+    /// `pci_disable_link_state` fails.
+    LinkPowerUnchanged,
 }
 impl fmt::Display for Warning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -244,6 +248,9 @@ impl fmt::Display for Warning {
             ),
             Self::PackedReceiveBuffers => f.write_str(
                 "no DMA memory for 16 KiB receive buffers: started on packed 2 KiB buffers, without Linux's descriptor fetch mode",
+            ),
+            Self::LinkPowerUnchanged => f.write_str(
+                "the PCIe link's power saving could not be turned off: started with it as it is, as Linux does",
             ),
         }
     }
@@ -268,6 +275,58 @@ pub struct Realtek {
     /// Whether Linux's fetch mode was left for a frame that missed its
     /// buffer ([`Realtek::leave_multiple_fetch`]).
     fetch_left: bool,
+    jam: Jam,
+}
+
+/// How long a receiver overflows its FIFO without a frame, and how many
+/// such events are seen, before it counts as jammed.
+const JAM_US: u64 = 2_000_000;
+const JAM_EVENTS: u32 = 64;
+/// The restarts tried, each after twice the wait of the one before.
+const JAM_RESTARTS: u32 = 6;
+/// How long frames arrive after a restart before it counts as having
+/// worked, and the next jam starts from the first wait again.
+const JAM_HEALTHY_US: u64 = 60_000_000;
+
+/// A receiver that overflows its FIFO again and again while it hands over
+/// no frame and owns every slot of its ring. An RTL8168H (XID 541) did for
+/// whole boots, 10,000 overflows a second with the cable in and the link
+/// up, and received again only when the PC was started anew. Linux has no
+/// rule for it. A frame, or the overflows' end, ends the count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Jam {
+    /// The first overflow since the last frame, and the overflows since.
+    since: Option<u64>,
+    events: u32,
+    restarts: u32,
+    /// The first frame since the last restart.
+    healthy: Option<u64>,
+}
+impl Jam {
+    /// A frame at `now`. One [`JAM_HEALTHY_US`] after the first since the
+    /// last restart takes the restarts back: that one worked.
+    fn received(&mut self, now: impl FnOnce() -> u64) {
+        (self.since, self.events) = (None, 0);
+        if self.restarts != 0 {
+            let now = now();
+            if now.wrapping_sub(*self.healthy.get_or_insert(now)) >= JAM_HEALTHY_US {
+                (self.restarts, self.healthy) = (0, None);
+            }
+        }
+    }
+    /// An overflow at `now` with no frame: whether the chip is to be
+    /// restarted.
+    fn overflowed(&mut self, now: u64) -> bool {
+        let since = *self.since.get_or_insert(now);
+        self.events = self.events.saturating_add(1);
+        self.restarts < JAM_RESTARTS
+            && self.events >= JAM_EVENTS
+            && now.wrapping_sub(since) >= JAM_US << self.restarts
+    }
+    fn restarted(&mut self) {
+        (self.since, self.events, self.healthy) = (None, 0, None);
+        self.restarts += 1;
+    }
 }
 
 /// How often each receive event was among those acknowledged.
@@ -423,9 +482,11 @@ impl Realtek {
                 BlockError::Unsupported("not a supported Realtek PCI Ethernet candidate").into(),
             );
         }
+        let mut link_power_failed = false;
         let pcie_link_control = prepare_pcie_link(function, |function| {
             // SAFETY: caller grants exclusive PCI segment access and valid ECAM.
-            unsafe { pci::disable_aspm_link(function, handoff) }
+            link_power_failed = unsafe { pci::disable_aspm_link(function, handoff) }.is_err();
+            Ok(())
         })?;
         function.power_up(clock.minimum())?;
         let bars = function.bars()?;
@@ -474,6 +535,9 @@ impl Realtek {
         let mac = read_station(&hardware)?;
         let identity = format!("{:04x}:{:04x}", function.vendor, function.device);
         let mut warnings = Vec::new();
+        if link_power_failed {
+            warnings.push(Warning::LinkPowerUnchanged);
+        }
         let script = optional_firmware(provider, &identity, revision, &mut warnings);
         warnings.extend(hardware.configure_phy(script.as_ref(), subsystem == 0xe000_1458)?);
         hardware.reset()?; // Linux resets the MAC again after PHY initialization.
@@ -504,6 +568,7 @@ impl Realtek {
             signalled,
             events: Events::default(),
             fetch_left: false,
+            jam: Jam::default(),
         };
         if !net.receive.linux_layout() {
             net.warnings.push(Warning::PackedReceiveBuffers);
@@ -1126,7 +1191,11 @@ impl Link for Realtek {
             self.signalled,
         );
         let hardware = Hardware::new(&self.device, &self.clock, self.revision, self.function);
-        Some(format!("{line} {}", phy_line(&hardware, &self.warnings)))
+        Some(format!(
+            "{line} restarts={} {}",
+            self.jam.restarts,
+            phy_line(&hardware, &self.warnings)
+        ))
     }
     fn receive(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
         self.receive_frame(<[u8]>::to_vec)
@@ -1153,6 +1222,7 @@ impl Realtek {
         let frame = self.receive.receive_with(&mut take);
         self.leave_multiple_fetch();
         if frame.is_some() {
+            self.jam.received(|| self.clock.now());
             return Ok(frame);
         }
         // rtl8169_interrupt acknowledges every event it read (rtl_ack_events
@@ -1176,7 +1246,42 @@ impl Realtek {
             frame = self.receive.receive_with(take);
             self.leave_multiple_fetch();
         }
+        if frame.is_some() {
+            self.jam.received(|| self.clock.now());
+        } else if pending & RX_FIFO_OVERFLOW != 0
+            && self.jam.overflowed(self.clock.now())
+            && self.receive.device_owned() == DESCRIPTORS
+        {
+            self.restart();
+        }
         Ok(frame)
+    }
+
+    /// Restarts a jammed chip ([`Jam`]) as Linux's `rtl_reset_work` does:
+    /// its paths drained and the MAC reset ([`Hardware::stop`]), both rings
+    /// as new, the MAC configured and started again. The PHY and its link
+    /// stay. Only the revision seen to jam; one that does not stop is left
+    /// as it is, as it may still write its rings.
+    fn restart(&mut self) {
+        self.jam.restarted();
+        if self.revision.version != 46 || self.device.read32(TX_CONFIG) == u32::MAX {
+            return;
+        }
+        let mut hardware = Hardware::new(&self.device, &self.clock, self.revision, self.function);
+        if hardware.stop().is_err() {
+            return;
+        }
+        self.receive.restart(true);
+        self.transmit.restart(false);
+        // The revision's start takes no firmware script.
+        if hardware.configure_mac(None).is_ok()
+            && publish(&hardware, &self.receive, &self.transmit, self.mac).is_ok()
+            && self.signalled
+        {
+            hardware.interrupts_on(SIGNALLED_EVENTS);
+        }
+        // The next look at the link applies what its speed needs.
+        self.link = RuntimeLink::default();
     }
 
     /// Clears `RX_MULTI_EN` once, after the first completed descriptor

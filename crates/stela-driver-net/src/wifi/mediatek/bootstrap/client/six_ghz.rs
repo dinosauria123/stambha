@@ -62,6 +62,7 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
         if s.phase != Phase::Idle || s.authentication_end.is_some() || s.six_ghz.is_some() {
             return Err(Error::Busy);
         }
+        Self::join_begins(s);
         if !s
             .pmf_observations
             .iter()

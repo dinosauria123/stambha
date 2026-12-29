@@ -19,7 +19,10 @@
 //!   contents the CPU writes in place. Once reported, the copy is refreshed
 //!   only by a command buffer that uses it, and only when the surface's
 //!   seed differs from the one it was copied at or a command buffer wrote
-//!   the surface through another object since. Before, every command
+//!   the surface through another object since. A seed changes as the CPU
+//!   begins to write, not as it ends: a copy filled for a seed report alone
+//!   may hold a frame half written, so the first command buffer that names
+//!   the texture fills it again ([`AlignedCopy::named`]). Before, every command
 //!   buffer copied every such plane: 10.4 million texels each on an AMD
 //!   iGPU, whose 256-byte linear rows a 4K video wallpaper's planes miss,
 //!   half of its time while the desktop animated;
@@ -101,6 +104,14 @@ pub(in crate::metal::device) struct AlignedCopy {
     /// ([`Device::write_aligned_rows`]), which changes no seed: the next
     /// command buffer refreshes it, whether or not it names the texture.
     rows_written: bool,
+    /// The copy was last filled, or the surface written, by a command buffer
+    /// that names it. macOS raises a surface's seed as a CPU write locks it
+    /// (`IOSurfaceLock`) and not as the write ends, so a copy filled for a
+    /// seed report alone, which any command buffer of the process brings,
+    /// may hold a video frame its decoder was still writing, and nothing
+    /// tells when the frame is whole: the next use of the texture by name,
+    /// which its writer has handed it over for, fills it once more.
+    named: bool,
 }
 
 /// When an aligned copy is refreshed from its rows.
@@ -268,6 +279,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 texel_bytes,
                 device: false,
                 rows_written: false,
+                named: false,
             }),
         ))
     }
@@ -324,6 +336,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             texel_bytes,
             device: true,
             rows_written: false,
+            named: false,
         })
     }
 
@@ -427,7 +440,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     /// [`Refresh::Changed`] copy whose surface's seed differs from the one
     /// it was last filled at: of a texture it uses (`surfaces`), or of one
     /// kept in device memory it may reach unnamed whose seed changed
-    /// (`seeds`, which the guest reports of every such live texture). A
+    /// (`seeds`, which the guest reports of every such live texture). One
+    /// filled for such a report is filled again by the first command buffer
+    /// that uses its texture, at the same seed too ([`AlignedCopy::named`]). A
     /// device copy no command buffer filled yet, of a texture it writes
     /// unreported, is filled first as well. A reported texture's `Always`
     /// copies become `Changed`.
@@ -447,14 +462,16 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         seeds: &[SurfaceNote],
         writes: &[TextureId],
     ) -> (Vec<Command>, Vec<Command>) {
-        let used: Vec<(TextureId, SurfaceNote)> = surfaces
+        // Each with whether the command buffer names the texture.
+        let used: Vec<(TextureId, SurfaceNote, bool)> = surfaces
             .iter()
-            .chain(seeds)
-            .filter_map(|note| Some((self.aligned_root(note.texture?)?, *note)))
+            .map(|note| (note, true))
+            .chain(seeds.iter().map(|note| (note, false)))
+            .filter_map(|(note, named)| Some((self.aligned_root(note.texture?)?, *note, named)))
             .collect();
         // A reported use says the texture is an IOSurface's, whose writes
         // change its seed or come from command buffers, which report them.
-        for (root, _) in &used {
+        for (root, ..) in &used {
             for copy in self
                 .resources
                 .aligned_copies
@@ -480,7 +497,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // writes without reporting it, is filled first: encodes compare
         // with it.
         for id in writes {
-            if used.iter().any(|(root, _)| root == id) {
+            if used.iter().any(|(root, ..)| root == id) {
                 continue;
             }
             lead.extend(
@@ -497,20 +514,21 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         // The textures named for a new seed, whose copies refresh now.
         let mut named_anew: Vec<(TextureId, SurfaceNote)> = Vec::new();
-        for (root, note) in &used {
+        for (root, note, named) in &used {
             let Some(copies) = self.resources.aligned_copies.get_mut(&root.0) else {
                 continue;
             };
             for copy in copies {
                 if let Refresh::Changed { surface, filled } = &mut copy.refresh {
                     *surface = Some(note.surface);
-                    if *filled != Some(note.seed) {
+                    if *filled != Some(note.seed) || *named && !copy.named {
                         *filled = Some(note.seed);
+                        copy.named = *named;
                         // Unless refreshed above for the CPU's writes.
                         if !lead.contains(&copy.rows.refresh()) {
                             lead.push(copy.rows.refresh());
                         }
-                        if surfaces.contains(note) && !named_anew.contains(&(*root, *note)) {
+                        if *named && !named_anew.contains(&(*root, *note)) {
                             named_anew.push((*root, *note));
                         }
                     }
@@ -572,6 +590,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     refreshes.push(copy.rows.refresh());
                 }
                 *filled = Some(seed);
+                copy.named = true;
             }
         }
         if !refreshes.is_empty() {
@@ -696,7 +715,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     }
 
     /// Whether texture `id` keeps a device copy of its planes that holds
-    /// their rows as of the surface's seed last reported: filled, and not
+    /// their rows as of the surface's seed last reported: filled for a
+    /// command buffer that named it ([`AlignedCopy::named`]), and not
     /// written for the CPU by the service since.
     pub(in crate::metal::device) fn device_copy_holds_rows(&self, id: TextureId) -> bool {
         let mut copies = self
@@ -710,6 +730,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         copies.peek().is_some()
             && copies.all(|copy| {
                 !copy.rows_written
+                    && copy.named
                     && matches!(
                         copy.refresh,
                         Refresh::Changed {

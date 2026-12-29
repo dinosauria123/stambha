@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garvit Surana <251430630+garvitsurana271@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 12:00:00 +0000
+Subject: [PATCH] anv: an execbuf i915 never saw loses no device
+
+Stambha's Linux runs on one processor, which a firmware method can hold for
+a second. An execbuf no task took in 400 ms is withdrawn and answered
+ETIMEDOUT, which ANV took for a lost device: WindowServer ended each time
+and each lost device kept its memory, until the third left too little for
+the desktop (TECNO K15S, i5-13420H, stambha issue #147).
+
+The submission's own batch answers VK_NOT_READY instead, and the caller
+submits it again. Nothing ran and no signal was made. A batch that follows
+one of the same submission, a companion's, a trace's or the one after a
+performance query's preamble, still loses the device, as a part of the
+submission runs.
+---
+ src/intel/vulkan/i915/anv_batch_chain.c | 21 +++++++++++++++++----
+ 1 file changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/src/intel/vulkan/i915/anv_batch_chain.c b/src/intel/vulkan/i915/anv_batch_chain.c
+index 599e23a..ee2b616 100644
+--- a/src/intel/vulkan/i915/anv_batch_chain.c
++++ b/src/intel/vulkan/i915/anv_batch_chain.c
+@@ -691,12 +691,16 @@ setup_async_execbuf(struct anv_execbuf *execbuf,
+    return VK_SUCCESS;
+ }
+ 
+-#define anv_gem_execbuffer(q, e) anv_gem_execbuffer_impl((q), (e), __func__, __LINE__)
++#define anv_gem_execbuffer(q, e) \
++   anv_gem_execbuffer_impl((q), (e), false, __func__, __LINE__)
++/* For a submission's own batch, the first of it to reach i915. */
++#define anv_gem_execbuffer_first(q, e) \
++   anv_gem_execbuffer_impl((q), (e), true, __func__, __LINE__)
+ 
+ static VkResult
+ anv_gem_execbuffer_impl(struct anv_queue *queue,
+                         struct drm_i915_gem_execbuffer2 *execbuf,
+-                        const char *func, int line)
++                        bool first, const char *func, int line)
+ {
+    struct anv_device *device = queue->device;
+ 
+@@ -712,6 +716,12 @@ anv_gem_execbuffer_impl(struct anv_queue *queue,
+          return VK_SUCCESS;
+ 
+       const int err = errno;
++      /* Stambha's answer to an ioctl its Linux side never took: i915 did not
++       * see the batch, so nothing was lost and the caller can submit again.
++       */
++      if (first && err == ETIMEDOUT)
++         return VK_NOT_READY;
++
+       if (err != ENOMEM)
+          return anv_queue_set_lost(queue, err, "%s(%d) failed: errno=%d",
+                                    func, line, err);
+@@ -1006,8 +1016,11 @@ i915_queue_exec_locked(struct anv_queue *queue,
+    ANV_RMV(bos_gtt_map, device, execbuf.bos, execbuf.bo_count);
+ 
+    if (result == VK_SUCCESS) {
+-      result = anv_gem_execbuffer(queue, &execbuf.execbuf);
+-      if (result != VK_SUCCESS)
++      /* A performance query's preamble above already reached i915. */
++      result = perf_query_pool ?
++         anv_gem_execbuffer(queue, &execbuf.execbuf) :
++         anv_gem_execbuffer_first(queue, &execbuf.execbuf);
++      if (result != VK_SUCCESS && result != VK_NOT_READY)
+          anv_i915_debug_submit(&execbuf);
+    }
+ 
+-- 
+2.53.0
+

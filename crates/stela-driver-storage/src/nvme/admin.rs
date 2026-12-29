@@ -303,6 +303,7 @@ impl Controller {
                 self.events.completed = Some((result, status));
             } else if let Some(at) = self.aborts.iter().position(|abort| *abort == id) {
                 self.aborts.swap_remove(at);
+                parts::note(parts::Recovery::AbortAnswered { result, status });
             } else if let Some(errand) = self.errand.as_mut().filter(|errand| errand.id == id) {
                 errand.completed = Some((result, status));
                 if errand.data {

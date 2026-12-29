@@ -10,6 +10,9 @@ __BEGIN_DECLS
 /* Allocation from the host's heap, of exactly the size and alignment given back. */
 void *stela_libc_allocate(size_t size, size_t alignment);
 void stela_libc_release(void *pointer, size_t size, size_t alignment);
+/* Grow a block to size bytes, moved with its contents where it cannot grow in
+ * place; NULL leaves it as it is. */
+void *stela_libc_reallocate(void *pointer, size_t old, size_t size, size_t alignment);
 /* One line or part of one for the host's log. */
 void stela_libc_log(const char *text, size_t size);
 _Noreturn void stela_libc_fatal(const char *message);

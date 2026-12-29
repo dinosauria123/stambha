@@ -63,7 +63,15 @@ pub struct Mt7925<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> {
     interface: Context,
     country: Country,
     recovery: Option<Box<dyn Recover<I, Q, C, S>>>,
+    /// Joins in a row whose every authentication or association frame went
+    /// unacknowledged until the retries ran out.
+    unheard: u8,
+    /// The chip is reset once the failed join's peer is retired.
+    reset_wanted: bool,
 }
+
+/// Unheard joins in a row after which an MT7925 is reset before the next.
+const UNHEARD_RESET: u8 = 2;
 
 impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> Station<I, Q, C, S> {
     /// Keep `link`, whose station interface is `interface`, connected to
@@ -82,6 +90,8 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> Station<I, Q, C,
                 interface,
                 country,
                 recovery: None,
+                unheard: 0,
+                reset_wanted: false,
             },
             network,
             entropy,
@@ -101,6 +111,15 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> Mt7925<I, Q, C, 
     /// One pass with no keeper behind it, for what the link says after it.
     pub(crate) fn link_mut(&mut self) -> &mut ManagedLink<I, Q, C, S> {
         &mut self.link
+    }
+}
+
+impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> Mt7925<I, Q, C, S> {
+    /// A reset this radio asked for is due: the failed join's peer is
+    /// retired, so nothing of it is in flight when the recovery resets the
+    /// chip.
+    fn reset_due(&self) -> bool {
+        self.reset_wanted && self.link.phase() == Phase::Idle
     }
 }
 
@@ -146,7 +165,7 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> Radio for Mt7925
     fn service(&mut self) -> Result<(), LinkControlError> {
         // A lost link that recovers is left alone: the recovery owns the
         // hardware now.
-        if self.recovery.is_some() && self.link.lost() {
+        if self.recovery.is_some() && (self.link.lost() || self.reset_due()) {
             return Ok(());
         }
         self.link.service().map(|_| ())
@@ -171,6 +190,8 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> Radio for Mt7925
         };
         let mut old = core::mem::replace(&mut self.link, link);
         self.interface = interface;
+        self.reset_wanted = false;
+        self.unheard = 0;
         // SAFETY: the completed attempt reset the WLAN subsystem and
         // reprogrammed every ring base, so the old link's firmware and DMA
         // are gone, and nothing else uses the old link. One that does not
@@ -205,7 +226,7 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> Radio for Mt7925
     }
 
     fn stage(&self) -> Stage {
-        if self.link.lost() {
+        if self.link.lost() || self.reset_due() {
             return Stage::Lost;
         }
         match self.link.phase() {
@@ -222,6 +243,30 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> Radio for Mt7925
     }
     fn transmit_detail(&self) -> String {
         self.link.transmit_detail()
+    }
+
+    /// After a failed WPA3 join, every join of paulstelian97's MT7925 ended
+    /// at once, its frames never on the air, until the PC restarted, where
+    /// a fresh chip joined the same network at once. Two such joins in a row
+    /// reset the chip, as `mt7925e_mac_reset` does, so whatever the firmware
+    /// kept of the old join goes; the line says so.
+    fn join_ended(&mut self) -> String {
+        let Some((ended, unheard)) = self.link.join_end() else {
+            return String::new();
+        };
+        if !unheard {
+            self.unheard = 0;
+            return ended;
+        }
+        self.unheard = self.unheard.saturating_add(1);
+        if self.unheard >= UNHEARD_RESET && self.recovery.is_some() && self.link.is_mt7925() {
+            self.reset_wanted = true;
+            return format!(
+                "{ended}; {} joins in a row never reached the AP: resetting the chip before the next, as mt7925e_mac_reset does",
+                self.unheard
+            );
+        }
+        ended
     }
 
     fn channels(&self, band: Band) -> Vec<(Channel, u32)> {

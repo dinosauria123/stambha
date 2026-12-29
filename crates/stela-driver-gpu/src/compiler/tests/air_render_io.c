@@ -66,6 +66,47 @@ static const char *vertex =
    "!42 = !{i32 2, !\"air.vertex_input\", !\"air.location_index\", i32 5, i32 1,"
    " !\"air.arg_type_name\", !\"short\", !\"air.arg_name\", !\"narrow\"}\n";
 
+/* A vertex function whose layer is a uchar and whose viewport is a ushort,
+ * as VFX.framework's custom_mesh_vert has them. */
+#define NARROW_RESULT "<{ <4 x float>, i8, i16 }>"
+static const char *narrow_indices =
+   "define " NARROW_RESULT " @vertex(<4 x float> %p, i8 %l, i16 %v) {\n"
+   "%a0 = insertvalue " NARROW_RESULT " undef, <4 x float> %p, 0\n"
+   "%a1 = insertvalue " NARROW_RESULT " %a0, i8 %l, 1\n"
+   "%a2 = insertvalue " NARROW_RESULT " %a1, i16 %v, 2\n"
+   "ret " NARROW_RESULT " %a2\n}\n"
+   "!air.vertex = !{!2}\n"
+   "!2 = !{ptr @vertex, !3, !4}\n!3 = !{!30, !31, !32}\n"
+   "!30 = !{!\"air.position\", !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"position\"}\n"
+   "!31 = !{!\"air.render_target_array_index\", !\"air.arg_type_name\", !\"uchar\","
+   " !\"air.arg_name\", !\"layer_id\"}\n"
+   "!32 = !{!\"air.viewport_array_index\", !\"air.shared\", !\"air.arg_type_name\", !\"ushort\","
+   " !\"air.arg_name\", !\"viewport_id\"}\n"
+   "!4 = !{!40, !41, !42}\n"
+   "!40 = !{i32 0, !\"air.vertex_input\", !\"air.location_index\", i32 0, i32 1,"
+   " !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"p\"}\n"
+   "!41 = !{i32 1, !\"air.vertex_input\", !\"air.location_index\", i32 1, i32 1,"
+   " !\"air.arg_type_name\", !\"uchar\", !\"air.arg_name\", !\"l\"}\n"
+   "!42 = !{i32 2, !\"air.vertex_input\", !\"air.location_index\", i32 2, i32 1,"
+   " !\"air.arg_type_name\", !\"ushort\", !\"air.arg_name\", !\"v\"}\n";
+
+/* A vertex function of several blocks, whose return lies past its first, as
+ * VFX.framework's custom_mesh_vert and particle_quad_vert are. */
+static const char *looping =
+   "define <4 x float> @vertex(<4 x float> %p) {\n"
+   "entry:\n%n = extractelement <4 x float> %p, i32 0\nbr label %loop\n"
+   "loop:\n%i = phi float [ 0.0, %entry ], [ %j, %loop ]\n"
+   "%q = phi <4 x float> [ %p, %entry ], [ %r, %loop ]\n"
+   "%j = fadd float %i, 1.0\n%r = fadd <4 x float> %q, %p\n"
+   "%again = fcmp olt float %j, %n\nbr i1 %again, label %loop, label %done\n"
+   "done:\nret <4 x float> %r\n}\n"
+   "!air.vertex = !{!2}\n"
+   "!2 = !{ptr @vertex, !3, !4}\n!3 = !{!30}\n"
+   "!30 = !{!\"air.position\", !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"position\"}\n"
+   "!4 = !{!40}\n"
+   "!40 = !{i32 0, !\"air.vertex_input\", !\"air.location_index\", i32 0, i32 1,"
+   " !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"p\"}\n";
+
 /* A vertex function writing only its position, for amplification. */
 static const char *position_only =
    "define <4 x float> @vertex(<4 x float> %p) {\nret <4 x float> %p\n}\n"
@@ -261,6 +302,22 @@ vertex_functions_fetch_attributes_and_write_builtins(void)
    /* Amplified, the layer and viewport take the view's offsets. */
    shader = translate(vertex, STELA_AIR_VERTEX, true, &error);
    assert(shader && view_mapping_loads(shader) == 1);
+   ralloc_free(shader);
+   /* Narrow indices cross in the same 32-bit outputs. */
+   shader = translate(narrow_indices, STELA_AIR_VERTEX, false, &error);
+   if (!shader)
+      fprintf(stderr, "narrow indices: %u %s\n", error.kind, error.detail);
+   assert(shader);
+   assert(typed(variable(shader, nir_var_shader_out, VARYING_SLOT_LAYER, 0), GLSL_TYPE_INT, 1));
+   assert(typed(variable(shader, nir_var_shader_out, VARYING_SLOT_VIEWPORT, 0), GLSL_TYPE_INT, 1));
+   ralloc_free(shader);
+   /* Its mapping loads in the prelude, whatever blocks follow: loaded at a
+    * return, Weather's particle meshes were refused (#139). */
+   shader = translate(looping, STELA_AIR_VERTEX, true, &error);
+   if (!shader)
+      fprintf(stderr, "looping: %u %s\n", error.kind, error.detail);
+   assert(shader && view_mapping_loads(shader) == 1);
+   assert(typed(variable(shader, nir_var_shader_out, VARYING_SLOT_LAYER, 0), GLSL_TYPE_INT, 1));
    ralloc_free(shader);
    shader = translate(position_only, STELA_AIR_VERTEX, true, &error);
    assert(shader && view_mapping_loads(shader) == 1);

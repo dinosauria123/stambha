@@ -51,6 +51,10 @@ pub enum PixelFormat {
     /// them (an sRGB view encodes through the curve as it writes), so each
     /// shows its value clamped to the display's [0, 1]: [`XR10_DISPLAY`].
     Xr10A8 { alpha: u64, alpha_stride: u32 },
+    /// `'w30r'`, the guest's Metal `BGR10_XR` (CoreVideo's
+    /// `30RGBLEPackedWideGamut`), a CAMetalLayer's drawable: the color words
+    /// of [`Self::Xr10A8`] alone, opaque whatever their top two bits hold.
+    Xr10,
 }
 
 /// The 8-bit display value of each extended-range code: its value
@@ -97,7 +101,7 @@ static XR10_PIXEL: [[u32; 1024]; 3] = {
 /// with no arithmetic on the codes (about three times faster than
 /// computing the clamps, with or without vector units).
 #[inline(never)]
-fn xr10_row(row: &mut [u8]) {
+pub fn xr10_row(row: &mut [u8]) {
     let [blue, green, red] = &XR10_PIXEL;
     for pixel in row.as_chunks_mut::<4>().0 {
         let word = u32::from_le_bytes(*pixel);
@@ -117,14 +121,15 @@ impl PixelFormat {
             PixelFormat::Rgba8888 => u32::from_be_bytes(*b"RGBA"),
             PixelFormat::Argb2101010 => u32::from_be_bytes(*b"l10r"),
             PixelFormat::Xr10A8 { .. } => u32::from_be_bytes(*b"&b38"),
+            PixelFormat::Xr10 => u32::from_be_bytes(*b"w30r"),
         }
     }
 
-    /// The format of the rows [`Layer::read_row`] returns: two-plane
-    /// extended-range rows arrive as BGRA8.
+    /// The format of the rows [`Layer::read_row`] returns: extended-range
+    /// rows arrive as BGRA8.
     const fn row_format(self) -> Self {
         match self {
-            PixelFormat::Xr10A8 { .. } => PixelFormat::Bgra8888,
+            PixelFormat::Xr10A8 { .. } | PixelFormat::Xr10 => PixelFormat::Bgra8888,
             format => format,
         }
     }
@@ -136,6 +141,7 @@ impl PixelFormat {
             PixelFormat::Bgra8888,
             PixelFormat::Rgba8888,
             PixelFormat::Argb2101010,
+            PixelFormat::Xr10,
         ]
         .into_iter()
         .find(|format| format.fourcc() == code)
@@ -252,6 +258,16 @@ pub trait Scanout {
         Ok(false)
     }
 
+    /// Whether the rows [`Self::try_present_rows`] fills sit beneath a frame
+    /// the sink took from a GPU read-back, not from the guest's planes: the
+    /// composer then keeps the sink's pixels for the bottom layer instead of
+    /// replacing them with the (by then stale) planes, whether it fills a
+    /// cursor's rows or the whole frame, so a cursor-only update blends onto
+    /// the desktop already on screen.
+    fn keeps_read_back(&self) -> bool {
+        false
+    }
+
     /// The refresh rates in millihertz the monitor runs [`Self::mode`] at,
     /// fastest first, [`Self::refresh_millihertz`] among them: what the
     /// model advertises for the mode.
@@ -261,9 +277,14 @@ pub trait Scanout {
 
     /// Run the monitor at `millihertz`, one of [`Self::refresh_rates`], as
     /// the AP's mode set asks; the model paces at it from then on. A sink
-    /// with one rate refuses.
-    fn set_refresh(&mut self, _millihertz: u32) -> Result<()> {
-        Err(refuse!("the host scanout runs one refresh rate"))
+    /// with one rate accepts reapplication of its current rate (the mode
+    /// set also re-lights the panel) and refuses any other.
+    fn set_refresh(&mut self, millihertz: u32) -> Result<()> {
+        if self.refresh_rates().contains(&millihertz) {
+            Ok(())
+        } else {
+            Err(refuse!("the host scanout runs one refresh rate"))
+        }
     }
 
     /// How long ago, in nanoseconds, the monitor's last vertical blank
@@ -600,8 +621,8 @@ impl Layer {
     }
 
     /// Reads source row `from_y` from its pixel `skip` into `out`, in
-    /// [`PixelFormat::row_format`]: a two-plane extended-range row is
-    /// converted, its alpha read from its plane unless `opaque` (a
+    /// [`PixelFormat::row_format`]: an extended-range row is converted, a
+    /// two-plane one's alpha read from its plane unless `opaque` (a
     /// premultiplied bottom layer, which shows over black whatever its
     /// alpha).
     fn read_row(
@@ -621,6 +642,10 @@ impl Layer {
             .ok_or(refuse!("layer row address overflows"))?;
         if !read(iova, out) {
             return Err(refuse!("surface row is not reachable through its DART"));
+        }
+        if self.surface.format == PixelFormat::Xr10 {
+            xr10_row(out);
+            return Ok(());
         }
         let PixelFormat::Xr10A8 {
             alpha,
@@ -732,7 +757,7 @@ impl PixelFormat {
         match self {
             PixelFormat::Bgra8888 => Some((2, 0)),
             PixelFormat::Rgba8888 => Some((0, 2)),
-            PixelFormat::Argb2101010 | PixelFormat::Xr10A8 { .. } => None,
+            PixelFormat::Argb2101010 | PixelFormat::Xr10A8 { .. } | PixelFormat::Xr10 => None,
         }
     }
 
@@ -748,7 +773,9 @@ impl PixelFormat {
                 [ten(20), ten(10), ten(0), (value >> 30) as u8 * 85]
             }
             // Its rows are read as BGRA8 (`row_format`).
-            PixelFormat::Xr10A8 { .. } => [pixel[2], pixel[1], pixel[0], pixel[3]],
+            PixelFormat::Xr10A8 { .. } | PixelFormat::Xr10 => {
+                [pixel[2], pixel[1], pixel[0], pixel[3]]
+            }
         }
     }
 }
@@ -1121,10 +1148,12 @@ pub(crate) fn present(
         return Ok(());
     }
     let mut rows = Rows::new(layers, mode)?;
-    // A premultiplied bottom layer read whole shows over black whatever
-    // its alpha, which it does not read.
+    // A bottom layer read whole shows over black whatever its alpha, which it
+    // does not read: the screen's own surface covers every pixel. A Metal
+    // two-plane surface whose alpha plane no GPU work reached read as fully
+    // transparent and blacked the desktop; its color plane is what shows.
     let direct_base = rows.direct_base;
-    let alpha = |index: usize| !(index == 0 && direct_base && layers[0].premultiplied);
+    let alpha = |index: usize| !(index == 0 && direct_base);
     let damage = match refine(layers, mode, damage, alpha, &mut read, composed) {
         Ok(damage) => damage,
         Err(error) => {
@@ -1164,8 +1193,15 @@ fn present_rows(
 ) -> Result<()> {
     let mode = sink.mode();
     let height = mode.height as usize;
+    // A sink whose kept frame came from a GPU read-back keeps its pixels for
+    // the bottom layer under every update, a whole frame included.
+    let over_kept = sink.keeps_read_back();
     if sink.try_present_rows(damage.clone(), &mut |y, row| {
-        rows.compose(y, row, &mut read)
+        if over_kept {
+            rows.compose_kept(y, row, &mut read)
+        } else {
+            rows.compose(y, row, &mut read)
+        }
     })? {
         composed.current = false;
         return Ok(());
@@ -1284,7 +1320,9 @@ impl<'a> Rows<'a> {
             red,
             blue,
             format: mode.format,
-            direct_base: layers.first().is_some_and(|layer| layer.covers_mode(mode)),
+            direct_base: layers
+                .first()
+                .is_some_and(|layer| layer.premultiplied && layer.covers_mode(mode)),
             drawn: Vec::new(),
             scratch: Vec::new(),
             columns,
@@ -1300,7 +1338,29 @@ impl<'a> Rows<'a> {
         out: &mut [u8],
         read: &mut impl FnMut(usize, u64, &mut [u8]) -> bool,
     ) -> Result<()> {
-        if !self.direct_base {
+        self.compose_rows(y, out, read, false)
+    }
+
+    /// [`Self::compose`] over the pixels `out` already holds, which the sink
+    /// took from a GPU read-back: the bottom layer's pixels are those, not
+    /// the guest's planes, and the layers above blend over them.
+    fn compose_kept(
+        &mut self,
+        y: usize,
+        out: &mut [u8],
+        read: &mut impl FnMut(usize, u64, &mut [u8]) -> bool,
+    ) -> Result<()> {
+        self.compose_rows(y, out, read, true)
+    }
+
+    fn compose_rows(
+        &mut self,
+        y: usize,
+        out: &mut [u8],
+        read: &mut impl FnMut(usize, u64, &mut [u8]) -> bool,
+        kept: bool,
+    ) -> Result<()> {
+        if !kept && !self.direct_base {
             out.as_chunks_mut::<4>().0.fill([0, 0, 0, 0xff]);
         }
         self.drawn.clear();
@@ -1313,7 +1373,7 @@ impl<'a> Rows<'a> {
                 continue;
             }
             let (surface, source, destination) = (layer.surface, layer.source, layer.destination);
-            // Two-plane extended-range rows arrive as BGRA8.
+            // Extended-range rows arrive as BGRA8.
             let surface = Surface {
                 format: surface.format.row_format(),
                 ..surface
@@ -1324,9 +1384,21 @@ impl<'a> Rows<'a> {
                 / (2 * u64::from(destination.height));
             let out = &mut out[xs[0] * 4..xs[1] * 4];
             let read = &mut |iova: u64, bytes: &mut [u8]| read(index, iova, bytes);
+            if index == 0 && kept {
+                // The kept pixels are this layer's, rendered on the GPU
+                // and already opaque: reading the plane here would replace
+                // the desktop with older guest pixels. A straight-alpha
+                // bottom layer needs the same treatment as a premultiplied
+                // one; its read-back pixels already had alpha applied.
+                continue;
+            }
             if index == 0 && self.direct_base {
-                layer.read_row(from_y, 0, out, read, layer.premultiplied)?;
-                make_opaque(out, layer.premultiplied);
+                // The bottom layer covers the screen: its alpha plane says
+                // nothing about the pixels shown over black. Take its color
+                // plane as opaque; a GPU that did not write a two-plane
+                // surface's alpha otherwise blacks the desktop.
+                layer.read_row(from_y, 0, out, read, true)?;
+                make_opaque(out, true);
                 continue;
             }
             let mut columns = &self.columns[index][..];
@@ -1500,11 +1572,12 @@ mod tests {
     }
 
     #[test]
-    fn fourcc_round_trips_the_two_known_formats() {
+    fn fourcc_round_trips_the_known_formats() {
         for format in [
             PixelFormat::Bgra8888,
             PixelFormat::Rgba8888,
             PixelFormat::Argb2101010,
+            PixelFormat::Xr10,
         ] {
             assert_eq!(PixelFormat::from_fourcc(format.fourcc()), Some(format));
         }
@@ -1576,6 +1649,45 @@ mod tests {
                 alpha_stride: 1280,
             },
             iova: 0,
+        }
+    }
+
+    /// A `w30r` surface shows its codes' values and is opaque: premultiplied
+    /// or straight, at the bottom or scaled over another layer, with its
+    /// words' top two bits zeros or ones.
+    #[test]
+    fn opaque_extended_range_surfaces_show_their_codes() {
+        let mut memory = alloc::vec![0u8; 5_251_264];
+        let surface = Surface {
+            format: PixelFormat::Xr10,
+            ..extended_surface(&mut memory)
+        };
+        // Apple's encoder writes ones above the codes; the CPU may not.
+        for word in memory[..5120 * 400].as_chunks_mut::<4>().0 {
+            word[3] |= 0xc0;
+        }
+        let mode = Mode {
+            width: 1280,
+            height: 800,
+            format: PixelFormat::Bgra8888,
+        };
+        let whole = Rect::whole(1280, 800);
+        let display = |code: usize| XR10_DISPLAY[code % 1024];
+        let shown = |x: usize, y: usize| [display(x), display(y), display(x + y), 0xff];
+        for premultiplied in [false, true] {
+            let layer = Layer::new(surface, whole, whole, premultiplied).unwrap();
+            let frame = compose(&[layer], mode, reader(&memory)).unwrap();
+            for (x, y) in [(0, 0), (700, 1), (1279, 799), (383, 400)] {
+                let at = (y * 1280 + x) * 4;
+                assert_eq!(frame[at..at + 4], shown(x, y), "{x} {y}");
+            }
+            let source = Rect::whole(640, 400);
+            let scaled = Layer::new(surface, source, whole, premultiplied).unwrap();
+            let frame = compose(&[layer, scaled], mode, reader(&memory)).unwrap();
+            for (x, y) in [(0, 0), (700, 1), (1279, 799), (383, 400)] {
+                let at = (y * 1280 + x) * 4;
+                assert_eq!(frame[at..at + 4], shown(x / 2, y / 2), "{x} {y}");
+            }
         }
     }
 
@@ -1942,11 +2054,16 @@ mod tests {
             })
             .unwrap();
             // The overlay's one on-screen pixel is all of it that is read.
-            assert_eq!(reads, [(44, 16), (76, 16), (112, 4)]);
-            assert_eq!(
-                outputs[..2],
-                [frame.as_ptr(), frame.as_ptr().wrapping_add(16)]
-            );
+            // A premultiplied full base takes the direct path (reads into
+            // the frame rows); a straight base blends over black through
+            // scratch instead, checked by the reference comparison below.
+            if premultiplied {
+                assert_eq!(reads, [(44, 16), (76, 16), (112, 4)]);
+                assert_eq!(
+                    outputs[..2],
+                    [frame.as_ptr(), frame.as_ptr().wrapping_add(16)]
+                );
+            }
             assert_eq!(frame, reference(&layers, MODE, &memory));
         }
 

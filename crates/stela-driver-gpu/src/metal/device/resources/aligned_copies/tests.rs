@@ -405,6 +405,8 @@ fn a_large_sampled_surface_is_copied_only_where_used_and_changed() {
         row_copies(device)
     };
     assert_eq!(seeds(&mut device, &[note(Some(texture), 9)]), both);
+    // The CPU may have been writing still: the first named use copies again.
+    assert_eq!(commit(&mut device, &[note(Some(texture), 9)], &[]), both);
     assert_eq!(commit(&mut device, &[note(Some(texture), 9)], &[]), []);
     assert_eq!(commit(&mut device, &[note(Some(texture), 8)], &[]), both);
     // Another texture over the same surface (another connection's, as the
@@ -433,6 +435,69 @@ fn a_large_sampled_surface_is_copied_only_where_used_and_changed() {
     assert_eq!(commit(&mut device, &[note(Some(texture), 8)], &[]), []);
     device.destroy_texture(other).unwrap();
     device.destroy_texture(texture).unwrap();
+}
+
+/// A software decoder locks a pool's surface, which raises its seed, and
+/// writes the frame for milliseconds; unlocking changes no seed
+/// (`IOSurface::lock` and `unlock` in macOS 27.2's kernel). Meanwhile every
+/// command buffer of WindowServer may report the new seed of the texture it
+/// keeps over the surface, which copies the frame half written: the moving
+/// lock screen wallpaper showed green blocks and black bands, as the copy
+/// then passed for the finished frame's (#168). The command buffer that
+/// draws the frame names it at the same seed and copies it again.
+#[test]
+fn a_video_frame_copied_while_its_decoder_wrote_is_copied_again_when_drawn() {
+    let mut device = device();
+    let buffer = buffer(&mut device, 8 << 20);
+    let surface = descriptor(
+        PixelFormat::Ycbcr10_420_2p,
+        1920,
+        1080,
+        TextureUsage::SHADER_READ,
+    );
+    let planes = [
+        PlaneLayout {
+            offset: 0,
+            bytes_per_row: 3840,
+        },
+        PlaneLayout {
+            offset: 4 << 20,
+            bytes_per_row: 3840,
+        },
+    ];
+    let frame = device
+        .new_two_plane_texture(buffer, &surface, planes, 0)
+        .unwrap();
+    let both = [
+        (true, 0, 1920, [1920, 1080, 1]),
+        (true, 4 << 20, 960, [960, 540, 1]),
+    ];
+    let note = |seed| SurfaceNote {
+        texture: Some(frame),
+        surface: 42,
+        seed,
+    };
+    let commit = |device: &mut TestDevice, named: &[SurfaceNote], seeds: &[SurfaceNote]| {
+        let mut commands = device.new_command_buffer();
+        commands.surfaces.extend_from_slice(named);
+        commands.seeds.extend_from_slice(seeds);
+        device.commit(commands).unwrap();
+        row_copies(device)
+    };
+    // The frame before is drawn, then its surface returns to the pool.
+    assert_eq!(commit(&mut device, &[note(1)], &[]), both);
+    for seed in 2..5 {
+        // The decoder locked it: an unrelated command buffer reports it.
+        assert_eq!(commit(&mut device, &[], &[note(seed)]), both);
+        assert_eq!(commit(&mut device, &[], &[]), []);
+        // Handed over at the same seed, it is drawn: copied whole, once.
+        assert_eq!(commit(&mut device, &[note(seed)], &[]), both);
+        assert_eq!(commit(&mut device, &[note(seed)], &[]), []);
+        // A report of the seed it was named at tells nothing new.
+        assert_eq!(commit(&mut device, &[], &[note(seed)]), []);
+        assert_eq!(commit(&mut device, &[note(seed)], &[]), []);
+    }
+    device.destroy_texture(frame).unwrap();
 }
 
 /// The lock screen's aerial video frame: a 3840x2160 10-bit 4:2:0 surface
