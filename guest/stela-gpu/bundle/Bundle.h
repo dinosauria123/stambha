@@ -122,7 +122,8 @@ void stela_depth_stencil_record(id descriptor, StelaDepthStencilRecord *record);
 - (void)noteIndirect:(StelaGPUIndirectCommandBuffer *)buffer;
 - (void)forgetIndirect:(StelaGPUIndirectCommandBuffer *)buffer;
 - (void)flushIndirect;
-/* Textures the service keeps in device memory (`TextureResponse.copied`),
+/* Textures the service keeps in device memory (`TextureResponse.copied`)
+ * whose resource IDs were handed out, so a shader may sample them unnamed,
  * held weakly: every commit reports those whose surface's seed changed. */
 - (void)noteCopied:(StelaGPUTexture *)texture;
 /* The live ones, or nil when there are none. */
@@ -252,6 +253,8 @@ void stela_depth_stencil_record(id descriptor, StelaDepthStencilRecord *record);
 	/* The service keeps it in device memory (`TextureResponse.copied`), which
 	 * it refreshes from the surface when a commit reports a new seed. */
 	BOOL _copied;
+	/* Its resource ID or a view's was handed out (`noteCopied:`). */
+	_Atomic(bool) _reportsSeeds;
 	/* The surface's seed a commit the service accepted last reported, with
 	 * STELA_SEED_KNOWN; 0 before any. */
 	_Atomic(uint64_t) _reportedSeed;
@@ -262,6 +265,10 @@ void stela_depth_stencil_record(id descriptor, StelaDepthStencilRecord *record);
 - (instancetype)initWithDevice:(StelaGPUDevice *)device
 		      response:(const StelaTextureResponse *)response
 		    descriptor:(id)descriptor;
+- (MTLResourceID)gpuResourceID;
+/* The texture it views, or is, when the service keeps it in device memory;
+ * nil for any other. */
+- (StelaGPUTexture *)copiedRoot;
 @end
 
 @interface StelaGPUSampler : StelaGPUObject <MTLSamplerState> {

@@ -296,8 +296,24 @@ impl<R: Registers, C: ConfigSpace, F: DerefMut<Target = Function<C>>> Registers
         };
         config.write32(CGCTL, value)?;
         let observed = config.read32(CGCTL)?;
-        if observed == u32::MAX || observed & CGCTL_MISCBDCGE != value & CGCTL_MISCBDCGE {
+        // All ones is a function that went away. A gate bit that keeps
+        // another value is kept for the log and gone on past: Linux's
+        // `hda_intel_init_chip` (sound/hda/controllers/intel.c) writes
+        // MISCBDCGE around the link reset and never reads it back, and
+        // Meteor Lake and Arrow Lake controllers read it back unchanged
+        // (cranberry314's and cjcdzsc2007's logs: "PciResetControl { offset:
+        // 72 }", no sound).
+        if observed == u32::MAX {
             return Err(fault);
+        }
+        if observed & CGCTL_MISCBDCGE != value & CGCTL_MISCBDCGE
+            && !self.readbacks.iter().any(|kept| kept.offset == CGCTL)
+        {
+            self.readbacks.push(super::ControlReadback {
+                offset: CGCTL,
+                wrote: value,
+                read: observed,
+            });
         }
         Ok(())
     }

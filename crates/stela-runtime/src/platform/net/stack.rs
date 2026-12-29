@@ -44,7 +44,9 @@ pub const DHCP_WAIT_US: u64 = 60_000_000;
 /// Seconds between DHCPDISCOVERs while no server answered: RFC 2131 4.1's
 /// first retransmission delay, where smoltcp's default waits 10 s. The
 /// first DISCOVER goes out as the link comes up, when a switch or the
-/// adapter itself often still drops it, so the lease came 10 s late.
+/// adapter itself often still drops it, so the lease came 10 s late. Every
+/// DISCOVER of one discovery carries the same transaction, so an OFFER that
+/// takes longer than this is still taken.
 const DHCP_DISCOVER_SECONDS: u64 = 4;
 /// How long a lookup waits for an address family and a DNS server before
 /// it asks one.
@@ -438,6 +440,17 @@ impl<L: Link, C: Clock> Stack<L, C> {
             && self
                 .lost_at
                 .is_some_and(|at| now.saturating_sub(at) < DHCP_WAIT_US)
+    }
+
+    /// The link joined another network: ask DHCP for an address there and
+    /// forget the names looked up. The next [`Self::poll`] drops the old
+    /// lease. An address set by hand stays, and IPv6 follows the new
+    /// network's router advertisements.
+    pub fn renew(&mut self) {
+        if let Some(dhcp) = self.dhcp {
+            self.sockets.get_mut::<dhcpv4::Socket>(dhcp).reset();
+        }
+        self.resolved.clear();
     }
 
     /// Gives the interface `address`/`prefix` and the default router

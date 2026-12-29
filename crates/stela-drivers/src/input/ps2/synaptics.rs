@@ -354,7 +354,13 @@ impl Engine {
             self.passthrough.push_back(record);
             self.position = 0;
             if let Some(child) = &mut self.child {
-                child.receive(record, now, timeout)?;
+                match child.receive(record, now, timeout) {
+                    // The pointer behind the touchpad says it restarted, or
+                    // a hard pull with its right button held reads the same:
+                    // that packet is dropped, and the touchpad goes on.
+                    Err(ErrorKind::DeviceReset(_)) => {}
+                    other => other?,
+                }
             }
             return Ok(());
         }

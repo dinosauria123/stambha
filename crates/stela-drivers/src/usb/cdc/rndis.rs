@@ -252,19 +252,22 @@ pub fn keepalive_complete(request: u32) -> Vec<u8> {
     message(&[MSG_KEEPALIVE | MSG_COMPLETION, 16, request, STATUS_SUCCESS])
 }
 
-/// What the encapsulated control channel of one RNDIS function does.
+/// What the encapsulated control channel of one RNDIS function does. At
+/// boot each call ends in one poll; after boot each wait ends a step of a
+/// service turn (`usb::xhci::Access`).
+#[allow(async_fn_in_trait)]
 pub trait Channel {
     /// SEND_ENCAPSULATED_COMMAND.
-    fn send(&mut self, message: &[u8]) -> Result<(), BlockError>;
+    async fn send(&mut self, message: &[u8]) -> Result<(), BlockError>;
     /// GET_ENCAPSULATED_RESPONSE of up to [`CONTROL_BUFFER_SIZE`] bytes.
-    fn response(&mut self) -> Result<Vec<u8>, BlockError>;
+    async fn response(&mut self) -> Result<Vec<u8>, BlockError>;
     /// Wait [`POLL_US`] before the next poll.
-    fn pause(&mut self) -> Result<(), BlockError>;
+    async fn pause(&mut self) -> Result<(), BlockError>;
     /// Read the device's [`NOTIFICATION_BYTES`] notification from its
     /// status endpoint, waiting up to [`NOTIFICATION_US`], for a
     /// [`Quirks::poll_status`] device; a failure fails the command, as in
     /// Linux `rndis_command`.
-    fn notification(&mut self) -> Result<(), BlockError> {
+    async fn notification(&mut self) -> Result<(), BlockError> {
         Ok(())
     }
 }
@@ -317,9 +320,9 @@ impl Conversation {
     /// failed poll (a stall: nothing ready yet) and anything else are
     /// polled past. The completion, at least 16 bytes, is returned when its
     /// status is success.
-    pub fn command(
+    pub async fn command<C: Channel>(
         &mut self,
-        channel: &mut dyn Channel,
+        channel: &mut C,
         mut message: Vec<u8>,
     ) -> Result<Vec<u8>, BlockError> {
         let kind = word(&message, 0).ok_or(BlockError::Unsupported("RNDIS message too short"))?;
@@ -331,13 +334,13 @@ impl Conversation {
         } else {
             xid
         };
-        channel.send(&message)?;
+        channel.send(&message).await?;
         if self.poll_status {
-            channel.notification()?;
+            channel.notification().await?;
         }
         let completion = kind | MSG_COMPLETION;
         for _ in 0..POLLS {
-            if let Ok(mut reply) = channel.response()
+            if let Ok(mut reply) = channel.response().await
                 && reply.len() >= 8
             {
                 // Linux reads a zeroed buffer past a short reply.
@@ -357,24 +360,24 @@ impl Conversation {
                 } else if received == MSG_KEEPALIVE {
                     let request = word(&reply, 8).unwrap_or(0);
                     // Linux only logs a keepalive answer that fails.
-                    let _ = channel.send(&keepalive_complete(request));
+                    let _ = channel.send(&keepalive_complete(request)).await;
                 }
             }
-            channel.pause()?;
+            channel.pause().await?;
         }
         Err(BlockError::Timeout)
     }
 
     /// QUERY `oid` and return its answer, which must be `expected` bytes
     /// when given (Linux `rndis_query`).
-    pub fn query(
+    pub async fn query<C: Channel>(
         &mut self,
-        channel: &mut dyn Channel,
+        channel: &mut C,
         oid: u32,
         in_len: u32,
         expected: Option<usize>,
     ) -> Result<Vec<u8>, BlockError> {
-        let reply = self.command(channel, query(0, oid, in_len))?;
+        let reply = self.command(channel, query(0, oid, in_len)).await?;
         let malformed = BlockError::Unsupported("RNDIS query answer outside its message");
         let len = word(&reply, 16).ok_or(malformed.clone())? as usize;
         let offset = word(&reply, 20).ok_or(malformed.clone())? as usize;
@@ -404,12 +407,14 @@ pub struct Started {
 /// Linux `generic_rndis_bind` up to the packet filter: INITIALIZE with our
 /// `receive` size, then the optional physical medium and the permanent
 /// address.
-pub fn start(
+pub async fn start<C: Channel>(
     conversation: &mut Conversation,
-    channel: &mut dyn Channel,
+    channel: &mut C,
     receive: usize,
 ) -> Result<Started, BlockError> {
-    let reply = conversation.command(channel, initialize(0, receive as u32))?;
+    let reply = conversation
+        .command(channel, initialize(0, receive as u32))
+        .await?;
     let max_transfer = word(&reply, 36)
         .ok_or(BlockError::Unsupported("RNDIS initialize answer too short"))?
         as usize;
@@ -422,6 +427,7 @@ pub fn start(
     }
     let medium = conversation
         .query(channel, OID_GEN_PHYSICAL_MEDIUM, 4, Some(4))
+        .await
         .ok()
         .and_then(|answer| word(&answer, 0));
     if medium == Some(PHYSICAL_MEDIUM_WIRELESS_LAN) {
@@ -429,22 +435,25 @@ pub fn start(
             "RNDIS wireless LAN adapter, not a tethering link",
         ));
     }
-    let answer = conversation.query(channel, OID_802_3_PERMANENT_ADDRESS, 48, Some(6))?;
+    let answer = conversation
+        .query(channel, OID_802_3_PERMANENT_ADDRESS, 48, Some(6))
+        .await?;
     let mut mac = Mac([0; 6]);
     mac.0.copy_from_slice(&answer);
     Ok(Started { max_transfer, mac })
 }
 
 /// Set Linux's default packet filter, which starts data transfers.
-pub fn filter(
+pub async fn filter<C: Channel>(
     conversation: &mut Conversation,
-    channel: &mut dyn Channel,
+    channel: &mut C,
 ) -> Result<(), BlockError> {
     conversation
         .command(
             channel,
             set(0, OID_GEN_CURRENT_PACKET_FILTER, DEFAULT_FILTER),
         )
+        .await
         .map(|_| ())
 }
 

@@ -52,9 +52,14 @@ pub(super) static INTEL: Before = Before {
         // `--intel-gpu-driver xe` on a GPU i915 would drive: an experiment
         // the log names, or the reason it did not run.
         if gpu::i915::xe_asked() && (drivers.xe_in_place || drivers.i915.is_some()) {
+            let line = if stela_boot_core::intel_driver::xe_after_hung_probe() {
+                stela_boot_core::intel_driver::hung_probe_line
+            } else {
+                stela_boot_core::intel_driver::line
+            };
             output::arguments(format_args!(
                 "{}",
-                stela_boot_core::intel_driver::line(
+                line(
                     &format!("{address}"),
                     platform,
                     adapter.device,

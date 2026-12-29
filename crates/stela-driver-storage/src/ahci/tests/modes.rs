@@ -177,6 +177,28 @@ fn device_quirks_adjust_transfer_configuration() {
     // Broken LPM forces max_power.
     let (_, fixture) = configure(&page("ADATA SU680", "1.0"));
     assert_eq!(fixture.disk.lpm.target(), LPM_MAX_POWER);
+    // Samsung's 860 and 870 have it broken on ATI's and AMD's hosts alone.
+    for (model, vendor, target) in [
+        ("Samsung SSD 870 QVO 8TB", VENDOR_AMD, LPM_MAX_POWER),
+        ("Samsung SSD 860 EVO 1TB", VENDOR_AMD, LPM_MAX_POWER),
+        ("SAMSUNG MZ7LH960HAJR", VENDOR_AMD, LPM_MAX_POWER),
+        ("Samsung SSD 870 EVO 1TB", VENDOR_ATI, LPM_MAX_POWER),
+        ("Samsung SSD 870 EVO 1TB", INTEL, LPM_MED_POWER_WITH_DIPM),
+        (
+            "Samsung SSD 850 EVO 1TB",
+            VENDOR_AMD,
+            LPM_MED_POWER_WITH_DIPM,
+        ),
+    ] {
+        let (mut fixture, _clock) = recovering(identify_page("S1", 1024));
+        fixture.disk.lpm = Lpm {
+            vendor,
+            ..Lpm::new(CAP_AGGRESSIVE_LPM | CAP_SLUMBER | CAP_PARTIAL, 0, 0)
+        };
+        let found = page(model, "1.0");
+        block_on(fixture.disk.configure(&Link::new(&[]), &found)).unwrap();
+        assert_eq!(fixture.disk.lpm.target(), target, "{model} on {vendor:#x}");
+    }
     // A 1.5 Gbps limit on a 3 Gbps link takes another reset.
     let (result, fixture) = configure(&page("WD My Book", "1.0"));
     assert_eq!(result, Err(AGAIN));

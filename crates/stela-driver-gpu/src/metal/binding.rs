@@ -1220,26 +1220,85 @@ impl HeapLayout {
     /// integrated GPU's share. Other drivers keep their own counts (PR #38).
     pub const ANV_MAX_SAMPLERS: u32 = 4096;
 
+    /// [`Self::MAX_IMAGES`] beside Intel's Vulkan driver on a PC short of
+    /// memory (`share::low_memory`): an eighth. ANV's one pool is a single
+    /// 96 MiB block of an 8 GB PC's heap, and 12 MiB so. The most
+    /// descriptors of an array any tester's log shows in use is 2090, of
+    /// the 98 304 this leaves. Metal's argument buffer tier comes from the
+    /// driver's own limits, so macOS is told the same.
+    pub const LOW_MEMORY_IMAGES: u32 = 1 << 17;
+
     /// [`Self::new`] for `physical`'s driver: on ANV, samplers stop at
-    /// [`Self::ANV_MAX_SAMPLERS`].
+    /// [`Self::ANV_MAX_SAMPLERS`], and images at
+    /// [`Self::LOW_MEMORY_IMAGES`] on a PC short of memory.
     pub fn of(physical: &PhysicalDevice) -> Self {
-        let mut layout = Self::new(&physical.limits);
-        if physical.identity.driver_id == DriverId::IntelOpenSourceMesa {
+        Self::planned(physical, crate::share::low_memory())
+    }
+
+    fn planned(physical: &PhysicalDevice, low_memory: bool) -> Self {
+        let anv = physical.identity.driver_id == DriverId::IntelOpenSourceMesa;
+        let mut layout = match low_memory && anv {
+            true => Self::capped(&physical.limits, Self::LOW_MEMORY_IMAGES),
+            false => Self::new(&physical.limits),
+        };
+        if anv {
             let samplers = &mut layout.counts[HeapArray::Samplers.raw() as usize];
             *samplers = (*samplers).min(Self::ANV_MAX_SAMPLERS);
+            // hasvk on Haswell: no descriptor indexing, a 240-entry surface
+            // binding table per stage and a separate 128-entry sampler table,
+            // so the heap must fit the surface table (samplers do not count
+            // against it). Its update-after-bind limits still report a
+            // million images, which the layout pass cannot place. Boot 171
+            // ran out of sampled images at 75 of 76 (a 4K wallpaper's strips
+            // each took one) while samplers used 11 of 32 and texel buffers
+            // none. Boot 193 ran out of samplers at 27 of 28 (27 + 20
+            // requested) once WindowServer's real fragment shaders ran, while
+            // storage images used 3 of 118. Boot 196 then ran out of storage
+            // images at 87 of 88; giving storage 106 left samplers at 50,
+            // which boot 201 exhausted again at 38 + 30 requested. Sampled
+            // images, storage images and samplers each took 78 then (the real
+            // shaders used ~16 sampled, ~3 storage and ~68 samplers), and
+            // texel buffers 2 each. Boot 233, with viewed attachments taking
+            // their storage views again, instead ran out of storage images at
+            // 77 of 78 while creating WindowServer's first textures (sampled
+            // 53, samplers 8): every write-capable texture's per-level
+            // storage views plus each viewed attachment's raw view take a
+            // slot. Storage took 128 then, sampled 64 and samplers 40, but
+            // boot 239 ran out of sampled images at 63 of 64 on WindowServer's
+            // first textures (storage 106, samplers 8). Boot 308 showed 60
+            // storage images exhausted at 59 of 60 while sampled images used
+            // 50 of 78; storage took 112 then. Sampled takes 78 now, storage
+            // 146, samplers 40 and texel buffers 4 each. The surface arrays
+            // total 78 + 146 + 4 + 4 = 232, the whole of
+            // MAX_BINDING_TABLE_SIZE - MAX_RTS (240 - 8): with the 8 render
+            // targets that is the binding table exactly; samplers use their
+            // own table. Each texel array's index zero is the null descriptor,
+            // so four entries keep three live texture buffers (two R32Uint
+            // TextureBuffers used to exhaust the array).
+            if !physical.features.descriptor_indexing {
+                // Boot 312 ran out of storage images at 370.9s asking for a
+                // run of 10 levels with 96 in use of 112 (15 free, split
+                // below 10): raising the array to 146 leaves room for the
+                // largest texture runs while keeping sampled at 78.
+                layout.counts = [78, 146, 40, 4, 4];
+            }
         }
         layout
     }
 
     pub fn new(limits: &Limits) -> Self {
+        Self::capped(limits, Self::MAX_IMAGES)
+    }
+
+    fn capped(limits: &Limits, images: u32) -> Self {
         let sampled = limits
             .max_descriptor_set_update_after_bind_sampled_images
             .min(limits.max_per_stage_update_after_bind_sampled_images)
-            .min(Self::MAX_IMAGES);
+            .min(images);
         let storage = limits
             .max_descriptor_set_update_after_bind_storage_images
             .min(limits.max_per_stage_update_after_bind_storage_images)
-            .min(Self::MAX_IMAGES);
+            .min(images);
         let samplers = limits
             .max_descriptor_set_update_after_bind_samplers
             .min(limits.max_per_stage_update_after_bind_samplers)
@@ -1358,6 +1417,11 @@ impl DescriptorIndices {
         self.in_use
     }
 
+    /// Whether a run of `length` consecutive indices is free now.
+    pub fn has_free_run(&self, length: u32) -> bool {
+        self.free.values().any(|&free| free >= length)
+    }
+
     /// Indices released but not yet past the GPU.
     pub fn retiring(&self) -> u32 {
         self.retiring.iter().map(|&(_, _, length)| length).sum()
@@ -1411,6 +1475,12 @@ impl DescriptorHeap {
 
     pub fn in_use(&self, array: HeapArray) -> u32 {
         self.arrays[array.raw() as usize].in_use()
+    }
+
+    /// Whether `array` can allocate a run of `length` consecutive indices
+    /// now, without writing descriptors.
+    pub fn has_space(&self, array: HeapArray, length: u32) -> bool {
+        self.arrays[array.raw() as usize].has_free_run(length)
     }
 
     pub fn retiring(&self, array: HeapArray) -> u32 {
@@ -2651,6 +2721,54 @@ mod tests {
         assert_eq!(host, 103_809_024);
         let mut heap = DescriptorHeap::new(layout);
         assert_eq!(heap.allocate(HeapArray::SampledImages), Ok(1));
+    }
+
+    /// Hasvk on Haswell shares the 240-entry surface binding table among the
+    /// image and texel arrays; the sampler array lives in its own table.
+    /// Leave MAX_RTS (8) entries for render targets.
+    #[test]
+    fn hasvk_haswell_heap_fills_the_surface_binding_table() {
+        let mut physical = nvk(&CHIPS[0], 8 << 30);
+        physical.identity.driver_id = DriverId::IntelOpenSourceMesa;
+        physical.features.descriptor_indexing = false;
+        let layout = HeapLayout::of(&physical);
+        assert_eq!(layout.counts, [78, 146, 40, 4, 4]);
+        let surfaces = layout.count(HeapArray::SampledImages)
+            + layout.count(HeapArray::StorageImages)
+            + layout.count(HeapArray::UniformTexelBuffers)
+            + layout.count(HeapArray::StorageTexelBuffers);
+        assert_eq!(surfaces + 8, 240);
+        assert!(layout.count(HeapArray::Samplers) <= 128);
+    }
+
+    /// On an 8 GB PC the pool beside Intel's driver keeps an eighth of its
+    /// image records; every other PC, and another driver there, keeps what
+    /// it had.
+    #[test]
+    fn a_low_memory_pcs_descriptor_heap_is_an_eighth_beside_anv() {
+        let mut physical = nvk(&CHIPS[0], 8 << 30);
+        let limits = &mut physical.limits;
+        limits.max_per_stage_update_after_bind_sampled_images = 3 << 26;
+        limits.max_per_stage_update_after_bind_storage_images = 3 << 26;
+        limits.max_descriptor_set_update_after_bind_sampled_images = 3 << 26;
+        limits.max_descriptor_set_update_after_bind_storage_images = 3 << 26;
+        let planned = |physical: &PhysicalDevice| {
+            [false, true].map(|low| HeapLayout::planned(physical, low).counts)
+        };
+        let [normal, low] = planned(&physical);
+        assert_eq!(normal, low);
+        physical.identity.driver_id = DriverId::IntelOpenSourceMesa;
+        let [normal, low] = planned(&physical);
+        assert_eq!(normal, HeapLayout::of(&physical).counts);
+        assert_eq!(
+            [normal[0], normal[1], normal[3], normal[4]],
+            [786_432, 786_432, 262_144, 262_144]
+        );
+        assert_eq!(
+            [low[0], low[1], low[3], low[4]],
+            [98_304, 98_304, 32_768, 32_768]
+        );
+        assert_eq!(normal[2], low[2]);
     }
 
     /// ANV's 65 536 samplers stop at 4096, still twice tier 2's 2048 and past

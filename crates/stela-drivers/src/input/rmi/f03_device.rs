@@ -48,16 +48,20 @@ impl<X: Transport, A: Attention, T: Timer> Device<X, A, T> {
             }
             let address = Self::register(self.f01.ok_or(Error::MissingF01)?.control, 1)?;
             self.transport.write(address, &mask)?;
-            let mut actual = buffer(mask.len())?;
-            self.transport.read(address, &mut actual)?;
-            if actual != mask {
-                return Err(Error::ConfigurationRejected);
-            }
             self.irq_mask = mask;
             self.f03 = engines;
             Ok(())
         })();
-        self.fault(result)
+        match result {
+            // Found in its queries, before anything of it was turned on: the
+            // pad's other functions go on.
+            Err(
+                Error::UnsupportedPassthroughDevices(_)
+                | Error::InvalidF03QueueLength
+                | Error::InterruptLimit,
+            ) => result,
+            _ => self.fault(result),
+        }
     }
     /// One physical TX write. The returned success means only bus completion;
     /// command acknowledgements arrive as RX records through poll_input.
@@ -90,11 +94,6 @@ impl<X: Transport, A: Attention, T: Timer> Device<X, A, T> {
             }
             let address = Self::register(self.f01.ok_or(Error::MissingF01)?.control, 1)?;
             self.transport.write(address, &mask)?;
-            let mut actual = buffer(mask.len())?;
-            self.transport.read(address, &mut actual)?;
-            if actual != mask {
-                return Err(Error::ConfigurationRejected);
-            }
             self.irq_mask = mask;
             self.f03.remove(index);
             Ok(())

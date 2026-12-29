@@ -41,6 +41,9 @@ pub struct NativeMemory {
     /// The heap room a new arena of Linux's pages leaves the heap's own
     /// allocations at least ([`Self::keep_room`]); zero for none.
     keep: AtomicUsize,
+    /// The arena bytes kept as arenas once made, wholly free or not
+    /// ([`Self::retain_arenas`]); zero to keep only one spare.
+    retain: AtomicUsize,
 }
 
 /// The Linux page arenas' state, for the heap report.
@@ -76,6 +79,7 @@ impl NativeMemory {
             catalogs: AtomicUsize::new(0),
             runs: runs::Arenas::new(),
             keep: AtomicUsize::new(0),
+            retain: AtomicUsize::new(0),
         }
     }
 
@@ -253,6 +257,29 @@ impl NativeMemory {
         self.keep.store(bytes, Ordering::Relaxed);
     }
 
+    /// Keep up to `bytes` of arenas as arenas once made, wholly free or not,
+    /// rather than give a wholly free one back to the heap; past them, as
+    /// before, one spare is kept. Zero, as at start, keeps only the spare.
+    ///
+    /// A freed arena leaves a 32 MiB hole among the heap's own blocks, which
+    /// those split; the next arena, 32 MiB aligned to 4 MiB, then finds no
+    /// hole. A 16 GB Meteor Lake laptop (a 3120x2080 panel, a 2560 MiB
+    /// share) failed one after 15 minutes with 2064 MiB of a 6354 MiB heap
+    /// region free in holes of at most 35 MiB, while Linux held 2488 MiB of
+    /// pages, and Mesa's next allocation found none either. Within the share
+    /// the GPU's pages turn over in arenas of their own, and the heap's
+    /// blocks never fill their holes.
+    pub fn retain_arenas(&self, bytes: usize) {
+        self.retain.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Whether a wholly free arena goes back to the heap, with `arenas` of
+    /// them held and `spare` another wholly free one among them: past the
+    /// bytes [`Self::retain_arenas`] keeps, where a spare is kept.
+    fn releases(&self, arenas: usize, spare: bool) -> bool {
+        spare && arenas * runs::ARENA_PAGES * PAGE > self.retain.load(Ordering::Relaxed)
+    }
+
     /// Whether the heap may give Linux's pages `bytes` more and keep the
     /// room [`Self::keep_room`] asks.
     fn leaves_room(&self, bytes: usize) -> bool {
@@ -394,7 +421,7 @@ impl NativeMemory {
                 .iter()
                 .enumerate()
                 .any(|(other, candidate)| other != index && candidate.buddy.empty());
-            if arenas[index].buddy.empty() && spare {
+            if arenas[index].buddy.empty() && self.releases(arenas.len(), spare) {
                 self.runs.count.fetch_sub(1, Ordering::Relaxed);
                 Some(arenas.swap_remove(index))
             } else {

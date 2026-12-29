@@ -335,30 +335,17 @@ static IOSurfaceRef surface_of(id object, BOOL *buffer)
 	return NULL;
 }
 
-/* The texture `object` views, or is, when the service keeps it in device
- * memory; nil for any other object. */
-static StelaGPUTexture *copied_root(id object)
-{
-	for (int depth = 0; depth < 8 && [object isKindOfClass:[StelaGPUTexture class]]; depth++) {
-		StelaGPUTexture *texture = object;
-		if (!texture->_parent) {
-			return texture->_copied ? texture : nil;
-		}
-		object = texture->_parent;
-	}
-	return nil;
-}
-
 /* `SurfaceUse::SEED_ONLY`: a texture reported for its seed alone. */
 #define SURFACE_USE_SEED_ONLY 1u
 
 /* Each IOSurface object the command buffer used, once, with its surface's ID
  * and seed now, at its commit: the service refreshes its device-memory copy of
  * a sampled surface only when the seed changed, which the CPU's writes do.
- * Then each other live texture the service keeps in device memory whose seed
- * changed since a commit last reported it: the command buffer may sample it
- * unnamed, through an argument buffer or a residency set, and it keeps it
- * until the service took the report. */
+ * Then each other live texture the service keeps in device memory whose
+ * resource ID was handed out and whose seed changed since a commit last
+ * reported it: the command buffer may sample it unnamed, through an argument
+ * buffer or a residency set, and it keeps it until the service took the
+ * report. */
 - (void)reportSurfaces
 {
 	os_unfair_lock_lock(&_referencesLock);
@@ -387,7 +374,7 @@ static StelaGPUTexture *copied_root(id object)
 		};
 		stela_stream_entry(&_stream, StelaCommandBufferCodeSurfaceUse, &use, sizeof(use), NULL, 0);
 		[self holdSurface:surface];
-		StelaGPUTexture *root = buffer ? nil : copied_root(object);
+		StelaGPUTexture *root = buffer ? nil : [(StelaGPUTexture *)object copiedRoot];
 		if (root) {
 			[self noteSeed:use.seed of:root];
 		}

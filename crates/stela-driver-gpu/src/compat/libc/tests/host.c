@@ -49,6 +49,17 @@ void stela_libc_release(void *pointer, size_t size, size_t alignment)
 	live_blocks--;
 }
 
+void *stela_libc_reallocate(void *pointer, size_t old, size_t size, size_t alignment)
+{
+	char *grown = stela_libc_allocate(size, alignment);
+	if (!grown)
+		return NULL;
+	for (size_t at = 0; at < old; at++)
+		grown[at] = ((char *)pointer)[at];
+	stela_libc_release(pointer, old, alignment);
+	return grown;
+}
+
 int logging;
 char logged[4096];
 size_t logged_bytes;
@@ -100,6 +111,62 @@ unsigned int stela_libc_core(void)
 
 /* The boot's default: Intel's CCS compression off. */
 int stela_libc_intel_ccs(void)
+{
+	return 0;
+}
+
+/* The boot's default: bring-up diagnostics off. */
+int stela_libc_stela_trace(void)
+{
+	return 0;
+}
+
+int stela_libc_stela_color_override(void)
+{
+	return 0;
+}
+
+int stela_libc_stela_strip_discards(void)
+{
+	return 0;
+}
+
+int stela_libc_stela_varying_probe(void)
+{
+	return 0;
+}
+
+int stela_libc_stela_texture_probe(void)
+{
+	return 0;
+}
+
+int stela_libc_stela_argument_probe(void)
+{
+	return 0;
+}
+
+int stela_libc_stela_vertex_probe(void)
+{
+	return 0;
+}
+
+int stela_libc_stela_vertex_color_probe(void)
+{
+	return 0;
+}
+
+int stela_libc_stela_vf_pos_probe(void)
+{
+	return 0;
+}
+
+int stela_libc_stela_vf_raw_probe(void)
+{
+	return 0;
+}
+
+int stela_libc_stela_glass_fallback(void)
 {
 	return 0;
 }
@@ -225,6 +292,28 @@ int stela_libc_file_munmap(void *address, size_t size)
 {
 	(void)size;
 	return address == (void *)0x1000;
+}
+
+/* The test host runs no JIT code; it only has to answer the links of LLVM's
+ * mapped-memory stand-in. The arena's blocks stand in for code pages. */
+void *stela_libc_code_alloc(size_t size)
+{
+	return stela_libc_allocate(size, 4096);
+}
+
+int stela_libc_code_release(void *address, size_t size)
+{
+	stela_libc_release(address, size, 4096);
+	return 0;
+}
+
+int stela_libc_code_protect(void *address, size_t size, int executable, int writable)
+{
+	(void)address;
+	(void)size;
+	(void)executable;
+	(void)writable;
+	return 0;
 }
 
 /* Inject the real host ABI's recognized-mapping result without freeing the

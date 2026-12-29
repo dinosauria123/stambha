@@ -111,7 +111,10 @@ impl<'a> Rtw88<'a> {
     pub fn parse(data: &'a [u8]) -> Result<Self, ParseError> {
         image_limit(data)?;
         let header: &[u8; LEGACY_HEADER] = bytes(data, 0, LEGACY_HEADER)?.try_into().unwrap();
-        if le16(data, 0)? != 0x8822 {
+        // Linux checks no signature. The RTL8822C's firmware says 0x8822 and
+        // the RTL8821C's 0x8821, which was refused, so an RTL8821CE never
+        // started.
+        if !matches!(le16(data, 0)?, 0x8822 | 0x8821) {
             return Err(ParseError::Signature);
         }
         let mut sections = Vec::with_capacity(3);
@@ -675,6 +678,12 @@ pub(super) mod tests {
         }
         for cut in 0..b.len() {
             assert!(Rtw88::parse(&b[..cut]).is_err());
+        }
+        // The RTL8821C's signature, and no chip's.
+        for (signature, accepted) in [(0x8821u16, true), (0x8823, false), (0, false)] {
+            let mut signed = b.clone();
+            signed[..2].copy_from_slice(&signature.to_le_bytes());
+            assert_eq!(Rtw88::parse(&signed).is_ok(), accepted, "{signature:#x}");
         }
         let mut trailing = b.clone();
         trailing.push(0);

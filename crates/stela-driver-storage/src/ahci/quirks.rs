@@ -29,7 +29,9 @@ const ZERO_AFTER_TRIM: u32 = 1 << 19;
 const NOTRIM: u32 = 1 << 20;
 const NO_FUA: u32 = 1 << 21;
 const NO_NCQ_ON_ATI: u32 = 1 << 22;
-const NO_LPM_ON_ATI: u32 = 1 << 23;
+/// Linux's since e6bae5034ef4 (7.3-rc5): `ATA_QUIRK_NO_LPM_ON_ATI` before,
+/// when an AMD host kept LPM on.
+pub(super) const NO_LPM_ON_ATI_AND_AMD: u32 = 1 << 23;
 pub(super) const NO_LOG_DIR: u32 = 1 << 24;
 /// Set by the driver, as by libata, when the IDENTIFY DEVICE data log is
 /// missing.
@@ -183,17 +185,17 @@ const QUIRKS: &[Entry] = &[
     (
         b"Samsung SSD 860*",
         None,
-        NO_NCQ_TRIM | ZERO_AFTER_TRIM | NO_NCQ_ON_ATI | NO_LPM_ON_ATI,
+        NO_NCQ_TRIM | ZERO_AFTER_TRIM | NO_NCQ_ON_ATI | NO_LPM_ON_ATI_AND_AMD,
     ),
     (
         b"Samsung SSD 870*",
         None,
-        NO_NCQ_TRIM | ZERO_AFTER_TRIM | NO_NCQ_ON_ATI | NO_LPM_ON_ATI,
+        NO_NCQ_TRIM | ZERO_AFTER_TRIM | NO_NCQ_ON_ATI | NO_LPM_ON_ATI_AND_AMD,
     ),
     (
         b"SAMSUNG*MZ7LH*",
         None,
-        NO_NCQ_TRIM | ZERO_AFTER_TRIM | NO_NCQ_ON_ATI | NO_LPM_ON_ATI,
+        NO_NCQ_TRIM | ZERO_AFTER_TRIM | NO_NCQ_ON_ATI | NO_LPM_ON_ATI_AND_AMD,
     ),
     (b"FCCT*M500*", None, NO_NCQ_TRIM | ZERO_AFTER_TRIM),
     (b"SuperSSpeed S238*", None, NOTRIM),

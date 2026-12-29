@@ -226,8 +226,11 @@ fn processor_gs() -> u64 {
 
 /// A driver starts on `device`: the boot log names it before the start
 /// begins, so a start that never ends leaves its culprit in the record the
-/// USB log receives when it resumes, and the screen's step shows it.
+/// USB log receives when it resumes, and the screen's step shows it. Each
+/// has the step watchdog's whole time, as each has its start's
+/// (`stela_driver_base::budget::renew`).
 fn device_starting(device: &str) {
+    super::step_watchdog::progress();
     output::arguments(format_args!("HOST DEVICE {device} start\n"));
     crate::status::progress(device);
 }
@@ -278,6 +281,18 @@ fn start(handoff: u64) -> Started {
         handoff.tsc_source,
         handoff.tsc_tolerance_ppm,
     );
+    crate::firmware::adopt_pm_timer_port(handoff.pm_timer_port);
+    let previous = handoff
+        .previous_boot
+        .bytes
+        .min(stela_boot_core::running_record::TAIL_BYTES as u64) as usize;
+    // SAFETY: as for the loader's lines above.
+    crate::stop_record::adopt_previous_boot(unsafe {
+        core::slice::from_raw_parts(
+            layout::physical(handoff.previous_boot.physical) as *const u8,
+            previous,
+        )
+    });
     // The screen first: a freeze or a stop between the loader's last step
     // and the engine's screen showed only that step, finished, with nothing
     // named (a Latitude E5470 on 0.6.5). From here each part names itself,
@@ -311,6 +326,8 @@ fn start(handoff: u64) -> Started {
         handoff.gpu_pages_held,
         handoff.heap.bytes,
     );
+    crate::native_memory::retain_arenas(handoff.gpu_arena_keep);
+    crate::native_memory::set_low_memory(handoff.host_ram.free);
     // SAFETY: original private reservation held in the shared physmap, before
     // any remapper or AP has started.
     if let Err(error) = unsafe { crate::native_memory::initialize_amd_tables(handoff.amd_tables) } {
@@ -394,6 +411,14 @@ fn start(handoff: u64) -> Started {
         stela_drivers::net::wifi::intel::identity::WIDE
             .store(true, core::sync::atomic::Ordering::Relaxed);
     }
+    // An Intel legacy ROM's Bluetooth is set up only when asked; no device has
+    // started yet.
+    if options.intel_bluetooth_rom {
+        stela_drivers::bluetooth::intel::rom::ENABLED
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    // Nor does the Wi-Fi of a Wireless-AC 3165 start unasked.
+    stela_drivers::net::wifi::intel::gen1::enable(options.intel_wifi_7000);
     // A profile names the code holding the heap's blocks past the size
     // classes, not only its largest.
     if options.profile {
@@ -919,15 +944,19 @@ fn ask_balanced() {
 /// is chosen and before the other processors ask for their speed.
 fn balance_processors(options: &Options) {
     use core::sync::atomic::Ordering::Relaxed;
-    let decision = stela_boot_core::cpu_balance::decide(
-        options,
-        stela_boot_core::cpu_balance::Facts {
-            pm_profile: u8::try_from(PM_PROFILE.load(Relaxed)).ok(),
-            budget: Some(PACKAGE_BUDGET.load(Relaxed)).filter(|&budget| budget != 0),
-            integrated_i915: super::gpu::INTEGRATED_I915_DRAWS.load(Relaxed),
-        },
-    );
+    let facts = stela_boot_core::cpu_balance::Facts {
+        pm_profile: u8::try_from(PM_PROFILE.load(Relaxed)).ok(),
+        budget: Some(PACKAGE_BUDGET.load(Relaxed)).filter(|&budget| budget != 0),
+        integrated_i915: super::gpu::INTEGRATED_I915_DRAWS.load(Relaxed),
+    };
+    let decision = stela_boot_core::cpu_balance::decide(options, facts);
     output::arguments(format_args!("{}", decision.line()));
+    if stela_boot_core::host_performance::asks_by_hwp()
+        && stela_boot_core::cpu_balance::watches(options, facts)
+    {
+        stela_boot_core::cpu_balance::WATCHING.store(true, Relaxed);
+        output::arguments(format_args!("{}", stela_boot_core::cpu_balance::WATCH_LINE));
+    }
     if decision.on() && !stela_boot_core::host_performance::INTEL_BALANCED.load(Relaxed) {
         ask_balanced();
     }
@@ -1230,7 +1259,10 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
     // Set in the boot's own tree like the sleep refusal below.
     let wifi_native = stela_boot_core::wifi_native::choose(
         wifi_native_asked(options),
-        guest_network.as_ref().map(network::GuestNetwork::wireless),
+        guest_network
+            .as_ref()
+            .filter(|network| !network.absent())
+            .map(network::GuestNetwork::wireless),
         handoff.wifi_native_earlier,
     );
     if let Some(line) = wifi_native.line() {
@@ -2779,6 +2811,10 @@ fn prepare_restore(
             signer,
             fdr_storage,
             network: proxy_network,
+            kept: host_network
+                .as_ref()
+                .and_then(|network| network.as_ref().ok())
+                .cloned(),
             signing_network: matches!(host_network, Some(Ok(_))),
         },
     )
@@ -3260,7 +3296,9 @@ fn start_platform(
     takeover_part("ACPI processors", &ACPI_PROCESSORS);
     crate::native_idle::install(
         host_acpi.and_then(|acpi| acpi.processor_idle(crate::native_idle::capabilities())),
+        options.io_cstates,
     );
+    super::power::report_smi_sources(handoff.power.as_ref(), handoff.tsc_hz);
     if let (Some(acpi), Some(mmio)) = (host_acpi, native_mmio) {
         takeover_part("PCI ports", &PCI_PORTS);
         super::pci_power::power_on_ports(acpi, mmio, handoff.tsc_hz);
@@ -3758,6 +3796,18 @@ fn start_devices(
                 crate::status::info(&stela_boot_core::work_status::foreground(reason));
             }
             crate::status::begin("Starting the PC's disks and USB devices");
+            // APST off on every NVMe disk where asked, or after a start whose
+            // log shows one fell off PCIe (`nvme_power`).
+            {
+                let fell =
+                    crate::stop_record::from_previous_boot(stela_boot_core::nvme_power::fell_off);
+                if let Some(line) =
+                    stela_boot_core::nvme_power::line(options.nvme_apst_off, fell.as_ref())
+                {
+                    output::arguments(format_args!("{line}"));
+                    stela_drivers::storage::nvme::set_apst_off(true);
+                }
+            }
             // Every admitted input is owned or a boot owner.
             // No probe callback can borrow this dispatcher stack on timeout.
             let owned_targets: Vec<_> = targets.iter().map(|target| (**target).clone()).collect();
@@ -3791,12 +3841,14 @@ fn start_devices(
             let captures = handoff.storage.captures;
             let mmio = *native_mmio;
             let medium_partition = options.install_source;
+            let store_esp = options.store_esp;
             let log_partition = handoff.log_partition.map(Guid);
             let usb4_approved = options.usb4_approved.clone();
             let boot_disk = handoff.boot_disk().map(alloc::string::String::from);
             let device_skips = handoff.device_skips;
             let device_needs = handoff.device_needs;
             let audio = options.audio;
+            let usb_audio = options.usb_audio;
             // Each PCI function's start has its own budget
             // (`stela_drivers::probe::DEVICE_START_US`) and is given up past
             // it; this whole bound only catches a stall outside every
@@ -3825,6 +3877,7 @@ fn start_devices(
                             medium: medium_partition,
                             preboot: owned_preboot.as_ref(),
                             store: translation_store,
+                            store_esp,
                             log: log_partition,
                             fdr: fdr_partition,
                             journal: owned_journal,
@@ -3836,6 +3889,7 @@ fn start_devices(
                             device_skips,
                             device_needs,
                             audio,
+                            usb_audio,
                         },
                     )
                 }
@@ -3864,7 +3918,7 @@ fn start_devices(
                 log,
                 fdr,
                 journal,
-                inputs,
+                mut inputs,
                 mut links,
                 network_account,
                 gpus,
@@ -3880,11 +3934,17 @@ fn start_devices(
                 .unwrap_or_else(|error| output::fatal(error))
                 .unwrap_or_else(|refused| {
                     let error = refused.refusal;
-                    output::arguments(format_args!("host storage refusal: {error}\n"));
+                    let passed = storage::check_passed();
+                    if !passed {
+                        output::arguments(format_args!("host storage refusal: {error}\n"));
+                    }
                     // The USB's log, when its disk was found, keeps the
                     // step's lines before the stop.
                     if let Some(log) = refused.log {
                         crate::log_file::resume(log);
+                    }
+                    if passed {
+                        output::finished(&error.to_string());
                     }
                     output::fatal(format_args!("host storage could not be opened: {error}"))
                 });
@@ -3898,6 +3958,10 @@ fn start_devices(
                 host_acpi,
                 mmio,
             );
+            // Whether the PC runs on its battery, which the choice of the
+            // Intel driver reads (`intel_driver::kept_on_battery`).
+            #[cfg(feature = "intel")]
+            let on_battery = power.ac.as_ref().and_then(|ac| ac.online()) == Some(false);
             if let Some(acpi) = host_acpi {
                 acpi.retain_power(power);
             }
@@ -3946,6 +4010,14 @@ fn start_devices(
             stela_drivers::gpu::metal::capabilities::set_strict_families(
                 options.gpu_strict_families,
             );
+            #[cfg(feature = "nvk")]
+            stela_drivers::gpu::metal::capabilities::set_ordered_blends(options.gpu_order_blends);
+            if options.gpu_order_blends {
+                output::arguments(format_args!(
+                    "GPU BLENDS ordered with barriers ({})\n",
+                    stela_boot_core::options::GPU_ORDER_BLENDS
+                ));
+            }
             if options.gpu_strict_families {
                 output::arguments(format_args!(
                     "GPU FAMILIES strict ({}): a GPU without multisampled storage images stays \
@@ -3957,9 +4029,27 @@ fn start_devices(
             {
                 gpu::intel_guc::set_setting(options.i915_guc());
                 // `--intel-gpu-driver xe`: before the census, so every
-                // choice of a stack, the claim's among them, sees it.
+                // choice of a stack, the claim's among them, sees it. A start
+                // after one whose i915 probe never finished has xe drive the
+                // GPU too, as Linux binds xe where i915's probe fails, and
+                // keeps it while on battery, unless `--intel-gpu-driver`
+                // names a driver.
+                let choice = options.intel_gpu_driver();
+                let hung = crate::stop_record::from_previous_boot(|previous| {
+                    use stela_boot_core::intel_driver::{hung_i915_probe, kept_on_battery};
+                    hung_i915_probe(previous).or_else(|| kept_on_battery(previous, on_battery))
+                });
+                if let Some(hung) = &hung {
+                    output::arguments(format_args!(
+                        "{}",
+                        stela_boot_core::intel_driver::fallback_line(choice, hung)
+                    ));
+                }
+                let after_hang =
+                    stela_boot_core::intel_driver::after_hung_probe(choice, hung.as_ref());
+                stela_boot_core::intel_driver::set_xe_after_hung_probe(after_hang);
                 stela_drivers::gpu::i915::set_xe_in_place(
-                    options.intel_gpu_driver() == stela_boot_core::intel_driver::Choice::Xe,
+                    choice == stela_boot_core::intel_driver::Choice::Xe || after_hang,
                 );
                 gpu::intel_guc::set_earlier(handoff.intel_guc_earlier);
             }
@@ -3990,7 +4080,10 @@ fn start_devices(
                 gpu::serve(
                     handoff.screen.map(|screen| screen.resolution()),
                     firmware.as_deref(),
-                    options.display_size,
+                    gpu::Sizing {
+                        setting: options.display_setting(),
+                        ram: handoff.host_ram,
+                    },
                     &mut fallback,
                 );
                 gpu::panel_brightness(host_acpi);
@@ -4046,7 +4139,24 @@ fn start_devices(
             // install needs it, and the guest takes one of the others.
             let network = wants_network.then(|| {
                 crate::status::begin("Getting a network address");
-                network::HostNetwork::open(&mut links, host_clock, handoff, options)
+                let opened = network::HostNetwork::open(&mut links, host_clock, handoff, options);
+                // An install has nothing to do without one, so it waits for
+                // a cable or a phone where it stopped before.
+                let opened = match (opened, host_usb.as_mut()) {
+                    (Err(refusal), Some(usb)) if options.install.is_some() => {
+                        network::HostNetwork::wait_for_one(
+                            refusal,
+                            &mut links,
+                            usb,
+                            &mut inputs.devices,
+                            host_clock,
+                            handoff,
+                            options,
+                        )
+                    }
+                    (opened, _) => opened,
+                };
+                opened
                     .inspect(|network| crate::status::done(network.describe()))
                     .map(|network| network::Shared(Rc::new(RefCell::new(network))))
                     .inspect_err(|error| {
@@ -4098,7 +4208,19 @@ fn start_devices(
                              adapter is free for it",
                     );
                 })
-                .ok(),
+                .ok()
+                // An installed macOS gets an Ethernet port with no link, so
+                // a phone's USB tethering can connect it later. A start
+                // whose own client holds the PC's adapter is an install,
+                // which keeps what it had.
+                .or_else(|| {
+                    network.is_none().then(|| {
+                        network::GuestNetwork::unplugged(
+                            network::unplugged_station(options.ecid),
+                            handoff.root,
+                        )
+                    })
+                }),
                 false => {
                     adapters.extend(links.devices.iter().map(|device| {
                         network::adapter_account(device.location(), "started, not used")
@@ -4113,7 +4235,10 @@ fn start_devices(
                 medium,
                 preboot,
                 if options.input {
-                    Some(input::HostInput::new(inputs))
+                    Some(input::HostInput::new(
+                        inputs,
+                        options.trackpad == Some(stela_boot_core::options::GuestTrackpad::Off),
+                    ))
                 } else {
                     // Unused devices are released where their registers and
                     // DMA pages are mapped, as the adapters are.

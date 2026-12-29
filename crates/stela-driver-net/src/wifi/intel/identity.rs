@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 // Copyright (C) 2015-2017 Intel Deutschland GmbH
 // Copyright (C) 2018-2026 Intel Corporation
-//! Exact PCIe AX200/AX201/AX210/AX211/BE200/BE201 firmware selection from
-//! cfg/{22000,ax210,bz,sc,rf-hr,rf-gf,rf-fm}.c, pcie/drv.c,
+//! Exact PCIe AX200/AX201/AX210/AX211/BE200/BE201 firmware selection, and that
+//! of the integrated AX101, AX203 and Wireless-AC 9560/9462/9461, from
+//! cfg/{22000,ax210,bz,sc,rf-jf,rf-hr,rf-gf,rf-fm}.c, pcie/drv.c,
 //! iwl_drv_get_fwname_pre and get_crf_id at the pinned Linux source revision.
 //! These are observed identity records, not permission to program PCI or DMA.
 use super::{
@@ -38,11 +39,24 @@ const BZ_LISTED: u16 = 0xa840;
 /// The BE1730x, the one Killer product `iwl_rf_fm_160mhz` holds to 160 MHz.
 const KILLER_1730: u16 = 0x1730;
 const KILLER_1731: u16 = 0x1731;
+/// Jefferson Peak with two antennas (Wireless-AC 9560), and with one (9461,
+/// and 9462 with antenna diversity).
+const RF_JF2: u32 = 0x105;
+const RF_JF1: u32 = 0x108;
 const RF_HR2: u32 = 0x10a;
+/// The HR radio with one antenna, AX101.
+const RF_HR1: u32 = 0x10c;
 const RF_GF: u32 = 0x10d;
 const RF_FM: u32 = 0x112;
+const RF_WH: u32 = 0x113;
+const RF_PE: u32 = 0x114;
 const CDB: u32 = 1 << 28;
-/// `REG_CRF_ID_TYPE`s of the admitted radios, for a blank OTP.
+/// `REG_CRF_ID_TYPE`s of the radios `map_crf_id` names, for a blank OTP.
+const CRF_JF1: u32 = 0x201;
+const CRF_JF2: u32 = 0x202;
+const CRF_HR1: u32 = 0x501;
+const CRF_WH: u32 = 0xa10;
+const CRF_PE: u32 = 0xa30;
 const CRF_HR2: u32 = 0x504;
 const CRF_HR2_CDB: u32 = 0x507;
 const CRF_GF: u32 = 0x410;
@@ -53,8 +67,16 @@ const BZ_U: u32 = 0x930;
 const SPEED_8GT: u8 = 3;
 /// `IWL_PNVM_REDUCED_CAP_BIT` of ALIVE's first SKU word.
 const REDUCED_CAPABILITY: u32 = 1 << 25;
-/// `IWL_SUBDEVICE_BW_LIM`, which makes an integrated HR2 an 80 MHz AX203.
+/// `IWL_SUBDEVICE_BW_LIM`, which makes an integrated HR2 an 80 MHz AX203 and
+/// holds a Jefferson Peak radio to 80 MHz.
 const BANDWIDTH_LIMITED: u16 = 0x0200;
+/// The Killer AX1650s and AX1650i, which have that bit and are whole AX201s.
+const KILLER_1650S: u16 = 0x1651;
+const KILLER_1650I: u16 = 0x1652;
+/// `NVM_MAC_SKU_FLAGS_MIMO_DISABLED` of NVM_GET_INFO's MAC SKU.
+const MIMO_DISABLED: u32 = 1 << 5;
+/// `IWL_JF_UCODE_API_MAX`.
+const JF_API: u32 = 77;
 /// The subdevice of AX231, whose radio configuration is not GF's.
 const AX231: u16 = 0x0294;
 const STEP_A: u32 = 0;
@@ -65,6 +87,8 @@ const STEP_C: u32 = 2;
 /// table and part of the PHY.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rf {
+    /// Jefferson Peak, a radio before Wi-Fi 6: HT and VHT alone.
+    Jf,
     Hr,
     Gf,
     Fm,
@@ -295,8 +319,19 @@ fn images(
             _ => return None,
         });
     }
+    // One antenna and two take the same image: Linux names both `hr-b0`, and
+    // both Jefferson Peaks `jf-b0`.
+    let radio = match radio {
+        RF_HR1 => RF_HR2,
+        RF_JF1 => RF_JF2,
+        radio => radio,
+    };
     Some(match (mac, step, radio) {
         (MAC_CC, _, RF_HR2) => ("iwlwifi-cc-a0-77.ucode", None),
+        (MAC_QU, STEP_B, RF_JF2) => ("iwlwifi-Qu-b0-jf-b0-77.ucode", None),
+        (MAC_QU, STEP_C, RF_JF2) => ("iwlwifi-Qu-c0-jf-b0-77.ucode", None),
+        (MAC_QUZ, _, RF_JF2) => ("iwlwifi-QuZ-a0-jf-b0-77.ucode", None),
+        (MAC_SO | MAC_SOF, _, RF_JF2) => ("iwlwifi-so-a0-jf-b0-77.ucode", None),
         (MAC_QU, STEP_B, RF_HR2) => ("iwlwifi-Qu-b0-hr-b0-77.ucode", None),
         (MAC_QU, STEP_C, RF_HR2) => ("iwlwifi-Qu-c0-hr-b0-77.ucode", None),
         (MAC_QUZ, _, RF_HR2) => ("iwlwifi-QuZ-a0-hr-b0-77.ucode", None),
@@ -347,6 +382,11 @@ pub struct Profile {
     firmware: &'static str,
     pnvm: Option<&'static str>,
     scu_force_active: bool,
+    /// `bw_limit` of `iwl_rf_hr_80mhz` and `iwl_rf_jf_80mhz`.
+    stops_at_80: bool,
+    /// Whether the radio has HR1's or Jefferson Peak's profile, which reads
+    /// `sku_cap_mimo_disabled` ([`Profile::capability_chains`]).
+    reads_mimo_sku: bool,
     /// [`cnvi_bring_up`] of the device.
     cnvi_bring_up: bool,
 }
@@ -363,6 +403,33 @@ const fn killer(device: u16, subdevice: u16) -> bool {
     ) || (device == BE200 && matches!(subdevice, 0x1773 | 0x1774))
 }
 
+/// The product whose radio has the CSR_HW_RF_ID `radio_id` beside the PCI
+/// subdevice `subdevice`, as `iwl_dev_info_table` names it, for the boot log's
+/// words on a radio [`Profile::select`] refuses.
+pub const fn radio_name(radio_id: u32, subdevice: u16) -> &'static str {
+    let cdb = radio_id & CDB != 0;
+    let limited = subdevice & BANDWIDTH_LIMITED != 0;
+    match (radio_id & 0x00ff_f000) >> 12 {
+        RF_JF1 => "Wireless-AC 9461 or 9462",
+        RF_JF2 => "Wireless-AC 9560",
+        RF_HR1 => "Wi-Fi 6 AX101",
+        RF_HR2 if cdb => "dual-radio Wi-Fi 6 card",
+        RF_HR2 if limited => "Wi-Fi 6 AX203",
+        RF_HR2 => "Wi-Fi 6 AX201",
+        RF_GF if cdb => "Wi-Fi 6E AX411",
+        RF_GF if subdevice == AX231 => "Wi-Fi 6E AX231",
+        RF_GF => "Wi-Fi 6E AX211",
+        RF_FM if cdb => "Wi-Fi 7 BE401",
+        RF_FM if limited => "Wi-Fi 7 BE202",
+        RF_FM => "Wi-Fi 7 BE201",
+        RF_WH if matches!(subdevice, 0x0514 | 0x4514) => "Wi-Fi 6E AX221",
+        RF_WH if limited => "Wi-Fi 7 BE213",
+        RF_WH => "Wi-Fi 7 BE211",
+        RF_PE => "Wi-Fi 8 card",
+        _ => "Wi-Fi card this version does not know",
+    }
+}
+
 /// CSR_HW_RF_ID, or `map_crf_id`'s reading of the silicon on a blank OTP.
 fn radio_id(observed: Observed) -> Result<u32, IdentityError> {
     if observed.radio_id & 0x00ff_f000 != 0 {
@@ -370,6 +437,11 @@ fn radio_id(observed: Observed) -> Result<u32, IdentityError> {
     }
     let Silicon { crf, wfpm, .. } = observed.silicon;
     let radio = match crf & 0xfff {
+        CRF_JF1 => RF_JF1,
+        CRF_JF2 => RF_JF2,
+        CRF_HR1 => RF_HR1,
+        CRF_WH => RF_WH,
+        CRF_PE => RF_PE,
         CRF_HR2 | CRF_HR2_CDB => RF_HR2,
         CRF_GF => RF_GF,
         CRF_FM => RF_FM,
@@ -406,6 +478,10 @@ impl Profile {
         }
         let fitted = match radio {
             RF_HR2 => mac != MAC_TY,
+            // Linux names no image of Jefferson Peak's for a later MAC.
+            RF_HR1 | RF_JF1 | RF_JF2 => {
+                matches!(mac, MAC_QU | MAC_QUZ | MAC_SO | MAC_SOF)
+            }
             // A Bz MAC also comes with AX211's radio. Sc's firmware for it
             // has its PNVM inside the image alone, which nothing here reads.
             RF_GF => family == Family::Ax210 || matches!(mac, MAC_BZ | MAC_BZ_W),
@@ -414,14 +490,14 @@ impl Profile {
         };
         let limited = observed.subsystem_device & BANDWIDTH_LIMITED != 0;
         let another_product = match radio {
-            RF_HR2 => platform.integrated && limited,
+            RF_HR1 | RF_HR2 | RF_JF1 | RF_JF2 => false,
             RF_GF => platform.integrated && observed.subsystem_device == AX231,
             _ => limited && !killer(observed.device, observed.subsystem_device),
         };
         if !fitted || another_product || radio_id & CDB != 0 {
-            // A CDB radio chooses a distinct gf4 image or is BE401, and AX203,
-            // AX231 and BE202 have their own configurations. Each needs its
-            // own complete profile before admission.
+            // A CDB radio chooses a distinct gf4 image or is BE401, and AX231
+            // and BE202 have their own configurations. Each needs its own
+            // complete profile before admission.
             return Err(IdentityError::UnsupportedRadio(radio_id));
         }
         if observed.device == BZ_LISTED && !BZ_SUBDEVICES.contains(&observed.subsystem_device) {
@@ -443,12 +519,27 @@ impl Profile {
             MAC_BZ | MAC_BZ_W => observed.hardware_revision | step,
             _ => observed.hardware_revision,
         };
+        // `iwl_dev_info_table`: every HR1 takes `iwl_rf_hr_80mhz`, which has no
+        // `tx_with_siso_diversity` (`iwl_rf_hr1`, which has it, is matched by
+        // no entry), so one antenna asks for no PHY configuration of the
+        // host's. The Killer entries come after the limited ones and win.
+        let stops_at_80 = match radio {
+            RF_HR1 => true,
+            RF_HR2 => {
+                platform.integrated
+                    && limited
+                    && !matches!(observed.subsystem_device, KILLER_1650S | KILLER_1650I)
+            }
+            RF_JF1 | RF_JF2 => limited,
+            _ => false,
+        };
         Ok(Self {
             observed,
             family,
             platform,
             radio: match radio {
-                RF_HR2 => Rf::Hr,
+                RF_JF1 | RF_JF2 => Rf::Jf,
+                RF_HR1 | RF_HR2 => Rf::Hr,
                 RF_GF => Rf::Gf,
                 _ => Rf::Fm,
             },
@@ -456,6 +547,8 @@ impl Profile {
             firmware,
             pnvm,
             scu_force_active: false,
+            stops_at_80,
+            reads_mimo_sku: matches!(radio, RF_HR1 | RF_JF1 | RF_JF2),
             cnvi_bring_up: cnvi_bring_up(observed.device),
         })
     }
@@ -501,8 +594,12 @@ impl Profile {
     /// The API this function's firmware has: `iwl_rf_gf` and `iwl_rf_hr` ask
     /// for 100 on a Bz MAC, which iwlmvm drives with them
     /// (`iwl_drv_is_wifi7_supported`), and the FM radio for the family's.
+    /// `iwl_rf_jf` asks for 77 alone, which `iwl_get_ucode_api_versions` takes
+    /// on a So MAC too, whose own range starts above it.
     pub fn firmware_api(&self) -> u32 {
-        if self.family >= Family::Bz && self.radio != Rf::Fm {
+        if self.radio == Rf::Jf {
+            JF_API
+        } else if self.family >= Family::Bz && self.radio != Rf::Fm {
             100
         } else {
             self.family.firmware_api()
@@ -513,6 +610,33 @@ impl Profile {
     }
     pub fn radio(&self) -> Rf {
         self.radio
+    }
+    /// Whether the product has no 160 MHz channel: AX101, AX203 and the
+    /// limited Jefferson Peaks.
+    pub fn stops_at_80(&self) -> bool {
+        self.stops_at_80
+    }
+    /// `iwl_trans_get_num_rbds`, within the 1024 a ROM boot's second context
+    /// accepts: a radio without HE needs a quarter of the buffers, and from
+    /// AX210's family on each frame has its own.
+    pub fn receive_entries(&self) -> u16 {
+        match (self.family, self.radio) {
+            (Family::Ax200, Rf::Jf) => 512,
+            (Family::Ax200, _) => 2048,
+            _ => 1024,
+        }
+    }
+    /// The transmit and receive chains the capabilities count, of NVM's
+    /// `chains`. Where the MAC SKU has MIMO disabled, as a 9461 or 9462 may say
+    /// with both chains named, `iwl_init_ht_hw_capab` counts one receive chain
+    /// and `iwl_init_vht_hw_capab` one of each; one of each is offered here.
+    /// HR2 and later radios keep NVM's count.
+    pub fn capability_chains(&self, chains: (u32, u32), mac_sku_flags: u32) -> (u32, u32) {
+        if self.reads_mimo_sku && mac_sku_flags & MIMO_DISABLED != 0 {
+            (1, 1)
+        } else {
+            chains
+        }
     }
     /// A radio with EHT's limits. `sku` is ALIVE's, whose word Linux reads
     /// while matching a PNVM section, and `urm` is the STEP's state.
@@ -536,7 +660,7 @@ impl Profile {
     /// the radio, so an HR radio on an AX210-family MAC has no 6 GHz rows.
     pub fn channel_inventory(&self) -> Inventory {
         match self.radio {
-            Rf::Hr => Inventory::Extended,
+            Rf::Jf | Rf::Hr => Inventory::Extended,
             Rf::Gf | Rf::Fm => Inventory::UltraHighBand,
         }
     }
@@ -619,9 +743,13 @@ pub const fn device_images(id: u16) -> &'static [&'static str] {
         "iwlwifi-Qu-b0-hr-b0-77.ucode",
         "iwlwifi-Qu-c0-hr-b0-77.ucode",
         "iwlwifi-QuZ-a0-hr-b0-77.ucode",
+        "iwlwifi-Qu-b0-jf-b0-77.ucode",
+        "iwlwifi-Qu-c0-jf-b0-77.ucode",
+        "iwlwifi-QuZ-a0-jf-b0-77.ucode",
     ];
     const SO: &[&str] = &[
         "iwlwifi-so-a0-hr-b0-89.ucode",
+        "iwlwifi-so-a0-jf-b0-77.ucode",
         "iwlwifi-so-a0-gf-a0-89.ucode",
         "iwlwifi-so-a0-gf-a0.pnvm",
         "iwlwifi-ma-b0-gf-a0-89.ucode",
@@ -1078,10 +1206,6 @@ mod tests {
             IdentityError::UnsupportedRadio(_)
         ));
         assert!(matches!(
-            unsupported(integrated(0x06f0, 0x332, RF_HR2, 0x0274)),
-            IdentityError::UnsupportedRadio(_)
-        ));
-        assert!(matches!(
             unsupported(integrated(0x7af0, 0x370, RF_GF, AX231)),
             IdentityError::UnsupportedRadio(_)
         ));
@@ -1097,6 +1221,155 @@ mod tests {
             unsupported(integrated(0x7e40, 0x440, RF_GF, 0x0070)),
             IdentityError::UnsupportedStep(0x440)
         );
+    }
+
+    #[test]
+    fn an_ax101_takes_the_ax201s_image_and_no_160_mhz() {
+        for (device, revision, ucode, api, entries) in [
+            (0x06f0, 0x331, "iwlwifi-Qu-b0-hr-b0-77.ucode", 77, 2048),
+            (0xa0f0, 0x332, "iwlwifi-Qu-c0-hr-b0-77.ucode", 77, 2048),
+            (0x34f0, 0x354, "iwlwifi-QuZ-a0-hr-b0-77.ucode", 77, 2048),
+            (0x54f0, 0x370, "iwlwifi-so-a0-hr-b0-89.ucode", 89, 1024),
+            (0x51f0, 0x430, "iwlwifi-so-a0-hr-b0-89.ucode", 89, 1024),
+        ] {
+            // With and without `IWL_SUBDEVICE_BW_LIM`: HR1's entry is the
+            // limited one either way.
+            for subsystem in [0x0244, 0x0044] {
+                let ax101 = Profile::select(integrated(device, revision, RF_HR1, subsystem));
+                let ax101 = ax101.unwrap();
+                assert_eq!(ax101.radio(), Rf::Hr);
+                assert_eq!(ax101.firmware_request().name, ucode);
+                assert!(ax101.pnvm_request().is_none());
+                assert_eq!(ax101.firmware_api(), api);
+                assert_eq!(ax101.receive_entries(), entries);
+                assert_eq!(ax101.channel_inventory(), Inventory::Extended);
+                assert_eq!(ax101.eht_limits([0; 3], false), None);
+                assert!(ax101.stops_at_80());
+            }
+        }
+        for (device, revision) in [(AX200, 0x340), (0x7e40, 0x441), (0x7740, 0x461)] {
+            assert!(matches!(
+                Profile::select(integrated(device, revision, RF_HR1, 0x0244)),
+                Err(IdentityError::UnsupportedRadio(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_jefferson_peak_takes_its_own_api_77_image_on_every_mac_that_has_one() {
+        for (device, revision, ucode, entries) in [
+            (0x06f0, 0x331, "iwlwifi-Qu-b0-jf-b0-77.ucode", 512),
+            (0x02f0, 0x332, "iwlwifi-Qu-c0-jf-b0-77.ucode", 512),
+            (0x4df0, 0x354, "iwlwifi-QuZ-a0-jf-b0-77.ucode", 512),
+            (0x7af0, 0x370, "iwlwifi-so-a0-jf-b0-77.ucode", 1024),
+            (0x51f0, 0x430, "iwlwifi-so-a0-jf-b0-77.ucode", 1024),
+        ] {
+            for radio in [RF_JF1, RF_JF2] {
+                for (subsystem, limited) in [(0x0034, false), (0x0234, true), (0x1551, false)] {
+                    let jf = Profile::select(integrated(device, revision, radio, subsystem));
+                    let jf = jf.unwrap();
+                    assert_eq!(jf.radio(), Rf::Jf);
+                    assert_eq!(jf.firmware_request().name, ucode);
+                    assert!(jf.pnvm_request().is_none());
+                    assert_eq!(jf.firmware_api(), 77);
+                    assert_eq!(jf.receive_entries(), entries);
+                    assert_eq!(jf.channel_inventory(), Inventory::Extended);
+                    assert_eq!(jf.eht_limits([0; 3], false), None);
+                    assert_eq!(jf.stops_at_80(), limited, "{subsystem:04x}");
+                }
+            }
+        }
+        for (device, revision) in [
+            (AX200, 0x340),
+            (AX210, 0x420),
+            (0x7e40, 0x441),
+            (0x7740, 0x461),
+            (0xe440, 0x480),
+        ] {
+            assert!(matches!(
+                Profile::select(integrated(device, revision, RF_JF2, 0x0034)),
+                Err(IdentityError::UnsupportedRadio(_))
+            ));
+        }
+        assert_eq!(
+            Profile::select(integrated(0x06f0, 0x330, RF_JF2, 0x0034)),
+            Err(IdentityError::UnsupportedStep(0x330))
+        );
+    }
+
+    #[test]
+    fn an_ax203_is_an_ax201_held_to_80_mhz() {
+        let ax203 = Profile::select(integrated(0x06f0, 0x332, RF_HR2, 0x0274)).unwrap();
+        let ax201 = Profile::select(integrated(0x06f0, 0x332, RF_HR2, 0x0074)).unwrap();
+        assert!(ax203.stops_at_80() && !ax201.stops_at_80());
+        assert_eq!(ax203.radio(), ax201.radio());
+        assert_eq!(ax203.firmware_request().name, ax201.firmware_request().name);
+        // The Killer AX1650s and AX1650i have the limit's bit and no limit,
+        // and the discrete AX200's entry reads no such bit.
+        for subsystem in [KILLER_1650S, KILLER_1650I] {
+            let killer = Profile::select(integrated(0x43f0, 0x332, RF_HR2, subsystem));
+            assert!(!killer.unwrap().stops_at_80());
+        }
+        let ax200 = Profile::select(integrated(AX200, 0x340, RF_HR2, 0x0284)).unwrap();
+        assert!(!ax200.stops_at_80());
+    }
+
+    #[test]
+    fn a_blank_otp_names_the_one_antenna_and_jefferson_peak_radios() {
+        let blank = |crf: u32, wfpm: u32| {
+            let mut blank = integrated(0x06f0, 0x332, 0, 0x0034);
+            (blank.silicon.crf, blank.silicon.wfpm) = (0x0100_0000 | crf, wfpm);
+            Profile::select(blank)
+        };
+        for (crf, radio, image) in [
+            (CRF_JF1, Rf::Jf, "iwlwifi-Qu-c0-jf-b0-77.ucode"),
+            (CRF_JF2, Rf::Jf, "iwlwifi-Qu-c0-jf-b0-77.ucode"),
+            (CRF_HR1, Rf::Hr, "iwlwifi-Qu-c0-hr-b0-77.ucode"),
+        ] {
+            let profile = blank(crf, 0).unwrap();
+            assert_eq!(profile.radio(), radio);
+            assert_eq!(profile.firmware_request().name, image);
+            assert!(matches!(
+                blank(crf, 1 << 4),
+                Err(IdentityError::UnsupportedRadio(_))
+            ));
+        }
+        // A radio Linux maps and this driver does not take is refused under
+        // the id Linux gives it.
+        assert_eq!(
+            blank(CRF_WH, 0),
+            Err(IdentityError::UnsupportedRadio(RF_WH << 12 | 1 << 8))
+        );
+    }
+
+    #[test]
+    fn a_mac_sku_without_mimo_counts_one_chain_on_the_radios_that_read_it() {
+        let chains = |radio, flags| {
+            Profile::select(integrated(0x06f0, 0x332, radio, 0x0034))
+                .unwrap()
+                .capability_chains((3, 3), flags)
+        };
+        for radio in [RF_JF1, RF_JF2, RF_HR1] {
+            assert_eq!(chains(radio, 0x1f), (3, 3));
+            assert_eq!(chains(radio, 0x1f | MIMO_DISABLED), (1, 1));
+        }
+        assert_eq!(chains(RF_HR2, 0x1f | MIMO_DISABLED), (3, 3));
+    }
+
+    #[test]
+    fn a_refused_radio_has_a_name() {
+        for (radio_id, subdevice, name) in [
+            (RF_JF2 << 12 | 0x100, 0x0034, "Wireless-AC 9560"),
+            (RF_JF1 << 12, 0x00a4, "Wireless-AC 9461 or 9462"),
+            (RF_HR1 << 12, 0x0244, "Wi-Fi 6 AX101"),
+            (RF_GF << 12 | CDB, 0x0090, "Wi-Fi 6E AX411"),
+            (RF_GF << 12, AX231, "Wi-Fi 6E AX231"),
+            (RF_FM << 12, 0x0220, "Wi-Fi 7 BE202"),
+            (RF_WH << 12, 0x0110, "Wi-Fi 7 BE211"),
+            (0, 0, "Wi-Fi card this version does not know"),
+        ] {
+            assert_eq!(radio_name(radio_id, subdevice), name);
+        }
     }
 
     struct Observing<'a> {
@@ -1199,7 +1472,7 @@ mod tests {
             let mut named = Vec::new();
             for mac in macs {
                 for step in 0..4 {
-                    for radio in [RF_HR2, RF_GF, RF_FM] {
+                    for radio in [RF_JF1, RF_JF2, RF_HR1, RF_HR2, RF_GF, RF_FM] {
                         for radio_step in 0..4 {
                             let o = Observed {
                                 device: id,

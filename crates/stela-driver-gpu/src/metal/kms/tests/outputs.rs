@@ -520,3 +520,59 @@ fn the_identity_is_the_edid_of_the_output_that_gives_the_picture() {
     long.edids = [Some(vec![0; EDID_BYTES as usize + 1]), None];
     assert_eq!(Display::take(&mut long, (4, 2)).unwrap().edid(), None);
 }
+
+/// What a smaller picture is chosen from (`display_choice`): the connected
+/// outputs a controller reaches, the one the firmware lit first, each with
+/// its native size, the sizes it lists and what its scaler does.
+#[test]
+fn the_screens_are_the_reachable_connected_outputs_the_lit_one_first() {
+    let first = Screen {
+        native: (8, 4),
+        sizes: vec![(8, 4), (6, 4), (4, 2)],
+        scales: false,
+        follows: false,
+    };
+    let second = Screen {
+        native: (6, 4),
+        sizes: vec![(6, 4), (4, 2)],
+        ..first.clone()
+    };
+    let mut card = two_monitors();
+    assert_eq!(
+        screens(&mut &mut card),
+        Ok(vec![first.clone(), second.clone()])
+    );
+    card.lit = 51;
+    assert_eq!(
+        screens(&mut &mut card),
+        Ok(vec![second.clone(), first.clone()])
+    );
+    // No controller reaches the second; an interlaced size is not listed.
+    card.possible_crtcs = 0;
+    card.first[2].flags = INTERLACED;
+    let progressive = Screen {
+        sizes: vec![(8, 4), (6, 4)],
+        ..first.clone()
+    };
+    assert_eq!(screens(&mut &mut card), Ok(vec![progressive]));
+    card.first_connected = false;
+    assert_eq!(screens(&mut &mut card), Ok(Vec::new()));
+
+    // A scaler with "None" scales any picture, a laptop panel's on i915
+    // only the one it gives the size of.
+    let mut card = two_monitors();
+    card.first_connected = false;
+    card.scaler = true;
+    let scaling = Screen {
+        scales: true,
+        follows: true,
+        ..second.clone()
+    };
+    assert_eq!(screens(&mut &mut card), Ok(vec![scaling]));
+    card.always_scales = true;
+    let panel = Screen {
+        scales: true,
+        ..second
+    };
+    assert_eq!(screens(&mut &mut card), Ok(vec![panel]));
+}

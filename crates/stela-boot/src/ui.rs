@@ -9,11 +9,29 @@
 use crate::console::{Framebuffer, font::Font};
 use alloc::vec;
 use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, Ordering};
 use stela_boot_core::paint::Paint;
 
 pub use stela_boot_core::paint::{
     BACKGROUND, BLUE, CARD, DIM, HEADER, LINE, ORANGE, RAISED, RED, TEXT, WARN, scale,
 };
+
+/// Whether the pages wear the holidays ([`stela_boot_core::festive`]).
+static FESTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Asks the firmware's clock for the day, while its services are up: a clock
+/// that does not answer or is wrong only leaves the pages as they always are.
+pub fn read_the_day() {
+    if let Ok(time) = uefi::runtime::get_time() {
+        let festive = stela_boot_core::festive::season(time.month(), time.day());
+        FESTIVE.store(festive, Ordering::Relaxed);
+    }
+}
+
+/// Whether [`read_the_day`] found the holidays.
+pub fn festive() -> bool {
+    FESTIVE.load(Ordering::Relaxed)
+}
 
 /// A page drawn in memory and shown at once.
 pub struct Canvas {
@@ -36,9 +54,20 @@ impl Canvas {
 
     fn rows(screen: Framebuffer, font: Font, height: usize) -> Self {
         let (width, rows) = screen.resolution();
-        Self {
-            screen,
-            paint: Paint::new(font, width, height.min(rows), scale(rows)),
+        let mut paint = Paint::new(font, width, height.min(rows), scale(rows));
+        paint.set_festive(festive());
+        Self { screen, paint }
+    }
+
+    /// Shows only the page's pixels `at`, by index: what a step of
+    /// [`stela_boot_core::festive::Snow`] changed.
+    pub fn show_pixels(&self, at: &[usize]) {
+        let (width, _) = self.paint.resolution();
+        let pixels = self.paint.pixels();
+        for &at in at {
+            if let Some(&pixel) = pixels.get(at) {
+                self.screen.set_pixel(at % width, at / width, pixel);
+            }
         }
     }
 

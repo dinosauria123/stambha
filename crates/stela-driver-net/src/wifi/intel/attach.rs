@@ -52,6 +52,11 @@ pub enum AttachError {
     NoNamespace,
     Register(power::AccessError),
     Identity(IdentityError),
+    /// The card beside a listed PCI ID is a product with no profile here.
+    Radio {
+        name: &'static str,
+        radio_id: u32,
+    },
     Power(power::Error),
     /// The handoff carries no firmware image `name` for `family`.
     NoPinnedFirmware {
@@ -98,6 +103,11 @@ impl fmt::Display for AttachError {
             Self::NoPinnedFirmware { family, name } => {
                 write!(f, "no pinned firmware for {family:?} ({name})")
             }
+            Self::Radio { name, radio_id } => write!(
+                f,
+                "this PC's Wi-Fi card is an Intel {name} (radio id {radio_id:#010x}), which \
+                 this version cannot start on this PC"
+            ),
             Self::First {
                 stage,
                 registers,
@@ -108,12 +118,14 @@ impl fmt::Display for AttachError {
     }
 }
 
-/// The RX buffer count `iwl_trans_get_num_rbds` gives each family's HE
-/// radio, within what the ROM boot's context accepts.
-fn receive_entries(family: Family) -> u16 {
-    match family {
-        Family::Ax200 => 2048,
-        _ => 1024,
+/// `error`, with a radio that has no profile under its product's name.
+fn refused(error: IdentityError, subdevice: u16) -> AttachError {
+    match error {
+        IdentityError::UnsupportedRadio(radio_id) => AttachError::Radio {
+            name: identity::radio_name(radio_id, subdevice),
+            radio_id,
+        },
+        error => AttachError::Identity(error),
     }
 }
 
@@ -162,7 +174,7 @@ pub unsafe fn attach<Q: BootIo, B: BiosIo>(
         radio_id,
         silicon,
     })
-    .map_err(AttachError::Identity)?
+    .map_err(|error| refused(error, pci.subsystem_device))?
     .with_wide_bring_up(identity::wide());
     // A system without an SMBIOS identity is on no vendor's list.
     if let Ok(DmiIdentity {
@@ -172,6 +184,7 @@ pub unsafe fn attach<Q: BootIo, B: BiosIo>(
     {
         profile = profile.with_system_vendor(&vendor);
     }
+    let entries = profile.receive_entries();
     // The same function, for the registers of a failed start.
     let mut failed = cnvi.then(|| io.clone());
     // SAFETY: the caller's contract is RomBoot's.
@@ -181,7 +194,7 @@ pub unsafe fn attach<Q: BootIo, B: BiosIo>(
             profile,
             pci.vector,
             domain,
-            receive_entries(family),
+            entries,
             inputs.firmware,
             inputs.observations,
             inputs.pages,
@@ -262,4 +275,26 @@ pub(super) unsafe fn start<Q: BootIo>(
         }
     }
     .map_err(AttachError::Boot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_radio_is_named_in_the_boot_log() {
+        let line = format!(
+            "{}",
+            refused(IdentityError::UnsupportedRadio(0x1010_d000), 0x0090)
+        );
+        assert_eq!(
+            line,
+            "this PC's Wi-Fi card is an Intel Wi-Fi 6E AX411 (radio id 0x1010d000), which \
+             this version cannot start on this PC"
+        );
+        assert!(matches!(
+            refused(IdentityError::UnsupportedMac(0x33), 0x0090),
+            AttachError::Identity(IdentityError::UnsupportedMac(0x33))
+        ));
+    }
 }

@@ -71,7 +71,7 @@ fn draw(canvas: &mut Canvas, caution: &Caution) {
     canvas.text(left, top, TITLE, 1, ui::TEXT);
     let glyph = canvas.text_width(" ", 1).max(1);
     let columns = column.saturating_sub(40) / glyph;
-    let reason = wrap(caution.reason, columns);
+    let reason = wrap(&caution.reason, columns);
     let ask = wrap(ASK, columns);
     let card = 24 + (reason.len() + 1 + ask.len()) * LINE;
     let card_top = top + 36;

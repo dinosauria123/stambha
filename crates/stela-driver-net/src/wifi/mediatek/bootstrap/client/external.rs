@@ -27,6 +27,7 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
         if s.phase != Phase::Idle || s.authentication_end.is_some() {
             return Err(Error::Busy);
         }
+        Self::join_begins(s);
         if Some(profile.interface) != s.interface.registered_context()
             || profile.aid != 0
             || profile.cipher != 0
@@ -222,6 +223,7 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
     }
 
     pub(super) fn authentication_ended(s: &mut Owned<I, Q, C>, failure: Option<station::Failure>) {
+        s.join_end = Some(failure);
         if let Some(session) = s.station.external_authentication() {
             s.authentication_end = Some((session.clone(), failure));
         }

@@ -8,6 +8,7 @@ mod minimum;
 mod ownership;
 mod polled;
 mod reset;
+mod silence;
 
 // A complete vendor-page HID collection: ID17, two eight-bit input fields.
 const REPORT_DESCRIPTOR: [u8; 23] = [
@@ -50,6 +51,8 @@ struct Hardware {
     fail_mask: bool,
     fail_next: bool,
     address_nack_next: bool,
+    /// The device acknowledges no transfer.
+    silent: bool,
     truncate_get: Option<u16>,
     wrong_id: bool,
     writes: Vec<Vec<u8>>,
@@ -108,6 +111,7 @@ impl Hardware {
             fail_mask: false,
             fail_next: false,
             address_nack_next: false,
+            silent: false,
             truncate_get: None,
             wrong_id: false,
             writes: Vec::new(),
@@ -221,7 +225,7 @@ impl Bus for Model {
         assert_eq!(address, Address::SevenBit(0x2c));
         let mut h = self.0.borrow_mut();
         assert!(h.masked, "I2C before actual IRQ route masking");
-        if core::mem::take(&mut h.address_nack_next) {
+        if h.silent || core::mem::take(&mut h.address_nack_next) {
             return Err(bus_error(i2c::AbortKind::AddressNack));
         }
         if core::mem::take(&mut h.fail_next) {
@@ -466,14 +470,18 @@ fn malformed_or_wrong_id_reports_never_escape_as_valid_data() {
         }
     );
     let (mut d, h) = ready();
-    h.borrow_mut().input.push_back(vec![33, 0]);
-    assert!(matches!(
-        d.poll().unwrap_err().kind,
-        ErrorKind::ReportLength {
-            actual: 33,
-            maximum: 32
-        }
-    ));
+    // An incomplete input report is dropped, as Linux drops it, and the next
+    // one still arrives.
+    for length in [33u16, 1, 0xff00] {
+        h.borrow_mut()
+            .input
+            .push_back(length.to_le_bytes().to_vec());
+        assert_eq!(d.poll().unwrap(), Some(InputReport::Empty));
+        assert!(d.is_ready());
+    }
+    h.borrow_mut().input.push_back(vec![0x00, 0xff]);
+    assert!(!d.settle(1_000).unwrap());
+    assert!(d.is_ready());
 }
 #[test]
 fn invalid_user_report_requests_do_not_publish_or_break_the_ready_device() {
@@ -827,8 +835,5 @@ fn exact_bad_input_size_profiles_expose_original_header_and_all_bytes() {
     let (mut d, h) = device(0x048d, 0x837b);
     d.initialize().unwrap();
     h.borrow_mut().input.push_back(vec![33, 0, 17, 1, 2]);
-    assert!(matches!(
-        d.poll().unwrap_err().kind,
-        ErrorKind::ReportLength { .. }
-    ));
+    assert_eq!(d.poll().unwrap(), Some(InputReport::Empty));
 }

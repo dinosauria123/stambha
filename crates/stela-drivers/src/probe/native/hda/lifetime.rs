@@ -502,8 +502,9 @@ impl<R: NativeRegisters, T: audio::Timer + Clone> Native<R, T> {
         }
     }
     /// Allocate a playback stream of `format` (`periods` of `period` bytes)
-    /// from this owner's DMA, program `route` to it and start it for live
-    /// writes (`Controller::start_live_playback`).
+    /// from this owner's DMA, program `route` to it, turn on the outputs its
+    /// codec switches apart from a route (`Controller::enable_codec_outputs`)
+    /// and start it for live writes (`Controller::start_live_playback`).
     pub fn open_playback(
         &mut self,
         graph: &hda::CodecGraph,
@@ -534,6 +535,7 @@ impl<R: NativeRegisters, T: audio::Timer + Clone> Native<R, T> {
                     .map_or(Error::Controller(error), Error::Allocation)
             })?;
         controller.configure_analog_route(graph, route, id, 0, options)?;
+        controller.enable_codec_outputs(graph)?;
         controller.start_live_playback(id)?;
         Ok(id)
     }

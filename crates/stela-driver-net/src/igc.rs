@@ -183,6 +183,10 @@ pub struct Igc {
     pub phy_identity: u32,
     /// Whether MSI-X vector 0 sends the handoff's completion signal.
     signalled: bool,
+    /// Why the link's power saving could not be turned off before the start,
+    /// if it could not: Linux does not look at the answer either, so the adapter starts
+    /// with it as it is.
+    pub link_power_failed: Option<BlockError>,
     /// A reset under way after a transmit hang; the rings are untouched
     /// until it ends.
     recovery: Option<Recovery>,
@@ -220,11 +224,14 @@ impl Igc {
                 "not an Intel I225/I226 copper candidate",
             ));
         }
-        prepare_link(function.device, || {
+        // Linux's igc ignores `pci_disable_link_state`'s answer: a link whose
+        // power saving could not be changed is no reason to have no network.
+        let link_power_failed = prepare_link(function.device, || {
             // SAFETY: the caller grants exclusive segment/ASPM ownership;
             // apply the erratum before BAR probing, decode or bus mastering.
             unsafe { pci::disable_aspm_l1_2_link(function, handoff) }
-        })?;
+        })
+        .err();
         function.power_up(clock.minimum())?;
         let bars = function.bars()?;
         let device = registers(handoff, bars[0], 0, REGISTER_BYTES)?;
@@ -268,6 +275,7 @@ impl Igc {
             location: format!("{}", function.address),
             phy_identity,
             signalled,
+            link_power_failed,
             recovery: None,
         };
         net.start_receive()?;
@@ -435,6 +443,9 @@ impl Igc {
     /// completed reinitialization, and a fresh link check due.
     fn restart(&mut self, identity: u32) -> Result<(), BlockError> {
         self.phy_identity = identity;
+        // The reset took the NVM's address again; one macOS gave the port
+        // stays, as igc_configure's igc_rar_set writes `hw.mac.addr`.
+        self.write_station();
         self.receive.reset();
         self.transmit.reset();
         self.discarding = false;
@@ -442,6 +453,17 @@ impl Igc {
         self.link = link::Supervisor::new();
         self.start_receive()?;
         self.start_transmit()
+    }
+
+    /// `igc_rar_set` at index 0: the station address in receive address 0,
+    /// low word first, then the high word with its valid bit.
+    fn write_station(&self) {
+        let [a, b, c, d, e, f] = self.mac.0;
+        self.device.write32(RAL, u32::from_le_bytes([a, b, c, d]));
+        self.device.read32(STATUS);
+        self.device
+            .write32(RAH, u32::from(u16::from_le_bytes([e, f])) | RAH_AV);
+        self.device.read32(STATUS);
     }
 
     /// The negotiated link while the carrier is up: speed, duplex and the
@@ -620,6 +642,31 @@ impl Link for Igc {
         self.signalled
     }
 
+    fn adopts_station(&self) -> bool {
+        true
+    }
+
+    /// Receive address 0 rewritten ([`Self::write_station`]), as Linux's
+    /// `igc_set_mac` does on a running adapter, and read back. The NVM
+    /// keeps the port's own address. A lost or resetting port takes none.
+    fn adopt_station(&mut self, mac: Mac) -> bool {
+        if !mac.is_valid()
+            || self.faulted
+            || self.recovery.is_some()
+            || self.timing_failure.is_some()
+        {
+            return false;
+        }
+        let own = core::mem::replace(&mut self.mac, mac);
+        self.write_station();
+        if station(self.device.read32(RAL), self.device.read32(RAH)) != Some(mac) {
+            self.mac = own;
+            self.write_station();
+            return false;
+        }
+        true
+    }
+
     fn receive(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
         self.receive_frame(<[u8]>::to_vec)
     }
@@ -740,6 +787,7 @@ mod tests {
                 location: "model".into(),
                 phy_identity: 0x67c9dc01,
                 signalled: false,
+                link_power_failed: None,
                 recovery: None,
             };
             net.start_receive().unwrap();
@@ -862,6 +910,22 @@ mod tests {
     }
 
     #[test]
+    fn an_adopted_station_address_is_written_to_receive_address_zero() {
+        let mut fixture = Fixture::new();
+        let mac = Mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert!(fixture.net.adopts_station());
+        assert!(fixture.net.adopt_station(mac));
+        assert_eq!(fixture.net.mac(), mac);
+        assert_eq!(fixture.registers[RAL / 4], 0x3322_1102);
+        assert_eq!(fixture.registers[RAH / 4], RAH_AV | 0x5544);
+        // A multicast address is no station's, and a lost port takes none.
+        assert!(!fixture.net.adopt_station(Mac([1, 0, 0, 0, 0, 1])));
+        fixture.net.faulted = true;
+        assert!(!fixture.net.adopt_station(Mac([0x02, 0, 0, 0, 0, 2])));
+        assert_eq!(fixture.net.mac(), mac);
+    }
+
+    #[test]
     fn the_station_address_is_receive_address_zero_when_valid() {
         let mac = station(0x7856_3412, RAH_AV | 0xbc9a);
         assert_eq!(mac, Some(Mac([0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc])));
@@ -895,7 +959,7 @@ mod tests {
     }
 
     #[test]
-    fn source_exact_i226_link_erratum_runs_before_attachment_and_propagates_failure() {
+    fn source_exact_i226_link_erratum_runs_on_its_devices_alone_and_says_its_failure() {
         use core::cell::Cell;
         for device in DEVICES {
             let called = Cell::new(false);

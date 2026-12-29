@@ -263,6 +263,11 @@ fn a_failed_port_reset_ends_the_command_and_the_disk() {
         "after 1 runs the port reset failed with USB transaction error (xHCI completion code \
          4): the disk fails until it is bound again"
     ));
+    // The log also names the step that failed, which no record holds.
+    assert_eq!(
+        super::super::recovery::take_reset_failure().as_deref(),
+        Some("port 1 interface 0: port reset: device status 0x4")
+    );
     assert!(disk.read(0, &mut [0; 512]).is_err());
     assert_eq!(script.borrow().runs, 1);
     assert_eq!(script.borrow().port_resets, 1);

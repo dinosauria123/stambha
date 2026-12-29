@@ -137,7 +137,7 @@ fn the_plan_selects_the_bulk_alternate_and_its_endpoints() {
 #[test]
 fn legacy_frames_skip_two_padding_bytes_and_control_frames_are_dropped() {
     let mut dropped = 0;
-    let frame = [0xde, 0xad, 0xbe, 0xef];
+    let frame = [0xde; HEADER];
     let mut buffer = vec![0xaa, 0xbb];
     buffer.extend_from_slice(&frame);
     assert_eq!(
@@ -151,6 +151,10 @@ fn legacy_frames_skip_two_padding_bytes_and_control_frames_are_dropped() {
     // Too short to hold a frame is dropped.
     assert!(decode(&[0, 0], Framing::Legacy, &mut dropped).is_empty());
     assert_eq!(dropped, 1);
+    // So is one a byte short of an Ethernet header.
+    let short = &buffer[..buffer.len() - 1];
+    assert!(decode(short, Framing::Legacy, &mut dropped).is_empty());
+    assert_eq!(dropped, 2);
 }
 
 fn ncm_block(frames: &[&[u8]]) -> Vec<u8> {
@@ -216,6 +220,11 @@ fn ncm_blocks_reject_datagrams_inside_the_headers_and_oversized_frames() {
         .copy_from_slice(&((MAX_FRAME + 1) as u16).to_le_bytes());
     assert!(ncm_frames(&oversized, &mut dropped).is_empty());
     assert_eq!(dropped, 2);
+    // So is one shorter than an Ethernet header, and the next is delivered.
+    let whole = [3u8; 60];
+    let short = ncm_block(&[&[2u8; HEADER - 1], &whole]);
+    assert_eq!(ncm_frames(&short, &mut dropped), vec![whole.to_vec()]);
+    assert_eq!(dropped, 3);
 }
 
 /// A tethering configuration whose bulk endpoints a full-speed model host
@@ -281,8 +290,10 @@ fn attach_reads_the_address_enables_ncm_and_selects_the_bulk_alternate() {
         .unwrap();
     assert!(address < enabled && enabled < selected);
     assert_eq!(hardware.borrow().configuration_seen_before_endpoints, [3]);
-    // A frame leaves bare, and an NCM block brings its datagram in.
+    // A frame leaves bare once the phone's link is up, and an NCM block
+    // brings its datagram in.
     let frame = vec![0x5a; 60];
+    link.up = true;
     link.transmit(&frame).unwrap();
     assert_eq!(hardware.borrow().outgoing, vec![frame.clone()]);
     hardware.borrow_mut().extend_bulk(7, [ncm_block(&[&frame])]);
@@ -504,6 +515,27 @@ fn a_silent_phone_does_not_hold_the_controller_while_its_carrier_is_asked() {
     }
     // Still under way, not waited on.
     assert!(link.carrier_check.is_some());
+}
+
+#[test]
+fn a_phone_without_a_carrier_is_sent_nothing() {
+    use alloc::rc::Rc;
+    use core::cell::RefCell;
+    let mut dma = TestRegion::new(256 * 1024 * 8);
+    let (controller, _hardware) = unconfigured_cancellation_controller_with_configurations(
+        &mut dma,
+        &[attach_configuration()],
+    );
+    let mut dev = model::addressed_device(&controller, vec![attach_configuration()]);
+    dev.descriptor[8..12].copy_from_slice(&[0xac, 0x05, 0x28, 0x12]);
+    model::select(&mut dev).unwrap();
+    let shared = Rc::new(RefCell::new(controller));
+    let mut found = Found::default();
+    bind(&shared, dev, &mut dma, &mut found);
+    assert!(found.failures.is_empty(), "{:?}", found.failures);
+    let link = &mut found.iphone_links[0];
+    assert_eq!(link.transmit(&[0x11; 60]), Err(LinkError::NoCarrier));
+    assert!(link.sending.is_none(), "no transfer was submitted");
 }
 
 #[test]

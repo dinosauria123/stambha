@@ -304,7 +304,8 @@ pub struct Bounds {
 /// clock (MGKFN's i5-1235U log: `package(hot/power/prochot)%=0/100/0
 /// package_w=15.0` with `rcs0 clock: gpu 100 MHz (asked 300, 100-1200);
 /// perf limit reasons ...: pl1`). Set before the other processors make
-/// their request, by `--cpu-balanced` or by [`crate::cpu_balance::decide`].
+/// their request, by `--cpu-balanced` or by [`crate::cpu_balance::decide`],
+/// or while the guest runs by [`balance_while_running`].
 pub static INTEL_BALANCED: AtomicBool = AtomicBool::new(false);
 
 /// IA32_HWP_REQUEST's energy preference under [`INTEL_BALANCED`].
@@ -725,6 +726,42 @@ pub unsafe fn request_full_performance(registers: &mut impl Registers) -> Report
     let report = unsafe { request_with(Features::read(), registers) };
     TALLY.record(report);
     report
+}
+
+/// Whether a processor made an HWP request, the only one [`INTEL_BALANCED`]
+/// changes: an older one runs at the ratio IA32_PERF_CTL asks for.
+pub fn asks_by_hwp() -> bool {
+    TALLY.count(0) > 0
+}
+
+/// How often [`INTEL_BALANCED`] changed while the guest runs, so each
+/// processor that runs a PE asks again once ([`follow`]).
+static CHANGES: AtomicU32 = AtomicU32::new(0);
+
+/// Have every processor that runs a PE take the balanced request at its next
+/// [`follow`]. Nothing where they have it.
+pub fn balance_while_running() {
+    if !INTEL_BALANCED.swap(true, Ordering::Relaxed) {
+        CHANGES.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Ask again on a processor that runs a PE, where the request changed since
+/// the change it has `seen`; one atomic load where it did not. Not counted
+/// in the summary, which keeps the boot's request.
+///
+/// # Safety
+///
+/// As [`request_with`], on the calling processor, which asked before; its
+/// guest may have run since.
+pub unsafe fn follow(seen: &mut u32, registers: &mut impl Registers) {
+    let changes = CHANGES.load(Ordering::Acquire);
+    if *seen != changes {
+        *seen = changes;
+        // Its level alone: the rest of the request is the boot's.
+        // SAFETY: the caller's contract; `Features::read` describes this CPU.
+        unsafe { request_level(Features::read(), registers) };
+    }
 }
 
 /// The lowest and highest of a value over processors.

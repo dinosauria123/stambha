@@ -283,6 +283,8 @@ fn main() -> Status {
         ));
     }
     stop_firmware_watchdog();
+    // Before the heap and the firmware bundle take the room below 4 GiB.
+    storage::hold_dma_early();
     let heap_bytes =
         initial_heap_bytes().unwrap_or_else(|error| output::early_fatal(error.as_str()));
     let heap = uefi::boot::allocate_pages(
@@ -304,6 +306,7 @@ fn main() -> Status {
     // A stop the USB's log cannot keep leaves its record in the firmware.
     stop_record::arm(stop_record::Services::capture(), None);
     let log = log_file::open();
+    ui::read_the_day();
     // The record of such a stop at an earlier start reaches the log now,
     // and a start that ended with neither a stop nor a record is told.
     if let Some(log) = log.as_ref() {

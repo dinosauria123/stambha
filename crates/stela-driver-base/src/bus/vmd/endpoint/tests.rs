@@ -269,6 +269,37 @@ fn every_ancestor_window_and_unique_firmware_bus_route_is_required() {
     assert!(Hierarchy::discover(&mut host, &bar, NVME_CLASS).is_err());
 }
 
+/// elixirbuddy's Arrow Lake-HX: about 25 checks shared one message, so his
+/// log could not say which one kept his disk away. Each now names the child
+/// and what it read, such as a root port the firmware gave no buses.
+#[test]
+fn a_refused_route_names_its_check_the_bridge_and_what_it_read() {
+    let model = Model::default();
+    model.state.lock().unwrap().set(ROOT + 0x18, 4, 0);
+    let (mut host, bar) = fixture(model);
+    let refused = Hierarchy::discover(&mut host, &bar, NVME_CLASS)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            refused,
+            Error::Unroutable {
+                bus: 0,
+                device: 1,
+                function: 0,
+                values: [0, 0, _],
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    let text = alloc::format!("{refused}");
+    assert!(
+        text.starts_with("child 00:01.0: this bridge's secondary bus is not past its own"),
+        "{text}"
+    );
+}
+
 #[test]
 fn stopped_siblings_and_a_second_nvme_remain_contained() {
     // Two NVMe controllers behind one VMD, as laptops with two SSD slots

@@ -109,15 +109,94 @@ pub fn map_large(
     // SAFETY: a live directory slot of this builder's tables.
     unsafe {
         if slot.read_volatile() & PRESENT != 0 && slot.read_volatile() & HUGE == 0 {
-            return Err(refuse!("2 MiB page over an existing table"));
+            return Err(refuse!(
+                "2 MiB page at {address:#x} (physical {physical:#x}) over an existing table",
+                address,
+                physical
+            ));
         }
         slot.write_volatile((physical & ADDRESS) | rights | HUGE);
     }
     Ok(())
 }
 
+/// Whether the 2 MiB slot of `address` holds a table of 4 KiB pages
+/// already.
+fn holds_table(frames: &mut dyn Frames, root: u64, address: u64) -> Result<bool> {
+    let Some(slot) = entry(frames, root, address, 1, false)? else {
+        return Ok(false);
+    };
+    // SAFETY: a live directory slot of this builder's tables.
+    let value = unsafe { slot.read_volatile() };
+    Ok(value & PRESENT != 0 && value & HUGE == 0)
+}
+
+/// The leaf `rights` for `physical` take over a leaf `existing` mapped
+/// before: an empty one, or one of the same page, whose uncached type a
+/// write-back mapping keeps (a write-combining one, the framebuffer's,
+/// replaces it). `None` when it maps another page.
+pub(crate) fn over_leaf(existing: u64, physical: u64, rights: u64) -> Option<u64> {
+    if existing & PRESENT == 0 {
+        return Some(rights);
+    }
+    if existing & ADDRESS != physical & ADDRESS {
+        return None;
+    }
+    Some(match rights & UNCACHED {
+        0 => rights | (existing & UNCACHED),
+        _ => rights,
+    })
+}
+
+/// The 2 MiB run at `address` as 512 pages, where its slot holds a table:
+/// the firmware's runtime regions are mapped page by page, and one that
+/// covers a whole PCI window (an Acer Swift 3 SP314-54N's 1.9 GB, stambha
+/// issue #150) holds the framebuffer that is mapped after it. A page
+/// mapped already keeps its place ([`over_leaf`]); one of another page
+/// is refused.
+fn map_large_as_pages(
+    frames: &mut dyn Frames,
+    root: u64,
+    address: u64,
+    physical: u64,
+    rights: u64,
+) -> Result<()> {
+    for offset in (0..LARGE).step_by(PAGE as usize) {
+        let (va, pa) = (address + offset, physical + offset);
+        let slot = entry(frames, root, va, 0, true)?.expect("created");
+        // SAFETY: a live leaf slot of this builder's tables.
+        let existing = unsafe { slot.read_volatile() };
+        let Some(leaf) = over_leaf(existing, pa, rights) else {
+            let mapped = existing & ADDRESS;
+            return Err(refuse!(
+                "4 KiB page at {va:#x} (physical {pa:#x}) over one of physical {mapped:#x}",
+                va,
+                pa,
+                mapped
+            ));
+        };
+        // SAFETY: as above.
+        unsafe { slot.write_volatile((pa & ADDRESS) | leaf) };
+    }
+    let count = SPLIT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if count <= SPLIT_SHOWN {
+        crate::output::arguments(format_args!(
+            "PAGE TABLES the 2 MiB run at {address:#x} (physical {physical:#x}) lies where 4 KiB \
+             pages are mapped already: mapped as 512 pages, those already there kept \
+             ({count} so far)\n"
+        ));
+    }
+    Ok(())
+}
+
+/// 2 MiB runs [`map_range`] mapped as pages ([`map_large_as_pages`]), for
+/// the report of the first [`SPLIT_SHOWN`].
+static SPLIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+const SPLIT_SHOWN: u64 = 8;
+
 /// Map `[physical, physical + bytes)` at `address`, using 2 MiB pages
-/// wherever both sides are aligned.
+/// wherever both sides are aligned and no table of 4 KiB pages is there
+/// already, which takes the run's pages instead.
 pub fn map_range(
     frames: &mut dyn Frames,
     root: u64,
@@ -130,7 +209,11 @@ pub fn map_range(
     while offset < bytes {
         let (va, pa) = (address + offset, physical + offset);
         if va.is_multiple_of(LARGE) && pa.is_multiple_of(LARGE) && bytes - offset >= LARGE {
-            map_large(frames, root, va, pa, rights)?;
+            if holds_table(frames, root, va)? {
+                map_large_as_pages(frames, root, va, pa, rights)?;
+            } else {
+                map_large(frames, root, va, pa, rights)?;
+            }
             offset += LARGE;
         } else {
             map_page(frames, root, va, pa, rights)?;

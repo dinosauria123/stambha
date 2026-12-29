@@ -28,7 +28,9 @@ use stela_drivers::block::{BlockDevice, BlockError, Submission};
 use stela_runtime::pc::boot_log::{PENDING_BYTES, Pending, Unkept, Writer};
 
 mod terminal;
-pub(crate) use terminal::{Callers, Code, panic, print_stack_at};
+pub(crate) use terminal::{
+    Callers, Code, allocation_failure, image_offsets_between, panic, print_stack_at,
+};
 
 /// One engine-wide value. The mount runs on one processor and its handlers
 /// only print; every access is a `try_borrow`, so output that arrives while
@@ -1564,6 +1566,32 @@ fn fatal_here(message: &dyn core::fmt::Display) -> ! {
     // A stop with no screen of Stela's own leaves its record too.
     flush_log();
     stop_advice(Some(&message));
+    terminate(0x11)
+}
+
+/// End a boot that did all it was asked, as an install check that passed:
+/// `message` is the last line on the screen and in the log, marked as done,
+/// where [`fatal`] shows a failed step. It leaves no record for the next
+/// start to tell of a stop.
+pub fn finished(message: &str) -> ! {
+    heap_stops();
+    if let Claim::Later { first_here } = FIRST_STOP.claim(stopping_processor()) {
+        later_stop(&message, first_here)
+    }
+    arguments(format_args!("\nSTAMBHA FINISHED {message}\n"));
+    unqueue_serial();
+    crate::engine::stop_gpus_for_fatal();
+    crate::native_mmio::shootdown::before_stop_screen();
+    crate::engine::firmware_picture_at_stop();
+    console::reclaim();
+    if console::active() && !RAW_SCREEN.load(Ordering::Relaxed) {
+        crate::status::passed(message);
+        crate::status::info("Stambha is done. You can turn the PC off now.");
+    } else if FIRMWARE_CONSOLE.load(Ordering::Relaxed) {
+        firmware_console("\n");
+        firmware_console(message);
+        firmware_console("\n");
+    }
     terminate(0x11)
 }
 

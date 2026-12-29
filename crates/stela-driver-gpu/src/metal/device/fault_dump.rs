@@ -34,6 +34,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         pipelines.sort_by_key(|pipeline| matches!(pipeline, BoundPipeline::Compute(_)));
         let labels: Vec<String> = pipelines.iter().copied().map(label).collect();
         let mut lines = vec![fault_dump::opening(fault, &serials, &labels)];
+        // The work that hung, where the driver ended it by a reset: what is
+        // unfinished by now came after it.
+        lines.extend(
+            self.ended_by_reset().and_then(|(serial, progress)| {
+                fault_dump::ended_by_reset(fault, *serial, progress)
+            }),
+        );
         // Where each stopped, before the pipelines' code: the span a hang
         // was in names the few pipelines worth reading of the many dumped.
         for (serial, progress) in self.unfinished_progress() {

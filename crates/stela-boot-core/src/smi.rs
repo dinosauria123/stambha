@@ -23,6 +23,105 @@ pub fn taken(before: u64, after: u64) -> u32 {
     (after as u32).wrapping_sub(before as u32)
 }
 
+/// SMIs in one heartbeat from which they get a line ([`taken_line`]): a PC
+/// takes a few for its embedded controller, each well under a millisecond.
+pub const MANY: u32 = 16;
+
+/// Where an Intel chipset's `SMI_EN` and `SMI_STS` lie from the PM1a event
+/// block, the start of its ACPI registers (300 Series PCH datasheet Vol. 2,
+/// "Power Management I/O"; at the same place since ICH).
+pub const ENABLE_OFFSET: u16 = 0x30;
+pub const STATUS_OFFSET: u16 = 0x34;
+
+/// `SMI_EN`'s bits that let a source raise an SMI by itself.
+const SOURCES: [(u32, &str); 9] = [
+    (3, "legacy-usb"),
+    (4, "sleep"),
+    (5, "command-port"),
+    (6, "software-timer"),
+    (13, "tco"),
+    (14, "periodic"),
+    (17, "legacy-usb2"),
+    (18, "intel-usb2"),
+    (31, "xhci"),
+];
+
+/// Which sources the firmware lets raise SMIs, and those with their status
+/// set now. Read only: the firmware owns both registers.
+pub fn sources_line(enable: u32, status: u32) -> String {
+    let named = |value: u32| {
+        let names: alloc::vec::Vec<&str> = SOURCES
+            .iter()
+            .filter(|(bit, _)| value >> bit & 1 != 0)
+            .map(|&(_, name)| name)
+            .collect();
+        match names.is_empty() {
+            true => String::from("-"),
+            false => names.join("+"),
+        }
+    };
+    format!(
+        "HOST SMI sources enable={enable:#010x} ({}) status={status:#010x} ({}) global={}\n",
+        named(enable),
+        named(status),
+        enable & 1
+    )
+}
+
+/// The SMIs a heartbeat of `milliseconds` counted, where there were
+/// [`MANY`]: each holds every processor while the firmware's code runs, so
+/// macOS, its picture and its clock's timers stand still meanwhile.
+pub fn taken_line(count: u32, milliseconds: u64) -> Option<String> {
+    (count >= MANY).then(|| {
+        format!(
+            "HOST SMI taken={count} in {}.{} s: the firmware's own code held every processor \
+             that often\n",
+            milliseconds / 1000,
+            milliseconds % 1000 / 100
+        )
+    })
+}
+
+/// `SMI_EN`'s timers, which raise SMIs over and over by themselves: a
+/// firmware that polls in its own code runs one until an operating system
+/// enters ACPI mode.
+pub const TIMERS: u32 = (1 << 6) | (1 << 14);
+/// How long a boot times the SMIs of a [`TIMERS`] source: the slowest of the
+/// software timer's rates is one every 64 ms.
+pub const TIMED_MS: u64 = 80;
+
+/// How long SMIs held the processor that timed them, in TSC ticks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    pub count: u32,
+    pub total: u64,
+    pub longest: u64,
+}
+
+impl Held {
+    /// `count` SMIs lie within `ticks` between two looks at the counter.
+    pub fn add(&mut self, count: u32, ticks: u64) {
+        self.count = self.count.saturating_add(count);
+        self.total = self.total.saturating_add(ticks);
+        self.longest = self.longest.max(ticks);
+    }
+
+    /// The line of a look `milliseconds` long, where an SMI came in it.
+    pub fn line(&self, milliseconds: u64, tsc_hz: u64) -> Option<String> {
+        let mhz = tsc_hz / 1_000_000;
+        if self.count == 0 || mhz == 0 {
+            return None;
+        }
+        Some(format!(
+            "HOST SMI timed over {milliseconds} ms: {} held every processor {} us each, {} us at \
+             most\n",
+            self.count,
+            self.total / mhz / u64::from(self.count),
+            self.longest / mhz,
+        ))
+    }
+}
+
 /// The FADT's `SMI_CMD` (ACPI 6.5 table 5.9, offset 48, four bytes): the
 /// I/O port whose writes call the firmware's system management code, as
 /// its AML and ACPI's enable do. `None` where the FADT has none.
@@ -104,6 +203,42 @@ impl CommandWrites {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sources_line_names_what_may_raise_an_smi() {
+        assert_eq!(
+            sources_line(0x8000_6023, 0x4000),
+            "HOST SMI sources enable=0x80006023 (command-port+tco+periodic+xhci) \
+             status=0x00004000 (periodic) global=1\n"
+        );
+        assert_eq!(
+            sources_line(0, 0),
+            "HOST SMI sources enable=0x00000000 (-) status=0x00000000 (-) global=0\n"
+        );
+    }
+
+    #[test]
+    fn timed_smis_get_a_line_with_their_mean_and_their_longest() {
+        let mut held = Held::default();
+        assert_eq!(held.line(80, 2_808_000_000), None);
+        held.add(1, 2808 * 500);
+        held.add(1, 2808 * 700);
+        assert_eq!(
+            held.line(80, 2_808_000_000).unwrap(),
+            "HOST SMI timed over 80 ms: 2 held every processor 600 us each, 700 us at most\n"
+        );
+        assert_eq!(held.line(80, 0), None);
+    }
+
+    #[test]
+    fn only_a_heartbeat_with_many_smis_gets_a_line() {
+        assert_eq!(taken_line(MANY - 1, 10_000), None);
+        assert_eq!(
+            taken_line(100, 10_040).unwrap(),
+            "HOST SMI taken=100 in 10.0 s: the firmware's own code held every processor that \
+             often\n"
+        );
+    }
 
     #[test]
     fn the_smi_command_port_is_read_from_the_fadt() {

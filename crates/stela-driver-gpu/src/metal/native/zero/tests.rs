@@ -68,11 +68,12 @@ impl Device {
         let candidate = Candidate {
             memory_type: 0,
             block_bytes: BLOCK,
+            placed_bytes: BLOCK / 2,
             atom: 1,
         };
         let resident = self
             .blocks
-            .allocate(&mut self.bytes, needs, false, &[candidate]);
+            .allocate(&mut self.bytes, needs, false, false, &[candidate]);
         let Ok(Resident::Placed(place)) = resident else {
             panic!("not placed: {resident:?}");
         };
@@ -335,6 +336,7 @@ fn rendering(extent: [u32; 2], color: Vec<Option<Attachment>>) -> Rendering {
         depth: None,
         stencil: None,
         note: 0,
+        surface: None,
     }
 }
 

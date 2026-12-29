@@ -1,0 +1,49 @@
+--- a/src/socket/dhcpv4.rs
++++ b/src/socket/dhcpv4.rs
+@@ -59,6 +59,10 @@
+ struct DiscoverState {
+     /// When to send next request
+     retry_at: Instant,
++    /// xid of this discovery's messages, once one was sent. RFC 2131 4.1
++    /// lets a client keep it for retransmissions: an offer slower than
++    /// `discover_timeout` is then still taken.
++    transaction_id: Option<u32>,
+ }
+ 
+ #[derive(Debug)]
+@@ -200,6 +204,7 @@
+         Socket {
+             state: ClientState::Discovering(DiscoverState {
+                 retry_at: Instant::from_millis(0),
++                transaction_id: None,
+             }),
+             config_changed: true,
+             transaction_id: 1,
+@@ -620,7 +625,10 @@
+                     return Ok(());
+                 }
+ 
+-                let next_transaction_id = Self::random_transaction_id(cx);
++                let next_transaction_id = match state.transaction_id {
++                    Some(transaction_id) => transaction_id,
++                    None => Self::random_transaction_id(cx),
++                };
+                 dhcp_repr.transaction_id = next_transaction_id;
+ 
+                 // send packet
+@@ -634,6 +642,7 @@
+ 
+                 // Update state AFTER the packet has been successfully sent.
+                 state.retry_at = cx.now() + self.retry_config.discover_timeout;
++                state.transaction_id = Some(next_transaction_id);
+                 self.transaction_id = next_transaction_id;
+                 Ok(())
+             }
+@@ -736,6 +745,7 @@
+         }
+         self.state = ClientState::Discovering(DiscoverState {
+             retry_at: Instant::from_millis(0),
++            transaction_id: None,
+         });
+     }
+ 

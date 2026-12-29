@@ -81,7 +81,7 @@ mod lifecycle;
 mod lpm;
 mod memory;
 mod minimum;
-use access::Access;
+pub(in crate::usb) use access::Access;
 use minimum::Minimum;
 use stela_driver_base::stepped::block_on;
 #[cfg(test)]
@@ -319,6 +319,10 @@ const DEBOUNCE_TIMEOUT_US: u64 = 2_000_000;
 const CONNECT_SETTLE_US: u64 = 500_000;
 /// Linux `PORT_INIT_TRIES`: resets and enumerations a port gets.
 const PORT_INIT_TRIES: usize = 4;
+/// A device of a controller's start gets no further try once its tries took
+/// this long: the next, a port reset and a transfer's
+/// [`CONTROL_US`], still ends inside the start's budget.
+const PORT_START_US: u64 = 9_000_000;
 /// Linux `hub_port_init`: `msleep(10)` after SET_ADDRESS.
 const ADDRESS_RECOVERY_US: u64 = 10_000;
 

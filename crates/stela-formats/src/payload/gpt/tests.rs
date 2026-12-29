@@ -108,6 +108,7 @@ fn an_existing_esp_is_kept_and_foreign_partitions_are_refused() {
     let table = Table {
         disk_guid: Guid([7; 16]),
         slots: Default::default(),
+        names: Default::default(),
         partitions: vec![esp.clone()],
     };
     let planned = plan(DISK, Some(&table), request(), counter()).unwrap();
@@ -273,6 +274,7 @@ fn an_interrupted_rewrite_keeps_the_existing_esp_and_its_bytes() {
     let old = Table {
         disk_guid: Guid([7; 16]),
         slots: Default::default(),
+        names: Default::default(),
         partitions: vec![esp.clone()],
     };
     let mut base = Sparse::new(DISK);
@@ -473,6 +475,7 @@ fn every_partition_stays_in_its_entry_across_a_rewrite() {
         disk_guid: Guid([7; 16]),
         partitions: vec![a.clone(), b.clone()],
         slots: vec![0, 2],
+        names: Default::default(),
     };
     let mut read = read_back(DISK, &encode(DISK, &table).unwrap());
     assert_eq!(read, table);
@@ -493,8 +496,45 @@ fn every_partition_stays_in_its_entry_across_a_rewrite() {
         disk_guid: Guid([7; 16]),
         partitions: vec![a.clone()],
         slots: Vec::new(),
+        names: Default::default(),
     };
     assert_eq!(read_back(DISK, &encode(DISK, &fresh).unwrap()).slots, [0]);
+}
+
+#[test]
+fn a_name_field_is_written_back_as_it_was_read_until_the_name_changes() {
+    let field = |name: &str, after: u8| {
+        let mut field = [after; NAME_BYTES];
+        let units: Vec<u16> = name.encode_utf16().chain([0]).take(36).collect();
+        for (bytes, unit) in field.as_chunks_mut::<2>().0.iter_mut().zip(&units) {
+            bytes.copy_from_slice(&unit.to_le_bytes());
+        }
+        field
+    };
+    // Old bytes after the end, and a name of all 36 units with no NUL.
+    let old = field("Basic data", 0x5c);
+    let long = field(&"x".repeat(36), 0);
+    let [mut a, mut b] = [data_partition(1, 2048), data_partition(2, 8192)];
+    a.name = "Basic data".into();
+    b.name = "x".repeat(36);
+    let table = Table {
+        disk_guid: Guid([7; 16]),
+        names: vec![(a.unique_guid, old), (b.unique_guid, long)],
+        partitions: vec![a, b],
+        slots: Vec::new(),
+    };
+    let fields = |table: &Table| {
+        let writes = encode(DISK, table).unwrap();
+        let entries = &writes.iter().find(|w| w.lba == 2).unwrap().bytes;
+        [0, 1].map(|slot| array::<NAME_BYTES>(entries, slot * 128 + 56))
+    };
+    assert_eq!(fields(&table), [old, long]);
+    let mut read = read_back(DISK, &encode(DISK, &table).unwrap());
+    assert_eq!(read, table);
+    assert_eq!(fields(&read), [old, long]);
+    // A new name leaves nothing of the old field.
+    read.partitions[0].name = "New".into();
+    assert_eq!(fields(&read), [field("New", 0), long]);
 }
 
 #[test]
@@ -504,6 +544,7 @@ fn entries_the_table_cannot_hold_are_refused_not_moved() {
         disk_guid: Guid([7; 16]),
         partitions: vec![a.clone(); slots.len()],
         slots,
+        names: Default::default(),
     };
     assert_eq!(
         encode(DISK, &table(vec![ENTRY_COUNT])),
@@ -554,6 +595,7 @@ fn data_table(partitions: Vec<Partition>) -> Table {
         disk_guid: Guid([7; 16]),
         partitions,
         slots: Vec::new(),
+        names: Default::default(),
     }
 }
 
@@ -901,6 +943,7 @@ fn a_disk_that_reports_no_size_has_no_usable_blocks_and_never_panics() {
             disk_guid: Guid([1; 16]),
             partitions: Vec::new(),
             slots: Vec::new(),
+            names: Default::default(),
         };
         assert!(encode(disk, &table).is_err(), "{disk:?}");
     }
@@ -955,4 +998,42 @@ fn a_valid_disk_keeps_its_geometry_and_usable_range() {
     };
     assert_eq!(odd.usable(), Some((4, (1 << 20) - 3)));
     assert!(Disk::new(odd.block_bytes, odd.blocks).is_err());
+}
+
+#[test]
+fn a_rewrite_writes_each_entry_array_where_its_header_names_it() {
+    let last = DISK.blocks - 1;
+    let was = data_table(vec![data_partition(1, 2048)]);
+    // The primary's just below 1 MiB, the backup's further from its header.
+    let (primary, backup) = headers(DISK, &was, |lba, header| {
+        fdisk(DISK)(lba, header);
+        relabel(header, 48, &(last - 4096).to_le_bytes());
+        let at = if lba == 1 { 2016 } else { last - 100 };
+        relabel(header, 72, &at.to_le_bytes());
+    });
+    let moved = Arrays {
+        primary: 2016,
+        backup: last - 100,
+    };
+    assert_eq!(arrays(DISK, &primary, &backup), Ok(moved));
+    let mut table = was.clone();
+    table.add(data_partition(2, 100 * 2048));
+    let writes = encode_keeping(DISK, &table, &primary, &backup).unwrap();
+    let lbas: Vec<u64> = writes.iter().map(|write| write.lba).collect();
+    assert_eq!(lbas, [last - 100, last, 2016, 1, 0]);
+    assert_eq!(read_back(DISK, &writes), table);
+    // One block further and it holds a usable block.
+    for (lba, at) in [(1, 2017), (last, last - 4096), (last, last - 31)] {
+        let (primary, backup) = headers(DISK, &was, |header_lba, header| {
+            fdisk(DISK)(header_lba, header);
+            relabel(header, 48, &(last - 4096).to_le_bytes());
+            if header_lba == lba {
+                relabel(header, 72, &at.to_le_bytes());
+            }
+        });
+        assert_eq!(
+            arrays(DISK, &primary, &backup),
+            Err((lba, misplaced(DISK, lba, at)))
+        );
+    }
 }

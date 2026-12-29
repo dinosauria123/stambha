@@ -736,6 +736,35 @@ impl Default for HeldCalls {
     }
 }
 
+/// Which of a host disk's failed commands get a log line of their own: the
+/// first 16, each power-of-two count, and the first in every ten seconds
+/// while they go on, so a failing disk floods no log, and a long boot whose
+/// log has overwritten the first ones still says why it fails now.
+#[derive(Default)]
+pub struct FailureLines {
+    failures: u64,
+    /// When the last line was logged, in microseconds.
+    logged: u64,
+}
+
+/// How often a disk that goes on failing is named again: 10 s.
+const FAILURE_LINE_MICROS: u64 = 10_000_000;
+
+impl FailureLines {
+    /// A command failed at `now` microseconds: the failures so far, where
+    /// this one gets a line.
+    pub fn failed(&mut self, now: u64) -> Option<u64> {
+        self.failures += 1;
+        let due = self.failures <= 16
+            || self.failures.is_power_of_two()
+            || now.saturating_sub(self.logged) >= FAILURE_LINE_MICROS;
+        due.then(|| {
+            self.logged = now;
+            self.failures
+        })
+    }
+}
+
 /// A command as a held call names it: its kind, first block and blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandName {

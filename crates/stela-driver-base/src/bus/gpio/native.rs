@@ -21,6 +21,12 @@ pub enum Error {
     Intel(intel::Error),
     Amd(amd::Error),
     Unsupported,
+    /// No table is for the controller of this `_HID`, with its `_UID` where
+    /// it has one: a chipset this driver does not know.
+    UnknownController {
+        hid: String,
+        uid: Option<String>,
+    },
     MissingResource,
     Allocation,
     Busy,
@@ -119,22 +125,26 @@ impl Device {
         let profile = if let Some(profile) = intel::Profile::from_acpi(expected_hid, None) {
             profile
         } else {
-            let uid = match device
-                .handle()
-                .evaluate(Some("_UID"), &[])
-                .map_err(Error::Acpi)?
-            {
-                Some(Value::String(uid)) => uid,
-                Some(Value::Integer(uid)) => {
+            let unknown = |uid: Option<&str>| Error::UnknownController {
+                hid: String::from(expected_hid),
+                uid: uid.map(String::from),
+            };
+            let uid = match device.handle().evaluate(Some("_UID"), &[]) {
+                Ok(Some(Value::String(uid))) => uid,
+                Ok(Some(Value::Integer(uid))) => {
                     let mut text = String::new();
                     text.try_reserve_exact(20).map_err(|_| Error::Allocation)?;
                     write!(&mut text, "{uid}").map_err(|_| Error::Allocation)?;
                     text.into_bytes()
                 }
-                _ => return Err(Error::Unsupported),
+                Ok(_) => return Err(Error::Unsupported),
+                // Only a controller that shares its `_HID` with others has
+                // to have one.
+                Err(acpi::NOT_FOUND) => return Err(unknown(None)),
+                Err(error) => return Err(Error::Acpi(error)),
             };
             let uid = core::str::from_utf8(&uid).map_err(|_| Error::Unsupported)?;
-            intel::Profile::from_acpi(expected_hid, Some(uid)).ok_or(Error::Unsupported)?
+            intel::Profile::from_acpi(expected_hid, Some(uid)).ok_or_else(|| unknown(Some(uid)))?
         };
         let mut reservations = Vec::new();
         let mut windows = Vec::new();
@@ -273,6 +283,7 @@ impl Device {
                 | amd::Error::InvalidDebounce,
             ) => acpi::BAD_PARAMETER,
             Error::Unsupported
+            | Error::UnknownController { .. }
             | Error::Busy
             | Error::Retired
             | Error::Intel(intel::Error::Unsupported) => acpi::SUPPORT,

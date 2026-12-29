@@ -156,8 +156,11 @@ impl<R: Registers, T: Timer> Controller<R, T> {
                     return Err(Error::CoefficientRejected { node, index });
                 }
             }
+            // One that kept another value at its write says nothing here.
             for change in &state.coefficients {
-                if self.read_coefficient(graph.address, change.index)? != change.current {
+                if change.observed == change.current
+                    && self.read_coefficient(graph.address, change.index)? != change.current
+                {
                     return Err(Error::CoefficientRejected {
                         node: 0x20,
                         index: change.index,

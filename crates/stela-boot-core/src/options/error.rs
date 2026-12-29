@@ -145,6 +145,7 @@ pub enum Error {
     DuplicateAmxNative,
     DuplicateHle,
     DuplicateAudio,
+    DuplicateUsbAudio,
     DuplicateNoAudio,
     DuplicateNoBluetoothLend,
     HleId,
@@ -186,6 +187,7 @@ pub enum Constraint {
     NativePciIoapicExclusive,
     LidSleepDependency,
     TrackpadDependency,
+    UsbAudioDependency,
     CoreTrial,
 }
 impl Error {
@@ -215,7 +217,7 @@ impl Error {
             Self::DuplicateCodeWindow => "--code-window must occur once",
             Self::TimerDelay => "--timer-delay-us needs microseconds from 100 to 100000",
             Self::DuplicateTimerDelay => "--timer-delay-us must occur once",
-            Self::DisplaySize => "--display-size needs WIDTHxHEIGHT, such as 1920x1080",
+            Self::DisplaySize => "--display-size needs WIDTHxHEIGHT, such as 1920x1080, or native",
             Self::MissingRestoreSource => "missing restore source partition",
             Self::DuplicateRestoreSource => "duplicate restore source",
             Self::MissingRestoreManifest => "missing restore manifest path",
@@ -328,6 +330,7 @@ impl Error {
             Self::DuplicateAmxNative => "duplicate --amx-native",
             Self::DuplicateHle => "--hle and --hle-off each occur once",
             Self::DuplicateAudio => "--audio occurs once",
+            Self::DuplicateUsbAudio => "--usb-audio occurs once",
             Self::DuplicateNoAudio => "--no-audio occurs once",
             Self::DuplicateNoBluetoothLend => "--no-bluetooth-lend occurs once",
             Self::HleId => {
@@ -376,6 +379,7 @@ impl Constraint {
                 "--native-pci-own-ioapic requires the normal system platform path"
             }
             Self::LidSleepDependency => "--lid-sleep requires --lid method",
+            Self::UsbAudioDependency => "--usb-audio requires --audio or --input",
             Self::TrackpadDependency => {
                 "--trackpad needs --input: the trackpad sits on the native keyboard and pointer's hub"
             }

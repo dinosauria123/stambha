@@ -617,3 +617,30 @@ fn asking_again_replaces_the_boot_processors_minimum_without_counting_it_twice()
     tally.replace_minimum(hwp(0x30));
     assert!(tally.summary().contains(" requested_minimum=8-48 "));
 }
+
+#[test]
+fn a_running_processor_asked_again_changes_only_its_minimum_and_preference() {
+    // Full speed as the boot asked, then the balanced request over it.
+    let (full, _) = intel_request(0x0810_2430, 0x0201_8011_3008, true, false).unwrap();
+    assert_eq!(full, 0x0201_0000_3030);
+    let (balanced, bounds) = intel_request(0x0810_2430, full, true, true).unwrap();
+    assert_eq!(balanced, 0x0201_8000_3008);
+    assert_eq!(
+        bounds,
+        Bounds {
+            minimum: 0x08,
+            maximum: 0x30
+        }
+    );
+}
+
+#[test]
+fn a_processor_with_nothing_new_to_ask_touches_no_register() {
+    let mut registers = Logged::default();
+    let mut seen = CHANGES.load(Ordering::Acquire);
+    for _ in 0..3 {
+        // SAFETY: the registers are a log, not this processor's.
+        unsafe { follow(&mut seen, &mut registers) };
+    }
+    assert!(registers.accesses.is_empty());
+}

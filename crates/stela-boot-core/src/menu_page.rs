@@ -194,6 +194,38 @@ pub fn layout(width: usize, height: usize, count: usize, selected: usize) -> Lay
     }
 }
 
+/// Where the page has its tiles and text, for snow to fall behind.
+pub fn snow_free(paint: &Paint, page: &Page) -> Vec<Area> {
+    let (width, height) = paint.size();
+    let layout = layout(width, height, page.tiles.len(), page.selected);
+    let brand = format!("STAMBHA {}", page.version.to_ascii_uppercase());
+    let brand_width = paint.spaced_width(&brand, 4);
+    let brand_left = width.saturating_sub(brand_width) / 2;
+    let lines = page
+        .lines
+        .iter()
+        .map(|(text, _)| text.lines().count())
+        .sum::<usize>();
+    let foot = height.saturating_sub(match lines {
+        0 => KEYS + 8,
+        lines => NOTICE + (lines - 1) * LINE_HEIGHT + 8,
+    });
+    let mut areas = Vec::from([
+        (brand_left, BRAND_TOP, brand_width, 16),
+        (0, foot, width, height.saturating_sub(foot) + 1),
+    ]);
+    areas.extend((0..layout.shown).map(|n| {
+        let (x, y) = layout.slot(width, n);
+        // With the snow on its edge.
+        (x + (SLOT - TILE) / 2, y.saturating_sub(6), TILE, TILE + 6)
+    }));
+    areas.extend((0..layout.shown).map(|n| {
+        let (x, y) = layout.slot(width, n);
+        (x, y + TILE + 8, SLOT, BLOCK - TILE)
+    }));
+    areas
+}
+
 /// The page, drawn on `paint`.
 pub fn draw(paint: &mut Paint, page: &Page) {
     paint.backdrop();
@@ -215,6 +247,9 @@ pub fn draw(paint: &mut Paint, page: &Page) {
         )
     }));
     paint.stars(&keep_out);
+    if paint.festive() {
+        crate::festive::scene(paint);
+    }
     paint.spaced(brand_left, BRAND_TOP, &brand, spacing, paint::DIM);
     for (n, &(x, y)) in slots.iter().enumerate() {
         let index = layout.first + n;
@@ -302,6 +337,9 @@ fn draw_tile(paint: &mut Paint, x: usize, y: usize, tile: &Tile, selected: bool)
     paint.panel(left, y, TILE, TILE, RADIUS, paint::CARD);
     if selected {
         paint.outline(square, RADIUS, 2, paint::ORANGE);
+    }
+    if paint.festive() {
+        crate::festive::tile_snow(paint, square, RADIUS);
     }
     icon(
         paint,
@@ -512,6 +550,33 @@ mod tests {
                 std::fs::write(&path, crate::screen::png(width, pixels))
                     .expect("the screenshot is written");
             }
+            // The holidays: snow and a star on macOS's pillar, and flakes that
+            // leave the page as it was drawn once they are lifted off.
+            paint.set_festive(true);
+            let page = Page {
+                version: "0.6.5",
+                tiles: &tiles,
+                selected,
+                lines: &notice,
+                wifi_key: true,
+            };
+            draw(&mut paint, &page);
+            let drawn = paint.pixels().to_vec();
+            let mut snow = crate::festive::Snow::new(&paint);
+            let free = snow_free(&paint, &page);
+            snow.page_drawn(&mut paint, free);
+            for _ in 0..40 {
+                snow.fall(&mut paint);
+            }
+            assert_ne!(paint.pixels(), &drawn[..]);
+            if let Some(directory) = &directory {
+                let path = std::path::Path::new(directory)
+                    .join(format!("holidays-{width}x{height}{case}.png"));
+                std::fs::write(&path, crate::screen::png(width, paint.pixels()))
+                    .expect("the screenshot is written");
+            }
+            snow.clear(&mut paint);
+            assert_eq!(paint.pixels(), &drawn[..], "{width}x{height}{case}");
         }
     }
 }

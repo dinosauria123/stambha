@@ -22,7 +22,7 @@ use alloc::{format, string::String};
 /// What each record line starts with, after the log's time stamp.
 pub const RECORD: &str = "WIFI NATIVE RECORD ";
 /// The build whose records this one follows.
-pub const BUILD: &str = "0.6.6";
+pub const BUILD: &str = "0.6.7";
 /// The BCM WLAN driver's bundle, as the kernel names it.
 const DEXT: &str = "com.apple.DriverKit-AppleBCMWLAN";
 /// The guest console line `AppleOLYHAL::start` begins with (its entry

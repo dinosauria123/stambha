@@ -34,7 +34,17 @@
 //! i915 fills a buffer's pages at the next submission, which names every
 //! buffer, so what Linux holds lags the device's allocations: to its count
 //! go those made since a submission that completed ([`Settled`]).
-use core::sync::atomic::{AtomicPtr, Ordering};
+//!
+//! On a PC planned for low memory ([`set_low_memory`]) the share is too
+//! small for either estimate. An i5-12450H with 8 GB (UHD, a 1414 MiB
+//! share) had Linux at 1196 MiB, of which 478 MiB lay free inside the
+//! backend's own 64 MiB blocks, and was refused a 38 MiB wallpaper image,
+//! as 1196 + 38 * 1.25 + a reserve of 177 is 6 MiB past 1414; and every new
+//! texture counted as new pages even where a block it had paid for had
+//! room. There the backend says what it holds of the driver and what the
+//! allocation would really add to it, and the device counts those bytes and
+//! keeps the [`margin`] alone ([`Budget::refuses_exact`]).
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 /// Bytes of driver memory each byte the guest holds costs, as a fraction:
 /// 1.25, above the 1.07 to 1.22 measured.
@@ -82,6 +92,10 @@ pub struct Budget {
     pub base: Option<Base>,
     pub settled: Option<Settled>,
     pub mark: Option<Mark>,
+    /// The PC is planned for low memory ([`low_memory`]): the device asks
+    /// [`Self::refuses_exact`] where its backend counts its memory, and
+    /// every `guest` count here is what the backend holds of the driver.
+    pub tight: bool,
 }
 
 impl Budget {
@@ -92,6 +106,7 @@ impl Budget {
             base: None,
             settled: None,
             mark: None,
+            tight: false,
         }
     }
 
@@ -132,6 +147,60 @@ impl Budget {
         });
         refuses(state, base, self.settled, guest, request)
     }
+
+    /// [`Self::refuses`] on a PC short of memory: whether the share would
+    /// not hold `more` new bytes of driver memory, the backend holding
+    /// `held` bytes of it now. Nothing is estimated: an allocation that
+    /// takes a place in memory the backend holds adds none and is never
+    /// refused. Linux's count is taken as the last submission that
+    /// completed left it, with what the backend allocated and freed since:
+    /// Linux gets freed pages back a little later, and counting those again
+    /// would refuse what the device just made room for.
+    pub fn refuses_exact(&mut self, held: u64, more: u64) -> bool {
+        let Some(state) = (self.probe)() else {
+            return false;
+        };
+        if let Some(mark) = &mut self.mark {
+            mark.guest = mark.guest.min(held);
+        }
+        let base = *self.base.get_or_insert(Base {
+            held: state.held,
+            guest: held,
+        });
+        if more == 0 {
+            return false;
+        }
+        let since = |from: Base| {
+            from.held
+                .saturating_add(held.saturating_sub(from.guest))
+                .saturating_sub(from.guest.saturating_sub(held))
+        };
+        let taken = match self.settled {
+            Some(settled) => since(settled),
+            // No submission completed yet: whichever count is larger.
+            None => since(base).max(state.held),
+        };
+        taken
+            .saturating_add(more)
+            .saturating_add(margin(state.limit))
+            > state.limit
+    }
+}
+
+static LOW_MEMORY: AtomicBool = AtomicBool::new(false);
+
+/// Says, before the device opens, that this PC's memory was planned for low
+/// memory (`host_memory::low_memory`: 8 GB installed): its GPU backend then
+/// keeps small blocks and a small descriptor heap, and an integrated GPU's
+/// share is counted exactly. Never said on any other PC, which works as it
+/// did.
+pub fn set_low_memory(low: bool) {
+    LOW_MEMORY.store(low, Ordering::Release);
+}
+
+/// Whether [`set_low_memory`] said so.
+pub fn low_memory() -> bool {
+    LOW_MEMORY.load(Ordering::Acquire)
 }
 
 static PROBE: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
@@ -154,9 +223,48 @@ pub fn probe() -> Option<Probe> {
 /// memory, as Vulkan's device type says of it), under `probe`: only such a
 /// GPU takes its memory from the share. A discrete GPU beside an integrated
 /// one (a laptop's NVIDIA or AMD GPU beside its AMD or Intel graphics) works
-/// in its VRAM and is never budgeted by the share, nor told it.
+/// in its VRAM and is never budgeted by the share, nor told it; what it
+/// takes past its VRAM is held to what the heap can give ([`spills`]).
 pub fn budget(probe: Option<Probe>, unified: bool) -> Option<Budget> {
-    probe.filter(|_| unified).map(Budget::new)
+    probe.filter(|_| unified).map(|probe| Budget {
+        tight: low_memory(),
+        ..Budget::new(probe)
+    })
+}
+
+/// What a discrete GPU may still take of this PC's RAM: the bytes the
+/// platform's heap can give Linux's pages and keep what its own work needs.
+pub type SpillProbe = fn() -> u64;
+
+static SPILL_PROBE: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Sets what a discrete GPU's device asks before it takes more than its
+/// VRAM holds, which the platform sets before the device opens.
+pub fn set_spill_probe(probe: SpillProbe) {
+    SPILL_PROBE.store(probe as *mut (), Ordering::Release);
+}
+
+/// The platform's probe for a device whose GPU is not `unified`
+/// ([`budget`]), when one was set: an integrated GPU has its share.
+pub fn spill_probe(unified: bool) -> Option<SpillProbe> {
+    let probe = SPILL_PROBE.load(Ordering::Acquire);
+    // SAFETY: only `set_spill_probe` stores here, a function of this type.
+    (!unified && !probe.is_null())
+        .then(|| unsafe { core::mem::transmute::<*mut (), SpillProbe>(probe) })
+}
+
+/// Whether a discrete GPU's allocation of `request` bytes must be refused,
+/// its device holding `own` bytes, imported guest RAM aside, its VRAM
+/// holding `vram` and this PC's RAM having `free` left for the rest.
+///
+/// What VRAM does not hold the kernel driver moves to system memory, whose
+/// pages are the heap's. A GeForce MX550 (2 GB) drawing Setup on a 3840x2400
+/// panel held 4.5 GiB, and the heap of 4690 MiB ran out with nothing refused:
+/// the next allocation of Stela's own stopped the PC. An allocation VRAM
+/// holds is never refused here.
+pub fn spills(own: u64, request: u64, vram: u64, free: u64) -> bool {
+    let past = own.saturating_add(request).saturating_sub(vram);
+    past.min(request) > free
 }
 
 /// The share kept free of allocations: a sixteenth, at least 64 MiB, for
@@ -239,6 +347,23 @@ mod tests {
         assert_eq!((unified.probe)(), state());
         assert!(unified.base.is_none());
         assert!(budget(None, true).is_none());
+    }
+
+    /// unknown001723's MX550: 1843 MiB of VRAM to work in, 4390 MiB held
+    /// and 304 MiB of the heap free, less than the 512 it keeps, where the
+    /// next full-screen RGBA16F target was made and the heap ran out.
+    #[test]
+    fn a_discrete_gpu_takes_past_its_vram_only_what_the_heap_can_give() {
+        let target = 3840 * 2400 * 8;
+        assert!(spills(4390 * MIB, target, 1843 * MIB, 0));
+        assert!(!spills(4390 * MIB, target, 1843 * MIB, 512 * MIB));
+        // What VRAM holds asks nothing of the heap, however full it is.
+        assert!(!spills(1000 * MIB, target, 1843 * MIB, 0));
+        // Only the part past VRAM is the heap's.
+        assert!(!spills(1800 * MIB, 64 * MIB, 1843 * MIB, 21 * MIB));
+        assert!(spills(1800 * MIB, 64 * MIB, 1843 * MIB, 20 * MIB));
+        // Nothing asked takes nothing.
+        assert!(!spills(4390 * MIB, 0, 1843 * MIB, 0));
     }
 
     #[test]
@@ -391,6 +516,75 @@ mod tests {
             taken(state().unwrap(), budget.settled, 1000 * MIB),
             1275 * MIB
         );
+    }
+
+    /// butler.nn's i5-12450H (UHD, 8 GB), 1598 s into its seventh boot:
+    /// Linux held 1196 of 1414 MiB, and Setup's wallpaper (3454x2160, 12
+    /// levels, 38 MiB) was refused with 218 MiB of the share free. The
+    /// reserve and the growth refuse it together: either alone allows it.
+    #[test]
+    fn an_8_gb_pcs_wallpaper_is_refused_by_the_estimate_and_not_by_the_exact_count() {
+        fn state() -> Option<ShareState> {
+            Some(ShareState {
+                held: 1196 * MIB,
+                limit: 1414 * MIB,
+            })
+        }
+        let now = state().unwrap();
+        let (own, driver) = (537 * MIB, 1023 * MIB);
+        let wallpaper = 3454 * 2160 * 4 * 4 / 3;
+        let base = Base {
+            held: 155 * MIB,
+            guest: 0,
+        };
+        let settled = Some(Settled {
+            held: now.held,
+            guest: own,
+        });
+        assert!(refuses(now, base, settled, own, wallpaper));
+        assert!(now.held + growth(wallpaper) + margin(now.limit) <= now.limit);
+        assert!(now.held + wallpaper + reserve(now.limit) <= now.limit);
+        let mut budget = Budget::new(state);
+        budget.base = Some(base);
+        budget.settled = Some(Settled {
+            held: now.held,
+            guest: driver,
+        });
+        assert!(!budget.refuses_exact(driver, wallpaper));
+        // The share's end still refuses, 88 MiB before it.
+        assert!(!budget.refuses_exact(driver, 129 * MIB));
+        assert!(budget.refuses_exact(driver, 130 * MIB));
+        // A place in memory already held takes no page, however full.
+        assert!(!budget.refuses_exact(driver + 400 * MIB, 0));
+        assert!(budget.refuses_exact(driver + 400 * MIB, MIB));
+        // What the backend freed is room at once, though Linux's count still
+        // stands where it was; what it allocated since is not.
+        assert!(!budget.refuses_exact(driver - 100 * MIB, 229 * MIB));
+        assert!(budget.refuses_exact(driver + 100 * MIB, 30 * MIB));
+    }
+
+    /// Before any submission completed, the larger of Linux's count and
+    /// what the backend allocated since the first call decides.
+    #[test]
+    fn the_exact_count_holds_before_the_first_submission_completes() {
+        fn state() -> Option<ShareState> {
+            Some(ShareState {
+                held: 155 * MIB,
+                limit: 1414 * MIB,
+            })
+        }
+        let mut budget = Budget::new(state);
+        assert!(!budget.refuses_exact(16 * MIB, 16 * MIB));
+        assert!(!budget.refuses_exact(1016 * MIB, 16 * MIB));
+        assert!(budget.refuses_exact(1187 * MIB, 16 * MIB));
+        budget.submitted(1, 1016 * MIB);
+        assert!(!budget.refuses_exact(900 * MIB, 16 * MIB));
+        budget.completed(1, 1016 * MIB);
+        let settled = Settled {
+            held: 155 * MIB,
+            guest: 900 * MIB,
+        };
+        assert_eq!(budget.settled, Some(settled));
     }
 
     #[test]

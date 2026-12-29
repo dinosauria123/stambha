@@ -453,6 +453,7 @@ impl Controller {
         self.string_owned(slot, language, index)
     }
 
+    #[cfg(test)]
     pub(super) fn string_owned(&mut self, slot: u8, language: u16, index: u8) -> Option<String> {
         block_on(Self::string_with(
             &Access::blocking(self, None),
@@ -477,7 +478,9 @@ impl Controller {
         if bytes.len() < 2 || bytes[1] != STRING_DESCRIPTOR {
             return None;
         }
-        let units: Vec<u16> = bytes[2..usize::from(bytes[0]).min(bytes.len())]
+        // A device may state a length shorter than the header itself.
+        let units: Vec<u16> = bytes
+            .get(2..usize::from(bytes[0]).min(bytes.len()))?
             .as_chunks::<2>()
             .0
             .iter()

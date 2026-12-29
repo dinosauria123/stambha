@@ -237,6 +237,20 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // `clock::LEASE_MILLIS` while a kernel spin is old.
         let at_el0 = self.cpu.pstate.el == 0;
         let released = self.clock.leave(|| self.host.counter(), work, at_el0);
+        // But it stays reachable, as a PE serving the host does
+        // (`Machine::serve_host`): an interrupt or fast IPI another core
+        // sends it while the call runs is guest work that core's XNU
+        // times, AppleARMWatchdogTimer's check-in cross-call among them
+        // ("WDT timeout: CPU n failed to respond" once a GPU call held its
+        // PE for seconds). Such a line marks the shared count, which then
+        // holds a stall limit later until the PE returns. Its own timers
+        // mark nothing: no other core times them, and a call often outlasts
+        // a tick.
+        let reachable = self.parallel.clone().map(|hub| {
+            hub.set_accepts(self.current, self.accepted_lines());
+            let was = hub.set_serving(self.current, Some(self.lines_epoch));
+            (hub, was)
+        });
         let mut caller = caller::CallerSpace {
             controls: self.cpu.controls(self.cpu.regime()),
             requester: mmu::Requester {
@@ -249,6 +263,10 @@ impl<H: Host, D: Devices> Machine<H, D> {
         };
         let outcome = call.run(&mut caller);
         let refused = caller.refused;
+        if let Some((hub, was)) = reachable {
+            hub.end_gate_call(self.current);
+            hub.set_serving(self.current, was);
+        }
         if released {
             self.clock.resume(|| self.host.counter(), work);
         }

@@ -27,7 +27,7 @@
 use super::firmware_requests::Requests;
 use super::storage::RestoreRoot;
 use crate::output;
-use alloc::{string::String, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 use stela_boot_core::{poll_timer::PollTimer, service_watch::Split};
 use stela_drivers::{
     bus::{
@@ -38,7 +38,7 @@ use stela_drivers::{
         },
     },
     input::InputDevice,
-    probe::native::usb4,
+    probe::{Adapter, native::usb4},
     usb::{
         storage::UsbStorage,
         xhci::{self, Found},
@@ -169,6 +169,9 @@ pub struct HostUsb {
     /// New devices' class owners that no consumer takes, kept while one of
     /// their devices is attached.
     kept: Vec<Kept>,
+    /// Network adapters started since the guest network last took them
+    /// ([`Self::take_links`]), dropped in the loader's root.
+    links: Vec<Adapter>,
     /// The storage interfaces probe configured, whose disks the mount
     /// opened: their class owners outlive `open`.
     _storage: Vec<UsbStorage>,
@@ -212,6 +215,7 @@ impl HostUsb {
             firmware,
             root,
             kept: Vec::new(),
+            links: Vec::new(),
             _storage: storage,
             timer: PollTimer::new(tsc_hz / POLL_HZ, super::host::rdtsc()),
             split: Split::new(PIECE_NAMES),
@@ -224,6 +228,17 @@ impl HostUsb {
     /// them. What the poll took beyond these is its reports of changes.
     pub(super) fn split(&self) -> &Split<PIECES> {
         &self.split
+    }
+
+    /// The loader's root, where the devices' owners are dropped.
+    pub fn root(&self) -> u64 {
+        self.root
+    }
+
+    /// The network adapters that started since the last call, a phone's USB
+    /// tethering turned on while macOS runs above all.
+    pub fn take_links(&mut self) -> Vec<Adapter> {
+        core::mem::take(&mut self.links)
     }
 
     /// Whether a host driver found firmware the USB lacks.
@@ -308,6 +323,17 @@ impl HostUsb {
                 output::arguments(format_args!(
                     "USB DISK RETURNED {location}: started again, {units} of its units go on\n"
                 ));
+            }
+            for link in added.links.drain(..) {
+                output::arguments(format_args!(
+                    "USB NETWORK {}{} started after the PC's start\n",
+                    link.location,
+                    match &link.tethering {
+                        Some(name) => format!(" (USB tethering: {name})"),
+                        None => String::new(),
+                    }
+                ));
+                self.links.push(Adapter::Usb(link));
             }
             inputs.extend(
                 added

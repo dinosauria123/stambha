@@ -74,6 +74,9 @@ const TAG: u8 = 2;
 pub const REQUEST_MAGIC: u32 = u32::from_le_bytes(*b"hcPB");
 pub const REPLY_MAGIC: u32 = u32::from_le_bytes(*b"hrPB");
 pub const HEADER_BYTES: usize = 32;
+/// The most a command holds: its policies and manifests take kilobytes, and
+/// the length is the guest's own word.
+const COMMAND_BYTES_MOST: usize = 16 << 20;
 pub const CURRENT_OS_TYPE: u32 = 0x3e;
 /// The OS type reply: the header and the type in byte 32, a u32's width.
 const OS_TYPE_REPLY_BYTES: usize = HEADER_BYTES + 4;
@@ -185,6 +188,11 @@ impl BootPolicy {
         if length < HEADER_BYTES {
             return Err(transport(refuse!(
                 "SEP BootPolicy command is shorter than its 32-byte header"
+            )));
+        }
+        if length > COMMAND_BYTES_MOST {
+            return Err(transport(refuse!(
+                "SEP BootPolicy command is larger than any the kernel sends"
             )));
         }
         let mut header = [0; HEADER_BYTES];

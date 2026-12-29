@@ -1579,7 +1579,7 @@ fn run_machine<H: Host>(
         service.power().disks().report_callbacks(handoff.tsc_hz);
     }
     let started = output::now();
-    service.stop();
+    service.stop("restart or power-off");
     let times = StopTimes {
         service: output::millis_since(started),
         ..StopTimes::default()

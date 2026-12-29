@@ -27,6 +27,17 @@ pub const WITHDRAW_MS: u64 = 400;
 /// 5.6 s after it was first reported in test 4, and test 5's 10 s stop
 /// came first in both of its boots, before i915 reset anything.
 pub const STOP_MS: u64 = 30_000;
+/// How long a posted call that no task took waits on before it is withdrawn,
+/// where its PE stays reachable meanwhile (a guest's GPU call, or host work
+/// the PE serves) and the guest call cannot be made again: past the boot
+/// processor's longest observed holds by one firmware method (EC queries
+/// that run AML's Sleep(1000), 1.0 to 2.0 s on a TECNO K15S, stambha issue
+/// #147, and an i7-9700's UHD 630). A shorter wait answered `ETIMEDOUT`,
+/// which Mesa took for a lost device (`DRM_IOCTL_SYNCOBJ_QUERY`, a
+/// `TIMESTAMP` read), and a buffer's close refused stopped the boot. The
+/// reachable PE holds macOS's clock past the stall limit for an interrupt
+/// or IPI that waits for it, so macOS waits instead of panicking.
+pub const HELD_CALL_MS: u64 = 2_500;
 /// The longest i915 with GuC submission takes to reset a hung Gen12 render
 /// context: two of its heartbeats (`DRM_I915_HEARTBEAT_INTERVAL`, 2.5 s),
 /// one that finds the engine stuck and one that raises its priority, then
@@ -139,6 +150,11 @@ impl Claim {
     pub fn withdrawn(&self) -> bool {
         self.0.load(Ordering::Acquire) == WITHDRAWN
     }
+
+    /// Whether a task took the call to perform it.
+    pub fn taken(&self) -> bool {
+        self.0.load(Ordering::Acquire) == TAKEN
+    }
 }
 
 #[cfg(test)]
@@ -148,7 +164,9 @@ mod tests {
     #[test]
     fn a_call_taken_first_cannot_be_withdrawn() {
         let claim = Claim::new();
+        assert!(!claim.taken());
         assert!(claim.take());
+        assert!(claim.taken());
         assert!(!claim.withdraw());
         assert!(!claim.withdrawn());
         assert!(claim.take(), "taking again changes nothing");
@@ -160,12 +178,19 @@ mod tests {
         assert!(claim.withdraw());
         assert!(claim.withdrawn());
         assert!(!claim.take());
+        assert!(!claim.taken());
         assert!(claim.withdraw(), "withdrawing again changes nothing");
     }
 
     #[test]
     fn the_bounds_stay_inside_xnus_half_second_and_stop_after_it() {
         const _: () = assert!(WITHDRAW_MS < 500 && STOP_MS > 500);
+    }
+
+    #[test]
+    fn a_reachable_call_outwaits_a_second_held_by_firmware_and_ends_before_the_stop() {
+        const _: () = assert!(HELD_CALL_MS > 2 * WITHDRAW_MS && HELD_CALL_MS >= 2_000);
+        const _: () = assert!(HELD_CALL_MS + WAIT_MS < STOP_MS);
     }
 
     #[test]

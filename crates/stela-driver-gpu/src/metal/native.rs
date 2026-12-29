@@ -33,13 +33,13 @@ mod zero;
 use super::{
     binding::{HEAP_SET, HeapLayout, NULL_DESCRIPTOR, PushConstants},
     command_buffer::Segment,
-    error::{Error, Result, ensure},
+    error::{Error, Result, ensure, require},
     fault_dump::{self, ShaderImage},
     vulkan::{
         DriverId, SampleCounts,
         backend::{
-            Backend, BufferAllocation, Descriptor, HeapUse, IdleStep, MemoryBlocks, Object,
-            Outside, PreparedImport, Requirements, unmet,
+            Backend, BufferAllocation, Descriptor, Emulations, HeapUse, IdleStep, MemoryBlocks,
+            Object, Outside, PreparedImport, Requirements, unmet,
         },
         command::{BufferImageCopy, Command, Subresource},
         object::{
@@ -49,7 +49,7 @@ use super::{
             PipelineCache, PipelineSource, QueryPool, QueryPoolInfo, Sampler, SamplerInfo,
             Semaphore, ShaderCode, SparseImageRequirements,
         },
-        physical::{PciBusInfo, PhysicalDevice},
+        physical::{Identity, PciBusInfo, PhysicalDevice},
     },
 };
 use alloc::{
@@ -70,7 +70,7 @@ use core::{
     mem::ManuallyDrop,
     num::NonZeroU64,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use physical::{Extensions, FeatureChain};
 use stela_contracts::gate::MemoryRange;
@@ -105,6 +105,9 @@ pub struct Loader {
     /// Waits a moment, as the platform's waits do: a call outside the
     /// service's turn may wait for the boot processor.
     pub relax: fn(),
+    /// The driver presents a software device with no PCI function: the
+    /// backend matches it by driver id rather than by the GPU's PCI address.
+    pub software: bool,
 }
 
 /// A Vulkan driver linked into the image: its loader entry point and the
@@ -134,6 +137,8 @@ pub struct Driver {
     pub system_memory: Option<unsafe extern "C" fn()>,
     /// [`Loader::check_first_submission`].
     pub check_first_submission: bool,
+    /// [`Loader::software`].
+    pub software: bool,
 }
 
 impl Driver {
@@ -148,6 +153,7 @@ impl Driver {
             system_memory: self.system_memory,
             check_first_submission: self.check_first_submission,
             relax,
+            software: self.software,
         }
     }
 }
@@ -495,6 +501,14 @@ const IDLE_WAIT_NS: u64 = 1_000_000_000;
 /// a step counts as waited when it does.
 const IDLE_STEP_NS: u64 = 200_000_000;
 
+/// An image whose memory is at least this many bytes is allocated in the
+/// call's turn, not left to a job. A job holds the compile lock while a
+/// large image's memory is made, and a pipeline waiting behind it stalled
+/// for 25 s when WindowServer made a 3840x2159 `Managed` texture (boot 170).
+/// The turn holds another call for the few milliseconds the allocation
+/// takes instead.
+const DEFER_IMAGE_MEMORY_LIMIT: u64 = 32 << 20;
+
 /// What the idle steps proved before the backend is dropped.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum IdleProof {
@@ -565,12 +579,34 @@ impl InFlight {
     }
 }
 
-/// The bindless descriptor heap: set 0 of every pipeline.
-#[derive(Clone, Copy, Debug)]
+/// The bindless descriptor heap: set 0 of every pipeline. `pool` and `set`
+/// are the current generation; `slots` is the host copy of its descriptors
+/// for a device that cannot update it while work reads it (`write_descriptor`).
+#[derive(Debug)]
 struct Heap {
     layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
+    /// Each heap array's descriptor count, in [`HeapArray`] order.
+    counts: [u32; 5],
+    /// Each array's slot contents as last written; empty on a heap that
+    /// updates after bind, which never copies a generation.
+    slots: [Vec<Option<Descriptor>>; 5],
+    /// A submission in `in_flight` was recorded with this generation: a
+    /// plain heap may then only write a fresh one. A generation made by
+    /// `replace_heap` has had no submission recorded yet and takes further
+    /// writes in place until one is (`submit` sets this).
+    bound: bool,
+}
+
+/// A heap generation replaced by `replace_heap` while submissions that
+/// bound it were still pending: its pool (and with it its set) is destroyed
+/// once all of them completed. `remaining` counts them from the front of
+/// `in_flight`, reduced as submissions finish (`free_completed`).
+#[derive(Debug)]
+struct RetiredHeap {
+    pool: vk::DescriptorPool,
+    remaining: usize,
 }
 
 /// Device-level functions of the optional extensions.
@@ -604,6 +640,27 @@ struct Executables {
     /// The driver answers internal representations of a pipeline made
     /// without `CAPTURE_INTERNAL_REPRESENTATIONS` ([`reads_representations`]).
     representations: bool,
+}
+
+/// On a small shared ANV heap, a 64 MiB block per pool reserves a large
+/// part of Linux's page allowance. During Setup on an 8 GiB PC, four
+/// such blocks held only 91 MiB of placements. Use the pinned system
+/// block size there, including when planning a deferred allocation.
+/// A device with separate heaps or dedicated VRAM keeps its policy.
+fn small_anv_heap(snapshot: &PhysicalDevice) -> bool {
+    snapshot.identity.driver_id == DriverId::IntelOpenSourceMesa
+        && snapshot.identity.device_type == super::vulkan::PhysicalDeviceType::IntegratedGpu
+        && matches!(snapshot.memory.heaps.as_slice(), [heap] if heap.size < 2 << 30)
+}
+
+/// Whether the device's pools are small ones: on a PC planned for low
+/// memory (`low`, [`crate::share::low_memory`]), and nowhere else, beside a
+/// [`small_anv_heap`], or RADV on an integrated GPU, whose buffers are pages
+/// of the same share.
+fn small_pools(snapshot: &PhysicalDevice, low: bool) -> bool {
+    let radv = snapshot.identity.driver_id == DriverId::MesaRadv
+        && snapshot.identity.device_type == super::vulkan::PhysicalDeviceType::IntegratedGpu;
+    low && (radv || small_anv_heap(snapshot))
 }
 
 /// Whether the fault dump may ask `driver` for a pipeline's internal
@@ -674,7 +731,7 @@ impl Executables {
                     statistics,
                     ..ShaderImage::default()
                 };
-                for (name, bytes) in self.representations(&info) {
+                for (name, bytes) in self.representations(&info).unwrap_or_default() {
                     match name.as_str() {
                         "NAK program header" => image.header = fault_dump::words(&bytes),
                         "NAK geometry program header" => {
@@ -689,12 +746,50 @@ impl Executables {
             .collect()
     }
 
+    /// Whether the driver reports a compute stage of `pipeline` with no
+    /// code: dispatching it loses the device (`GPU FAULT ... code=0`).
+    /// A failed metadata query is not an empty shader: only a successful
+    /// query reporting no (or empty) code counts.
+    fn compute_code_empty(&self, pipeline: vk::Pipeline) -> bool {
+        if !self.representations {
+            return false;
+        }
+        let info = vk::PipelineInfoKHR::default().pipeline(pipeline);
+        // SAFETY: the pipeline is alive: the device holds the object that
+        // made it. The driver reads only its CPU copy of each shader.
+        let Ok(executables) = (unsafe { self.fns.get_pipeline_executable_properties(&info) })
+        else {
+            return false;
+        };
+        executables.iter().enumerate().any(|(index, executable)| {
+            if !described(executable.name_as_c_str())
+                .to_ascii_lowercase()
+                .contains("compute")
+            {
+                return false;
+            }
+            let info = vk::PipelineExecutableInfoKHR::default()
+                .pipeline(pipeline)
+                .executable_index(index as u32);
+            match self.representations(&info) {
+                Some(list) => !list
+                    .iter()
+                    .any(|(name, bytes)| name == "NAK binary" && !bytes.is_empty()),
+                None => false,
+            }
+        })
+    }
+
     /// The executable's internal representations, by name, with their
     /// bytes: the driver says each one's size, then fills buffers of them.
-    /// None from a driver that cannot be asked ([`reads_representations`]).
-    fn representations(&self, info: &vk::PipelineExecutableInfoKHR<'_>) -> Vec<(String, Vec<u8>)> {
+    /// `None` when the query fails (or asks a driver that cannot be asked,
+    /// [`reads_representations`]): unavailable, never a confirmed empty.
+    fn representations(
+        &self,
+        info: &vk::PipelineExecutableInfoKHR<'_>,
+    ) -> Option<Vec<(String, Vec<u8>)>> {
         if !self.representations {
-            return Vec::new();
+            return None;
         }
         // SAFETY: the executable is one the pipeline listed; with no data
         // pointers the driver writes each representation's size alone.
@@ -702,7 +797,7 @@ impl Executables {
             self.fns
                 .get_pipeline_executable_internal_representations(info)
         }) else {
-            return Vec::new();
+            return None;
         };
         let mut buffers: Vec<Vec<u8>> = sized
             .iter()
@@ -731,17 +826,19 @@ impl Executables {
             )
         };
         if result != vk::Result::SUCCESS {
-            return Vec::new();
+            return None;
         }
-        filled
-            .iter()
-            .zip(buffers)
-            .take(count as usize)
-            .map(|(representation, mut bytes)| {
-                bytes.truncate(representation.data_size);
-                (described(representation.name_as_c_str()), bytes)
-            })
-            .collect()
+        Some(
+            filled
+                .iter()
+                .zip(buffers)
+                .take(count as usize)
+                .map(|(representation, mut bytes)| {
+                    bytes.truncate(representation.data_size);
+                    (described(representation.name_as_c_str()), bytes)
+                })
+                .collect(),
+        )
     }
 }
 
@@ -757,6 +854,9 @@ pub struct NativeBackend {
     queue: vk::Queue,
     snapshot: PhysicalDevice,
     heap: Heap,
+    /// Heap generations replaced while submissions still read them, oldest
+    /// first; `free_completed` destroys each once its readers finished.
+    retired_heaps: VecDeque<RetiredHeap>,
     /// The sampler behind the samplers' null descriptor, which Vulkan's
     /// `nullDescriptor` does not cover.
     null_sampler: vk::Sampler,
@@ -771,6 +871,9 @@ pub struct NativeBackend {
     mappings: BTreeMap<u64, Mapping>,
     /// What each [`Memory`] value names, and the blocks resources share.
     memories: memory::Memories,
+    /// Resources share small blocks, and only small ones do
+    /// ([`small_pools`]).
+    small_pools: bool,
     exporter: ManuallyDrop<Arc<dyn MemoryExporter>>,
     /// The driver work calls do outside the service's turn: imports'
     /// exports and allocations, and frees of evicted kept imports.
@@ -895,9 +998,12 @@ impl NativeBackend {
         pci: PciBusInfo,
         exporter: Box<dyn MemoryExporter>,
         kernels: impl FnOnce(vk::PhysicalDevice) -> Result<InternalKernels>,
+        emulations: Emulations,
     ) -> Result<Self> {
+        (loader.log)("native backend: creating the Vulkan instance");
         // SAFETY: the caller's guarantee.
         let (entry, instance, messenger) = unsafe { Self::instance(&loader) }?;
+        (loader.log)("native backend: Vulkan instance created, selecting the device");
         // SAFETY: the instance was just created and nothing else uses it.
         let destroy_instance = |instance: &ash::Instance| unsafe {
             if let Some(messenger) = &messenger {
@@ -905,17 +1011,18 @@ impl NativeBackend {
             }
             instance.destroy_instance(None);
         };
-        let selected = Self::select(&instance, pci, loader.log);
+        let selected = Self::select(&instance, pci, loader.log, loader.software);
+        (loader.log)("native backend: device selected");
         let Some((physical, extensions, snapshot, family)) = selected else {
             destroy_instance(&instance);
             return Err(Error::Unsupported("Vulkan device of the GPU"));
         };
-        if let Some(missing) = unmet(&snapshot).first() {
+        if let Some(missing) = unmet(&snapshot, emulations).first() {
             destroy_instance(&instance);
             return Err(Error::Unsupported(missing));
         }
 
-        let mut features = FeatureChain::new(&extensions, false);
+        let mut features = FeatureChain::new(&extensions, false, snapshot.identity.api_version);
         // SAFETY: `physical` came from this instance; the chain links only
         // structures of supported extensions.
         unsafe { instance.get_physical_device_features2(physical, &mut features.core) };
@@ -930,6 +1037,7 @@ impl NativeBackend {
             .enabled_extension_names(&names);
         info.p_next = core::ptr::addr_of!(features.core).cast();
         // SAFETY: every name and chained structure outlives the call.
+        (loader.log)("native backend: creating the Vulkan device");
         let device = match unsafe { instance.create_device(physical, &info, None) } {
             Ok(device) => device,
             Err(error) => {
@@ -970,7 +1078,9 @@ impl NativeBackend {
                 representations: reads_representations(snapshot.identity.driver_id),
             }),
         };
+        (loader.log)("native backend: Vulkan device created, compiling the internal kernels");
         let kernels = kernels(physical);
+        (loader.log)("native backend: internal kernels compiled, getting the queue");
         if let Some(note) = small_bar(&snapshot.memory) {
             (loader.log)(&note);
         }
@@ -994,17 +1104,18 @@ impl NativeBackend {
             }
         }
         let memories = memory::Memories::new(snapshot.limits.buffer_image_granularity);
+        let small_pools = small_pools(&snapshot, crate::share::low_memory());
         let zeroing = zero::Zeroing::new(snapshot.limits.max_buffer_size, loader.log);
         let exporter: Arc<dyn MemoryExporter> = Arc::from(exporter);
         // SAFETY: `physical` came from this instance.
         let exportable = fns.external_semaphore_fd.is_some()
             && unsafe { exportable_timelines(&instance, physical) };
-        let outside = Arc::new(NativeOutside::new(
-            device.clone(),
-            exporter.clone(),
-            exportable,
-            loader.relax,
-        ));
+        let outside =
+            NativeOutside::new(device.clone(), exporter.clone(), exportable, loader.relax);
+        outside
+            .buffer_device_address
+            .store(snapshot.features.buffer_device_address, Ordering::Release);
+        let outside = Arc::new(outside);
         let mut backend = Self {
             _entry: ManuallyDrop::new(entry),
             instance,
@@ -1018,7 +1129,11 @@ impl NativeBackend {
                 layout: vk::DescriptorSetLayout::null(),
                 pool: vk::DescriptorPool::null(),
                 set: vk::DescriptorSet::null(),
+                counts: [0; 5],
+                slots: core::array::from_fn(|_| Vec::new()),
+                bound: false,
             },
+            retired_heaps: VecDeque::new(),
             null_sampler: vk::Sampler::null(),
             layout: vk::PipelineLayout::null(),
             command_pool: vk::CommandPool::null(),
@@ -1026,6 +1141,7 @@ impl NativeBackend {
             unsignaled: Vec::new(),
             mappings: BTreeMap::new(),
             memories,
+            small_pools,
             outside,
             exporter: ManuallyDrop::new(exporter),
             imports: BTreeMap::new(),
@@ -1060,6 +1176,13 @@ impl NativeBackend {
             idle: IdleProof::Unknown,
             idle_waited: 0,
         };
+        if small_pools {
+            let block = blocks::block_bytes(backend.snapshot.memory.heaps[0].size, false);
+            (loader.log)(&format!(
+                "shared heap of a PC short of memory: {} KiB blocks, trim spares on shortage",
+                block >> 10
+            ));
+        }
         // Dropping a partly built backend destroys what was created.
         let kernels = kernels?;
         backend.create_layout(family)?;
@@ -1147,13 +1270,15 @@ impl NativeBackend {
     pub unsafe fn survey(
         loader: Loader,
         pci: PciBusInfo,
+        emulations: Emulations,
     ) -> Result<Option<(PhysicalDevice, Vec<&'static str>)>> {
         // SAFETY: the caller's guarantee.
         let (_entry, instance, messenger) = unsafe { Self::instance(&loader) }?;
-        let surveyed = Self::select(&instance, pci, loader.log).map(|(_, _, snapshot, _)| {
-            let missing = unmet(&snapshot);
-            (snapshot, missing)
-        });
+        let surveyed =
+            Self::select(&instance, pci, loader.log, loader.software).map(|(_, _, snapshot, _)| {
+                let missing = unmet(&snapshot, emulations);
+                (snapshot, missing)
+            });
         // SAFETY: nothing else uses the instance.
         unsafe {
             if let Some(messenger) = &messenger {
@@ -1167,10 +1292,24 @@ impl NativeBackend {
     /// The device at `pci` with a universal queue family, its supported
     /// extensions, its snapshot and the family. When none is, why each
     /// device the driver offers is not goes to `log`.
+    /// Whether a Vulkan physical device is the one this driver should open:
+    /// hardware drivers match the GPU's PCI function, while a software
+    /// driver has no PCI function and matches by its driver id.
+    fn serves(identity: &Identity, pci: PciBusInfo, software: bool) -> bool {
+        match (identity.driver_id == DriverId::MesaLlvmPipe, software) {
+            // A software device is opened only by the software stack, and a
+            // hardware device only by a hardware stack.
+            (true, true) => true,
+            (true, false) | (false, true) => false,
+            (false, false) => identity.pci_bus == Some(pci),
+        }
+    }
+
     fn select(
         instance: &ash::Instance,
         pci: PciBusInfo,
         log: fn(&str),
+        software: bool,
     ) -> Option<(vk::PhysicalDevice, Extensions, PhysicalDevice, u32)> {
         // SAFETY: the instance is valid.
         let devices = match unsafe { instance.enumerate_physical_devices() } {
@@ -1202,7 +1341,10 @@ impl NativeBackend {
                 ));
                 return None;
             };
-            if snapshot.identity.pci_bus != Some(pci) {
+            // A software driver has no PCI function to match: it is selected
+            // by its driver id when the stack declares one, and a hardware
+            // driver never takes the place of the GPU's own.
+            if !Self::serves(&snapshot.identity, pci, software) {
                 rejected.push(format!(
                     "Vulkan device {index}: at {:?}, not the GPU's {pci:?}",
                     snapshot.identity.pci_bus
@@ -1261,20 +1403,68 @@ impl NativeBackend {
         selected
     }
 
+    /// Whether the device enables every update-after-bind feature the heap
+    /// set's flags need: the heap may then be rewritten while submissions
+    /// that read it are pending.
+    fn heap_updates_after_bind(&self) -> bool {
+        let features = &self.snapshot.features;
+        features.descriptor_binding_sampled_image_update_after_bind
+            && features.descriptor_binding_storage_image_update_after_bind
+            && features.descriptor_binding_uniform_texel_buffer_update_after_bind
+            && features.descriptor_binding_storage_texel_buffer_update_after_bind
+            && features.descriptor_binding_update_unused_while_pending
+    }
+
+    /// `info` with its DRM format modifier list dropped when the device
+    /// has no `VK_EXT_image_drm_format_modifier` to receive it: plain
+    /// linear tiling creation instead of an invalid modifier chain. An
+    /// explicit row pitch cannot survive that: the driver chooses a plain
+    /// linear image's pitch, so one asked to lie at a buffer's rows is
+    /// refused, and the device layer keeps an aligned copy of them instead
+    /// (`plane_image`).
+    fn plain_linear(&self, info: &ImageInfo) -> Result<ImageInfo> {
+        let mut info = info.clone();
+        if !self.snapshot.features.image_drm_format_modifier {
+            require(
+                info.linear.is_none(),
+                "a linear image at an explicit row pitch on a device without DRM format modifiers",
+            )?;
+            if info.tiling == super::vulkan::ImageTiling::DrmFormatModifier {
+                info.tiling = super::vulkan::ImageTiling::Linear;
+            }
+        }
+        Ok(info)
+    }
+
     /// The heap's set layout, pool and set with its null descriptors, the
     /// pipeline layout and the command pool.
     fn create_layout(&mut self, family: u32) -> Result<()> {
         let counts = HeapLayout::of(&self.snapshot).counts;
         let bindings = objects::heap_bindings(&counts);
-        let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND
-            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING; 5];
+        // The flags need the matching device features: a driver that reports
+        // none (hasvk on Haswell) takes a plain layout and pool, while the
+        // set updates only where nothing submitted still reads it.
+        let features = &self.snapshot.features;
+        let update_after_bind = self.heap_updates_after_bind();
+        let partially_bound = features.descriptor_binding_partially_bound;
+        let mut binding = vk::DescriptorBindingFlags::empty();
+        if partially_bound {
+            binding |= vk::DescriptorBindingFlags::PARTIALLY_BOUND;
+        }
+        if update_after_bind {
+            binding |= vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+                | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
+        }
+        let flags = [binding; 5];
         let mut binding_flags =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
-        let info = vk::DescriptorSetLayoutCreateInfo::default()
-            .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
-            .bindings(&bindings)
-            .push_next(&mut binding_flags);
+        let mut info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        if !binding.is_empty() {
+            info = info.push_next(&mut binding_flags);
+        }
+        if update_after_bind {
+            info = info.flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL);
+        }
         // SAFETY: the device is valid; the create info outlives the call.
         self.heap.layout =
             unsafe { self.device.create_descriptor_set_layout(&info, None) }.map_err(failure)?;
@@ -1285,10 +1475,12 @@ impl NativeBackend {
                 descriptor_count: binding.descriptor_count,
             })
             .collect();
-        let info = vk::DescriptorPoolCreateInfo::default()
-            .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+        let mut info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(1)
             .pool_sizes(&sizes);
+        if update_after_bind {
+            info = info.flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND);
+        }
         // SAFETY: as above.
         self.heap.pool =
             unsafe { self.device.create_descriptor_pool(&info, None) }.map_err(failure)?;
@@ -1298,6 +1490,18 @@ impl NativeBackend {
             .set_layouts(&layouts);
         // SAFETY: the pool has room for its one set.
         self.heap.set = unsafe { self.device.allocate_descriptor_sets(&info) }.map_err(failure)?[0];
+        self.heap.counts = counts;
+        if !update_after_bind {
+            // A heap the device cannot update while submissions read it
+            // keeps a host copy of its slots: `write_descriptor` writes a
+            // fresh generation from it when work is in flight, and the
+            // null fill below fills it through the same path.
+            self.heap.slots = core::array::from_fn(|array| {
+                let mut slots = Vec::new();
+                slots.resize(counts[array] as usize, None);
+                slots
+            });
+        }
         let ranges = [vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::ALL,
             offset: 0,
@@ -1326,7 +1530,17 @@ impl NativeBackend {
             Descriptor::StorageTexelBuffer(BufferView(0)),
         ];
         for descriptor in nulls {
-            self.write_descriptor(NULL_DESCRIPTOR, descriptor);
+            // Without PARTIALLY_BOUND every descriptor of a statically used
+            // binding must be valid, so no slot may keep the zero handle a
+            // fresh set starts with: fill each array with its null.
+            if partially_bound {
+                self.write_descriptor(NULL_DESCRIPTOR, descriptor)?;
+            } else {
+                let count = counts[descriptor.array().raw() as usize];
+                for element in 0..count {
+                    self.write_descriptor(element, descriptor)?;
+                }
+            }
         }
         debug_assert_eq!(HEAP_SET, 0);
         Ok(())
@@ -1337,6 +1551,13 @@ impl NativeBackend {
     /// zeroed: a heap's resources are not, but none may read what another
     /// client left in the memory before.
     fn allocate(&mut self, size: u64, request: MemoryRequest, types: u32) -> Result<Memory> {
+        // The DEVICE_ADDRESS allocation flag is invalid without the feature,
+        // and nothing reads the address then: keep it only where the device
+        // enabled buffer device addresses, as `allocate_resource` does.
+        let request = MemoryRequest {
+            device_address: request.device_address && self.snapshot.features.buffer_device_address,
+            ..request
+        };
         let candidates = objects::memory_candidates(&self.snapshot.memory, types, request);
         ensure(!candidates.is_empty(), "no memory type suits the resource")?;
         let mut source = memory::Allocator {
@@ -1345,6 +1566,7 @@ impl NativeBackend {
             mappings: &mut self.mappings,
             zeroing: &mut self.zeroing,
             mapped: request.mapped,
+            device_address: request.device_address,
             dedicated: None,
         };
         let mut last = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
@@ -1354,6 +1576,8 @@ impl NativeBackend {
                     let memory = self.memories.insert(memory::Allocation::Whole {
                         memory: device_memory,
                         resource: false,
+                        addressable: source.device_address,
+                        bytes: size,
                     });
                     if let Err(error) = self.zero_range(device_memory, 0, size) {
                         self.free_memory(memory);
@@ -1390,12 +1614,25 @@ impl NativeBackend {
             tiling: resource.tiling,
             own: resource.own,
         };
+        // A large image's memory is made in the turn, not as a job that
+        // holds the compile lock (`DEFER_IMAGE_MEMORY_LIMIT`). The limit
+        // applies to what the job allocates: an image's own memory, or the
+        // block this branch would add (a small image on an empty pool can
+        // need a 64 MiB block).
         let gone = self.deferral.gone();
-        let job = match self
-            .memories
-            .blocks
-            .growth(needs, request.mapped, &candidates)
-        {
+        let growth =
+            self.memories
+                .blocks
+                .growth(needs, request.mapped, request.device_address, &candidates);
+        let bytes = match &growth {
+            blocks::Growth::None => return false,
+            blocks::Growth::Own(_) => needs.size,
+            blocks::Growth::Block(candidate) => candidate.block_bytes,
+        };
+        if bytes >= DEFER_IMAGE_MEMORY_LIMIT {
+            return false;
+        }
+        let job = match growth {
             blocks::Growth::None => return false,
             // The call, deferred already, runs again: nothing it makes stays.
             _ if self.deferral.deferred() => return true,
@@ -1410,12 +1647,14 @@ impl NativeBackend {
                     .map(|candidate| candidate.memory_type)
                     .collect(),
                 request.mapped,
+                request.device_address,
             ),
             blocks::Growth::Block(candidate) => {
-                if self
-                    .premade
-                    .failed(&premade::block_key(candidate.memory_type, request.mapped))
-                {
+                if self.premade.failed(&premade::block_key(
+                    candidate.memory_type,
+                    request.mapped,
+                    request.device_address,
+                )) {
                     return false;
                 }
                 premade::block_job(
@@ -1424,6 +1663,7 @@ impl NativeBackend {
                     candidate.memory_type,
                     candidate.block_bytes,
                     request.mapped,
+                    request.device_address,
                 )
             }
         };
@@ -1452,6 +1692,10 @@ impl NativeBackend {
         let memory = self.memories.insert(memory::Allocation::Whole {
             memory: made.memory,
             resource: true,
+            // The premade job does not say whether it took the flag: the
+            // probe is skipped rather than made invalid.
+            addressable: false,
+            bytes: made.size,
         });
         let adopted = (self.ticks)();
         let result = self.adopt_image(image, info);
@@ -1499,9 +1743,13 @@ impl NativeBackend {
                 memory::allocation_bytes(block.size, true),
             ),
         }
-        self.memories
-            .blocks
-            .adopt_block(block.memory_type, block.mapped, block.memory, block.size);
+        self.memories.blocks.adopt_block(
+            block.memory_type,
+            block.mapped,
+            block.device_address,
+            block.memory,
+            block.size,
+        );
     }
 
     /// The memory types a resource of `requirements` may take for
@@ -1513,6 +1761,7 @@ impl NativeBackend {
     ) -> Vec<Candidate> {
         let memory = &self.snapshot.memory;
         let atom = self.snapshot.limits.non_coherent_atom_size.max(1);
+        let small = self.small_pools;
         objects::memory_candidates(memory, requirements.memory_type_bits, request)
             .into_iter()
             .map(|index| {
@@ -1524,13 +1773,43 @@ impl NativeBackend {
                 let device_local =
                     properties.contains(super::vulkan::MemoryProperties::DEVICE_LOCAL);
                 let coherent = properties.contains(super::vulkan::MemoryProperties::HOST_COHERENT);
+                let block_bytes = blocks::block_bytes(heap, device_local && !small);
                 Candidate {
                     memory_type: index,
-                    block_bytes: blocks::block_bytes(heap, device_local),
+                    block_bytes,
+                    placed_bytes: blocks::placed_bytes(block_bytes, small),
                     atom: if request.mapped && !coherent { atom } else { 1 },
                 }
             })
             .collect()
+    }
+
+    /// The driver's memory [`Self::allocate_resource`] would add for a
+    /// resource of `requirements`: none for a place in a block that has
+    /// room, a new block's, or the resource's own.
+    fn growth_bytes(
+        &self,
+        requirements: vk::MemoryRequirements,
+        resource: Resource,
+        request: MemoryRequest,
+    ) -> u64 {
+        let needs = Needs {
+            size: requirements.size,
+            alignment: requirements.alignment.max(resource.alignment),
+            tiling: resource.tiling,
+            own: resource.own,
+        };
+        let request = MemoryRequest {
+            device_address: request.device_address && self.snapshot.features.buffer_device_address,
+            ..request
+        };
+        let candidates = self.candidates(requirements, request);
+        let blocks = &self.memories.blocks;
+        match blocks.growth(needs, request.mapped, request.device_address, &candidates) {
+            blocks::Growth::None => 0,
+            blocks::Growth::Block(candidate) => candidate.block_bytes,
+            blocks::Growth::Own(_) => requirements.size,
+        }
     }
 
     /// Memory for a buffer or image of `requirements`: a place in a block,
@@ -1545,6 +1824,13 @@ impl NativeBackend {
         request: MemoryRequest,
         dedicated: Option<vk::MemoryDedicatedAllocateInfo<'static>>,
     ) -> Result<(Memory, vk::DeviceMemory, u64, u64)> {
+        // The DEVICE_ADDRESS allocation flag is invalid without the feature,
+        // and nothing reads the address then: keep the request's address only
+        // where the device enabled buffer device addresses.
+        let request = MemoryRequest {
+            device_address: request.device_address && self.snapshot.features.buffer_device_address,
+            ..request
+        };
         let candidates = self.candidates(requirements, request);
         let needs = Needs {
             size: requirements.size,
@@ -1559,12 +1845,16 @@ impl NativeBackend {
             mappings: &mut self.mappings,
             zeroing: &mut self.zeroing,
             mapped: request.mapped,
+            device_address: request.device_address,
             dedicated,
         };
-        let resident =
-            self.memories
-                .blocks
-                .allocate(&mut source, needs, request.mapped, &candidates);
+        let resident = self.memories.blocks.allocate(
+            &mut source,
+            needs,
+            request.mapped,
+            request.device_address,
+            &candidates,
+        );
         match resident {
             Ok(Resident::Placed(place)) => {
                 let (block, _) = self
@@ -1579,6 +1869,8 @@ impl NativeBackend {
                 let memory = self.memories.insert(memory::Allocation::Whole {
                     memory: own,
                     resource: true,
+                    addressable: request.device_address,
+                    bytes: requirements.size,
                 });
                 Ok((memory, own, 0, requirements.size))
             }
@@ -1603,6 +1895,7 @@ impl NativeBackend {
                 Ok(properties.memory_type_bits)
             })?;
         let request = MemoryRequest {
+            device_address: false,
             required: super::vulkan::MemoryProperties::EMPTY,
             preferred: super::vulkan::MemoryProperties::HOST_COHERENT,
             mapped: false,
@@ -1635,6 +1928,9 @@ impl NativeBackend {
         self.memories.insert(memory::Allocation::Whole {
             memory,
             resource: false,
+            // An import's flag is not recorded here: skip the probe.
+            addressable: false,
+            bytes: 0,
         })
     }
 
@@ -1667,6 +1963,8 @@ impl NativeBackend {
             return Ok(self.memories.insert(memory::Allocation::Whole {
                 memory: kept.memory,
                 resource: false,
+                addressable: false,
+                bytes: 0,
             }));
         }
         let exported = self.exporter.export(ranges)?;
@@ -1696,7 +1994,9 @@ impl NativeBackend {
             self.image_dedicated.remove(&raw(memory));
             self.foreign.remove(&raw(memory));
         }
-        if let memory::Allocation::Whole { memory, resource } = allocation
+        if let memory::Allocation::Whole {
+            memory, resource, ..
+        } = allocation
             && let Some((exported, token, ranges)) = self.imports.remove(&raw(memory))
         {
             if resource {
@@ -1710,11 +2010,18 @@ impl NativeBackend {
                 self.free_after_turn(Freed {
                     memory: evicted.memory,
                     exported: Some(evicted.exported),
+                    bytes: 0,
                 });
             }
             return;
         }
-        if let memory::Allocation::Whole { memory, resource } = allocation {
+        if let memory::Allocation::Whole {
+            memory,
+            resource,
+            bytes,
+            ..
+        } = allocation
+        {
             if resource {
                 self.memories.blocks.release_own();
             }
@@ -1723,6 +2030,7 @@ impl NativeBackend {
             self.free_after_turn(Freed {
                 memory,
                 exported: None,
+                bytes,
             });
             return;
         }
@@ -1732,6 +2040,7 @@ impl NativeBackend {
             mappings: &mut self.mappings,
             zeroing: &mut self.zeroing,
             mapped: false,
+            device_address: false,
             dedicated: None,
         };
         match allocation {
@@ -2012,6 +2321,11 @@ impl NativeBackend {
     fn create_compute(&mut self, info: &ComputePipelineInfo) -> Result<vk::Pipeline> {
         if let Some(created) = self.deferred_creation(deferral::Wanted::Compute(info)) {
             let pipeline = created?;
+            if self.compute_code_empty(pipeline) {
+                // SAFETY: the pipeline was just created on this device.
+                unsafe { self.device.destroy_pipeline(pipeline, None) };
+                return Err(Error::Invalid("empty compute shader"));
+            }
             self.report_executables(pipeline);
             return Ok(pipeline);
         }
@@ -2033,6 +2347,11 @@ impl NativeBackend {
                 .map_err(|(_, error)| failure(error))
             })
         })?;
+        if self.compute_code_empty(pipeline) {
+            // SAFETY: the pipeline was just created on this device.
+            unsafe { self.device.destroy_pipeline(pipeline, None) };
+            return Err(Error::Invalid("empty compute shader"));
+        }
         deferral::note_created(info.source, (self.ticks)().wrapping_sub(started));
         self.report_executables(pipeline);
         Ok(pipeline)
@@ -2086,6 +2405,15 @@ impl NativeBackend {
         // the creation that used it returned.
         unsafe { self.store.adopt(&self.device, scratch, None, cost) };
         created
+    }
+
+    /// Whether a just-created compute pipeline has a stage the driver
+    /// reports with no code.
+    fn compute_code_empty(&self, pipeline: vk::Pipeline) -> bool {
+        self.fns
+            .executables
+            .as_ref()
+            .is_some_and(|executables| executables.compute_code_empty(pipeline))
     }
 
     /// Logs each of `pipeline`'s shaders that spills or runs past
@@ -2267,6 +2595,76 @@ impl NativeBackend {
             self.device
                 .free_command_buffers(self.command_pool, buffers.as_slice())
         };
+        // Heap generations retired while work was in flight: one whose last
+        // possible reader was in this completed prefix is destroyed now.
+        let mut index = 0;
+        while index < self.retired_heaps.len() {
+            if self.retired_heaps[index].remaining <= ready {
+                let finished = self.retired_heaps.remove(index).expect("a retired heap");
+                // SAFETY: every submission that could have bound this
+                // generation completed, and no command buffer recorded
+                // after the replacement names it.
+                unsafe { self.device.destroy_descriptor_pool(finished.pool, None) };
+            } else {
+                self.retired_heaps[index].remaining -= ready;
+                index += 1;
+            }
+        }
+    }
+}
+
+impl NativeBackend {
+    /// Replaces the heap pool and set with a fresh generation holding the
+    /// host copy of every slot, for a heap without update-after-bind while
+    /// submissions are pending. The replaced pool is retired and destroyed
+    /// once the submissions in flight now (`in_flight`) all completed.
+    fn replace_heap(&mut self) -> Result<()> {
+        let counts = self.heap.counts;
+        let bindings = objects::heap_bindings(&counts);
+        let sizes: Vec<vk::DescriptorPoolSize> = bindings
+            .iter()
+            .map(|binding| vk::DescriptorPoolSize {
+                ty: binding.descriptor_type,
+                descriptor_count: binding.descriptor_count,
+            })
+            .collect();
+        let info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1)
+            .pool_sizes(&sizes);
+        // SAFETY: the device is valid and the create info outlives the call.
+        let pool = unsafe { self.device.create_descriptor_pool(&info, None) }.map_err(failure)?;
+        let layouts = [self.heap.layout];
+        let info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool)
+            .set_layouts(&layouts);
+        // SAFETY: the pool has room for its one set of the heap's layout.
+        let set = match unsafe { self.device.allocate_descriptor_sets(&info) } {
+            Ok(sets) => sets[0],
+            Err(error) => {
+                // SAFETY: nothing was allocated from the pool.
+                unsafe { self.device.destroy_descriptor_pool(pool, None) };
+                return Err(failure(error));
+            }
+        };
+        let device = &self.device;
+        let entries = self.heap.slots.iter().flat_map(|slots| {
+            slots
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, slot)| slot.map(|descriptor| (index as u32, descriptor)))
+        });
+        objects::descriptor_writes(set, entries, |writes| {
+            // SAFETY: every write names this set's own arrays and slots.
+            unsafe { device.update_descriptor_sets(writes, &[]) }
+        });
+        self.retired_heaps.push_back(RetiredHeap {
+            pool: self.heap.pool,
+            remaining: self.in_flight.len(),
+        });
+        self.heap.pool = pool;
+        self.heap.set = set;
+        self.heap.bound = false;
+        Ok(())
     }
 }
 
@@ -2303,6 +2701,7 @@ impl Drop for NativeBackend {
             mappings: &mut self.mappings,
             zeroing: &mut self.zeroing,
             mapped: false,
+            device_address: false,
             dedicated: None,
         };
         self.memories.blocks.release_all(&mut source);
@@ -2310,6 +2709,7 @@ impl Drop for NativeBackend {
         let kept = self.import_cache.drain().map(|kept| Freed {
             memory: kept.memory,
             exported: Some(kept.exported),
+            bytes: 0,
         });
         let Upkeep {
             frees,
@@ -2349,6 +2749,9 @@ impl Drop for NativeBackend {
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_sampler(self.null_sampler, None);
             self.device.destroy_semaphore(self.bind_timeline, None);
+            while let Some(retired) = self.retired_heaps.pop_front() {
+                self.device.destroy_descriptor_pool(retired.pool, None);
+            }
             self.device.destroy_descriptor_pool(self.heap.pool, None);
             self.device
                 .destroy_descriptor_set_layout(self.heap.layout, None);
@@ -2446,6 +2849,8 @@ unsafe impl Send for MadeImport {}
 struct Freed {
     memory: vk::DeviceMemory,
     exported: Option<ExportedMemory>,
+    /// The driver's memory that comes free with it; zero for an import.
+    bytes: u64,
 }
 
 // SAFETY: as for `MadeImport`; frees pass between processors only through
@@ -2478,6 +2883,10 @@ pub(crate) struct NativeOutside {
     import_type: AtomicU32,
     /// Whether semaphores are made exportable, as the backend makes them.
     exportable: bool,
+    /// Whether the device enabled buffer device addresses, as the backend
+    /// snapshot has it: an import retry may drop the DEVICE_ADDRESS flag
+    /// only where no consumer needs addresses.
+    buffer_device_address: AtomicBool,
     users: AtomicU32,
     closed: AtomicBool,
     relax: fn(),
@@ -2485,6 +2894,8 @@ pub(crate) struct NativeOutside {
     state: UnsafeCell<Upkeep>,
     locked: AtomicBool,
     frees_count: AtomicU32,
+    /// The driver's memory the waiting frees still hold.
+    frees_bytes: AtomicU64,
     spares_count: AtomicU32,
     doomed_count: AtomicU32,
     /// A service runs the work after its calls' turns.
@@ -2525,12 +2936,14 @@ impl NativeOutside {
             exporter,
             import_type: AtomicU32::new(u32::MAX),
             exportable,
+            buffer_device_address: AtomicBool::new(false),
             users: AtomicU32::new(0),
             closed: AtomicBool::new(false),
             relax,
             state: UnsafeCell::new(Upkeep::default()),
             locked: AtomicBool::new(false),
             frees_count: AtomicU32::new(0),
+            frees_bytes: AtomicU64::new(0),
             spares_count: AtomicU32::new(0),
             doomed_count: AtomicU32::new(0),
             enabled: AtomicBool::new(false),
@@ -2548,13 +2961,21 @@ impl NativeOutside {
         let mut from_fd = vk::ImportMemoryFdInfoKHR::default()
             .handle_type(DMA_BUF)
             .fd(exported.fd);
+        // The flag is only allowed with bufferDeviceAddress, and nothing
+        // here consumes the address when the device lacks it: ask for one
+        // only where the feature is on.
+        let address = self.buffer_device_address.load(Ordering::Acquire);
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let allocate = vk::MemoryAllocateInfo::default()
             .allocation_size(exported.bytes)
-            .memory_type_index(index)
-            .push_next(&mut flags)
-            .push_next(&mut from_fd);
+            .memory_type_index(index);
+        let allocate = if address {
+            allocate.push_next(&mut flags)
+        } else {
+            allocate
+        }
+        .push_next(&mut from_fd);
         // SAFETY: the allocate info and its chain outlive the call.
         match unsafe { self.device.allocate_memory(&allocate, None) } {
             Ok(memory) => {
@@ -2562,6 +2983,38 @@ impl NativeOutside {
                 Ok(memory)
             }
             Err(error) => {
+                // Some drivers (lavapipe among them) refuse a dma-buf import
+                // that also asks for device addresses. Retry without that
+                // flag only where no consumer needs device addresses: on a
+                // device with the feature, an unflagged allocation cannot
+                // back an address-requiring buffer, so keep the error.
+                if !self.buffer_device_address.load(Ordering::Acquire) {
+                    // A fresh chain: `from_fd`'s p_next already links the
+                    // DEVICE_ADDRESS flags struct from the first attempt,
+                    // and push_next preserves an existing chain.
+                    let mut retry_from_fd = vk::ImportMemoryFdInfoKHR::default()
+                        .handle_type(DMA_BUF)
+                        .fd(exported.fd);
+                    let retry = vk::MemoryAllocateInfo::default()
+                        .allocation_size(exported.bytes)
+                        .memory_type_index(index)
+                        .push_next(&mut retry_from_fd);
+                    match unsafe { self.device.allocate_memory(&retry, None) } {
+                        Ok(memory) => {
+                            self.import_type.store(index, Ordering::Release);
+                            return Ok(memory);
+                        }
+                        // The retry is the attempt that reflects the driver's
+                        // state: report its error, not the first attempt's
+                        // flag rejection (`Unsupported` for a lost device or
+                        // exhausted memory).
+                        Err(retry_error) => {
+                            self.exporter.close(*exported);
+                            self.import_type.store(u32::MAX, Ordering::Release);
+                            return Err(failure(retry_error));
+                        }
+                    }
+                }
                 self.exporter.close(*exported);
                 self.import_type.store(u32::MAX, Ordering::Release);
                 Err(failure(error))
@@ -2619,6 +3072,10 @@ impl NativeOutside {
         let result = body(state);
         self.frees_count
             .store(state.frees.len() as u32, Ordering::Release);
+        self.frees_bytes.store(
+            state.frees.iter().map(|freed| freed.bytes).sum(),
+            Ordering::Release,
+        );
         self.spares_count
             .store(state.spares.len() as u32, Ordering::Release);
         self.doomed_count
@@ -2865,7 +3322,8 @@ impl Backend for NativeBackend {
     }
 
     fn image_requirements(&mut self, info: &ImageInfo) -> Result<Requirements> {
-        objects::image(info, |create| {
+        let info = self.plain_linear(info)?;
+        objects::image(&info, |create| {
             let info = vk::DeviceImageMemoryRequirements::default().create_info(create);
             let mut requirements = vk::MemoryRequirements2::default();
             // SAFETY: the create info outlives the call.
@@ -2875,6 +3333,60 @@ impl Backend for NativeBackend {
             };
             Ok(objects::requirements(&requirements.memory_requirements))
         })
+    }
+
+    fn memory_held(&self) -> Option<u64> {
+        Some(self.memories.held() + self.outside.frees_bytes.load(Ordering::Acquire))
+    }
+
+    fn buffer_growth(&mut self, info: &BufferInfo, request: MemoryRequest) -> Result<u64> {
+        let (needs, own) = objects::buffer(info, |create| {
+            let info = vk::DeviceBufferMemoryRequirements::default().create_info(create);
+            let mut dedicated = vk::MemoryDedicatedRequirements::default();
+            let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+            // SAFETY: the create info and the chain outlive the call.
+            unsafe {
+                self.device
+                    .get_device_buffer_memory_requirements(&info, &mut requirements)
+            };
+            let needs = requirements.memory_requirements;
+            Ok((needs, own(&dedicated)))
+        })?;
+        let resource = Resource {
+            tiling: Tiling::Linear,
+            alignment: LINEAR_PLACEMENT,
+            own,
+        };
+        Ok(self.growth_bytes(needs, resource, request))
+    }
+
+    fn image_growth(&mut self, info: &ImageInfo, request: MemoryRequest) -> Result<u64> {
+        // Made by a job for this call: its memory is allocated already.
+        if self.premade.holds(&premade::image_key(info, request)) {
+            return Ok(0);
+        }
+        let (needs, own) = objects::image(info, |create| {
+            let info = vk::DeviceImageMemoryRequirements::default().create_info(create);
+            let mut dedicated = vk::MemoryDedicatedRequirements::default();
+            let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+            // SAFETY: the create info and the chain outlive the call.
+            unsafe {
+                self.device
+                    .get_device_image_memory_requirements(&info, &mut requirements)
+            };
+            let needs = requirements.memory_requirements;
+            Ok((needs, own(&dedicated)))
+        })?;
+        let tiling = match info.tiling {
+            super::vulkan::ImageTiling::Optimal => Tiling::Optimal,
+            _ => Tiling::Linear,
+        };
+        let resource = Resource {
+            tiling,
+            alignment: 1,
+            own,
+        };
+        Ok(self.growth_bytes(needs, resource, request))
     }
 
     fn create_buffer(
@@ -2946,13 +3458,19 @@ impl Backend for NativeBackend {
         let mut from_fd = vk::ImportMemoryFdInfoKHR::default()
             .handle_type(DMA_BUF)
             .fd(fd);
+        // As allocate_import: the flag only where bufferDeviceAddress is on.
+        let address = self.outside.buffer_device_address.load(Ordering::Acquire);
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let allocate = vk::MemoryAllocateInfo::default()
             .allocation_size(bytes)
-            .memory_type_index(index)
-            .push_next(&mut flags)
-            .push_next(&mut from_fd);
+            .memory_type_index(index);
+        let allocate = if address {
+            allocate.push_next(&mut flags)
+        } else {
+            allocate
+        }
+        .push_next(&mut from_fd);
         // SAFETY: the allocate info and its chain outlive the call; the
         // driver owns `fd` once the import succeeds.
         let memory = unsafe { self.device.allocate_memory(&allocate, None) }.map_err(failure)?;
@@ -2960,6 +3478,8 @@ impl Backend for NativeBackend {
         Ok(self.memories.insert(memory::Allocation::Whole {
             memory,
             resource: false,
+            addressable: address,
+            bytes: 0,
         }))
     }
 
@@ -3034,7 +3554,8 @@ impl Backend for NativeBackend {
         if let Some(made) = self.premade.take(&key) {
             return self.premade_image(made, info, started);
         }
-        let image = objects::image(info, |create| {
+        let info = self.plain_linear(info)?;
+        let image = objects::image(&info, |create| {
             // SAFETY: the create info and its chain outlive the call.
             unsafe { self.device.create_image(create, None) }.map_err(failure)
         })?;
@@ -3048,7 +3569,7 @@ impl Backend for NativeBackend {
             alignment: 1,
             own,
         };
-        if self.defer_image_memory(key, info, request, needs, resource) {
+        if self.defer_image_memory(key, &info, request, needs, resource) {
             // SAFETY: nothing uses the new image; the job makes its own.
             unsafe { self.device.destroy_image(image, None) };
             return Err(super::compiler::DEFERRED);
@@ -3076,7 +3597,7 @@ impl Backend for NativeBackend {
         // for this image's requirements.
         let bound =
             unsafe { self.device.bind_image_memory(image, device_memory, offset) }.map_err(failure);
-        let adopted = bound.and_then(|()| self.adopt_image(image, info));
+        let adopted = bound.and_then(|()| self.adopt_image(image, &info));
         self.time_split([started, created, allocated, (self.ticks)()]);
         self.or_destroy(
             adopted,
@@ -3087,7 +3608,7 @@ impl Backend for NativeBackend {
         self.zeroing
             .pending
             .images
-            .insert(raw(image), zero::Unzeroed::new(info));
+            .insert(raw(image), zero::Unzeroed::new(&info));
         Ok((Image(raw(image)), memory, needs.size))
     }
 
@@ -3097,7 +3618,8 @@ impl Backend for NativeBackend {
         memory: Memory,
         offset: u64,
     ) -> Result<Image> {
-        let image = objects::image(info, |create| {
+        let info = self.plain_linear(info)?;
+        let image = objects::image(&info, |create| {
             // SAFETY: the create info and its chain outlive the call.
             unsafe { self.device.create_image(create, None) }.map_err(failure)
         })?;
@@ -3111,7 +3633,7 @@ impl Backend for NativeBackend {
             }
             .map_err(failure)
         });
-        let adopted = bound.and_then(|()| self.adopt_image(image, info));
+        let adopted = bound.and_then(|()| self.adopt_image(image, &info));
         self.or_destroy(adopted, &[Object::Image(Image(raw(image)))])?;
         Ok(Image(raw(image)))
     }
@@ -3127,7 +3649,8 @@ impl Backend for NativeBackend {
         &mut self,
         info: &ImageInfo,
     ) -> Result<(Image, SparseImageRequirements)> {
-        let image = objects::image(info, |create| {
+        let info = self.plain_linear(info)?;
+        let image = objects::image(&info, |create| {
             // SAFETY: the create info and its chain outlive the call.
             unsafe { self.device.create_image(create, None) }.map_err(failure)
         })?;
@@ -3162,7 +3685,7 @@ impl Backend for NativeBackend {
             })
             .ok_or(Error::Unsupported("sparse residency of this image"));
         let adopted = requirements
-            .and_then(|requirements| self.adopt_image(image, info).map(|()| requirements));
+            .and_then(|requirements| self.adopt_image(image, &info).map(|()| requirements));
         let requirements = self.or_destroy(adopted, &[Object::Image(Image(raw(image)))])?;
         Ok((Image(raw(image)), requirements))
     }
@@ -3453,12 +3976,81 @@ impl Backend for NativeBackend {
         }
     }
 
-    fn write_descriptor(&mut self, index: u32, descriptor: Descriptor) {
-        objects::descriptor_write(self.heap.set, index, descriptor, |write| {
-            // SAFETY: the heap is update-after-bind and update-unused-while-
-            // pending, so a slot no pending command uses may be rewritten.
-            unsafe { self.device.update_descriptor_sets(&[*write], &[]) }
-        });
+    fn write_descriptor(&mut self, index: u32, descriptor: Descriptor) -> Result<()> {
+        // A refused submission's buffers may still be reading the set until
+        // a later signal covers them; no completion source exists for them
+        // alone, so a write must not proceed (retirement defers instead).
+        if !self.unsignaled.is_empty() {
+            return Err(Error::Unsupported(
+                "descriptor writes while a refused submission's buffers may still read the set",
+            ));
+        }
+        // With update-after-bind a slot no pending command uses may be
+        // rewritten in place.
+        if self.heap_updates_after_bind() {
+            objects::descriptor_write(self.heap.set, index, descriptor, |write| {
+                // SAFETY: the heap is update-after-bind and
+                // update-unused-while-pending, so a slot no pending command
+                // uses may be rewritten.
+                unsafe { self.device.update_descriptor_sets(&[*write], &[]) }
+            });
+            return Ok(());
+        }
+        // A plain heap keeps its host copy current; the write below is
+        // either in place (no reader pending) or into a fresh generation.
+        let array = descriptor.array().raw() as usize;
+        let previous = self
+            .heap
+            .slots
+            .get_mut(array)
+            .and_then(|slots| slots.get_mut(index as usize))
+            .map(|slot| slot.replace(descriptor));
+        if !self.heap.bound {
+            // No submission in flight was recorded with the current set
+            // (either none is in flight, or it is a generation made since
+            // the last submission): rewrite it in place. Recording only
+            // happens inside `submit`, under this same lock, so no command
+            // buffer has bound it for later use.
+            objects::descriptor_write(self.heap.set, index, descriptor, |write| {
+                // SAFETY: no submitted command reads the set.
+                unsafe { self.device.update_descriptor_sets(&[*write], &[]) }
+            });
+            return Ok(());
+        }
+        // A plain heap must not be rewritten while submissions that read
+        // it are pending: write a fresh generation from the host copy,
+        // switch new recordings to it, and keep the old one until its
+        // readers complete. A busy queue is no longer a refused write.
+        if let Err(error) = self.replace_heap() {
+            if let Some(previous) = previous
+                && let Some(slot) = self
+                    .heap
+                    .slots
+                    .get_mut(array)
+                    .and_then(|slots| slots.get_mut(index as usize))
+            {
+                *slot = previous;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn null_sampler(&self) -> Sampler {
+        Sampler(raw(self.null_sampler))
+    }
+
+    fn descriptor_write_blocked(&self) -> Result<bool> {
+        // A refused submission's buffers may still be reading the set until
+        // a later submission's signal covers them; this holds even with
+        // update-after-bind, where `write_descriptor` also refuses.
+        if !self.unsignaled.is_empty() {
+            return Ok(true);
+        }
+        // Otherwise a write waits for no submission: update-after-bind
+        // rewrites in place, and a plain heap writes a fresh generation
+        // while work is pending (`write_descriptor`, `replace_heap`).
+        Ok(false)
     }
 
     fn maps_words(&self) -> bool {
@@ -3770,9 +4362,29 @@ impl Backend for NativeBackend {
                     record::segment(self, buffer, adopt, zero, segment)
                 });
         let recorded_at = (self.ticks)();
-        let submitted = recorded.and_then(|()| self.queue_segments(segments, handles));
         self.time_split([started, reclaimed, recorded_at, (self.ticks)()]);
+        if let Err(error) = recorded {
+            // Recording failed before any submission: the command buffers
+            // never reached the queue and are free now, unlike a submission
+            // failure whose prefix may still run.
+            // SAFETY: nothing submitted these buffers.
+            unsafe { self.device.free_command_buffers(self.command_pool, handles) };
+            self.new_images = new_images;
+            self.zeroing.pending = pending;
+            return Err(error);
+        }
+        let submitted = self.queue_segments(segments, handles);
         if let Err(error) = submitted {
+            if error == Error::NotTaken {
+                // The driver never took these buffers: nothing ran, and the
+                // retry records new ones, so they are free now rather than
+                // kept as unsignaled.
+                // SAFETY: nothing submitted these buffers.
+                unsafe { self.device.free_command_buffers(self.command_pool, handles) };
+                self.new_images = new_images;
+                self.zeroing.pending = pending;
+                return Err(error);
+            }
             // Some segments may have reached the queue: their buffers go with
             // the next submission that signals, whose signal follows them, or
             // with the pool. Waiting here for the queue to idle would wait
@@ -3798,6 +4410,8 @@ impl Backend for NativeBackend {
                     timeline: handle(timeline.0),
                     value,
                 });
+                // The buffers just recorded bind the current heap set.
+                self.heap.bound = true;
             }
             // Free with the next submission that signals (its signal waits for
             // all commands submitted before it), or with the pool, rather than
@@ -3865,6 +4479,31 @@ impl Backend for NativeBackend {
         self.memories.blocks.report()
     }
 
+    fn trim_spare_blocks(&mut self) -> u64 {
+        if !self.small_pools {
+            return 0;
+        }
+        let mut source = memory::Allocator {
+            device: &self.device,
+            types: &self.snapshot.memory.types,
+            mappings: &mut self.mappings,
+            zeroing: &mut self.zeroing,
+            mapped: false,
+            device_address: false,
+            dedicated: None,
+        };
+        let spares = self.memories.blocks.release_spares(&mut source);
+        // Memory of a resource's own that waits to be freed after the turn
+        // is what the allocation is short of too.
+        let waiting = self.outside.frees_bytes.load(Ordering::Acquire);
+        while self.outside.frees_bytes.load(Ordering::Acquire) != 0 {
+            if self.outside.run_frees() == 0 {
+                break;
+            }
+        }
+        spares + waiting.saturating_sub(self.outside.frees_bytes.load(Ordering::Acquire))
+    }
+
     fn whole_memory(&self, memory: Memory) -> bool {
         self.memories
             .resolve(memory)
@@ -3874,8 +4513,20 @@ impl Backend for NativeBackend {
     /// The address of a byte-long buffer bound at the allocation's start,
     /// made and destroyed at once: no driver call reaches the kernel.
     fn memory_address(&mut self, memory: Memory) -> Option<u64> {
+        // The query is invalid usage unless the device enabled the feature;
+        // the address only names a fault, so a device without it keeps none.
+        if !self.snapshot.features.buffer_device_address {
+            return None;
+        }
         let resolved = self.memories.resolve(memory)?;
         if resolved.size.is_some() || self.image_dedicated.contains(&raw(resolved.memory)) {
+            return None;
+        }
+        // Binding an address-requiring buffer needs memory allocated with
+        // DEVICE_ADDRESS (VUID-vkBindBufferMemory-bufferDeviceAddress-03339):
+        // without the record of it, keep no address rather than make an
+        // invalid bind for a diagnostic.
+        if !self.memories.addressable(memory) {
             return None;
         }
         let info = BufferInfo {
@@ -3948,7 +4599,12 @@ fn flush(
     // call; the queue is used only by this backend.
     let submitted = unsafe { device.queue_submit2(queue, pending, vk::Fence::null()) };
     pending.clear();
-    submitted.map_err(failure)
+    submitted.map_err(|result| match result {
+        // A command buffer of the call before the one i915 never saw may
+        // run, and submitting them all again would run it twice.
+        vk::Result::NOT_READY => Error::DeviceLost,
+        result => failure(result),
+    })
 }
 
 /// Keep the Vulkan packet for a single ordinary segment on the stack.
@@ -3973,7 +4629,15 @@ fn submit_single_segment(
         .signal_semaphore_infos(signal.as_slice())];
     // SAFETY: the backend owns the queue and recorded buffer. All packet
     // arrays stay alive for the call, which consumes their contents.
-    Some(unsafe { device.queue_submit2(queue, &submits, vk::Fence::null()) }.map_err(failure))
+    let submitted = unsafe { device.queue_submit2(queue, &submits, vk::Fence::null()) };
+    Some(submitted.map_err(|result| match result {
+        // ANV's answer to an execbuf that never reached i915 (Mesa patch
+        // 0050). Only this one command buffer was in the call, so nothing
+        // of the submission runs; a part of a longer one might, and that
+        // one's loss stays a loss ([`flush`]).
+        vk::Result::NOT_READY => Error::NotTaken,
+        result => failure(result),
+    }))
 }
 
 impl NativeBackend {
@@ -4073,6 +4737,7 @@ impl NativeBackend {
         if !info
             .usage
             .contains(super::vulkan::BufferUsage::SHADER_DEVICE_ADDRESS)
+            || !self.snapshot.features.buffer_device_address
         {
             return 0;
         }

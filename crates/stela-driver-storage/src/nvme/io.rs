@@ -402,6 +402,16 @@ impl Controller {
     ) -> Result<u32, BlockError> {
         refuse_unsendable(&command)?;
         self.ready()?;
+        // A command takes at most the pages of `max_transfer`: each tag's
+        // pages are sized for that, so a larger one writes its PRP list past
+        // them and trips the typed-write assertion in `nvme/owned.rs`.
+        // Refuse it as the caller error it is instead of letting it corrupt
+        // memory.
+        if command_pages(&command) > pages_for(self.max_transfer) {
+            return Err(BlockError::Protocol(
+                "a command takes more pages than a tag carries",
+            ));
+        }
         let tag = self
             .tags
             .iter()
@@ -481,10 +491,11 @@ impl Controller {
     ) {
         // A command whose deadline cannot be kept is not sent; the deadline
         // runs from its doorbell.
-        let published = self.deadline(self.command_timeout_us).and_then(|_| {
+        let timeout = self.timeout_us(&command);
+        let published = self.deadline(timeout).and_then(|_| {
             let words = self.io_command(tag, namespace, block, &command)?;
             let id = self.publish_with(true, words, Data::Tag(tag), ring)?;
-            Ok((id, self.deadline(self.command_timeout_us)?))
+            Ok((id, self.deadline(timeout)?))
         });
         self.tags[tag] = match published {
             Ok((id, deadline)) => Tag::Running {
@@ -522,9 +533,30 @@ impl Controller {
             return;
         }
         if self.recovery.is_some() {
-            if let Err(error) = self.recover() {
-                self.poison(error);
-                self.fail_all();
+            match self.recover() {
+                Err(error) => {
+                    parts::note(parts::Recovery::Failed {
+                        status: match error {
+                            BlockError::Device { status } => status,
+                            _ => u32::MAX,
+                        },
+                    });
+                    self.poison(error);
+                    self.fail_all();
+                }
+                // The attach's own bring-up ends here too, at its first
+                // scan; a reset's ends at a later one.
+                Ok(()) if self.recovery.is_none() && self.scans > 1 => {
+                    let commands = self
+                        .tags
+                        .iter()
+                        .filter(|tag| matches!(tag, Tag::Running { .. }))
+                        .count();
+                    parts::note(parts::Recovery::Restarted {
+                        commands: commands as u32,
+                    });
+                }
+                Ok(()) => {}
             }
             return;
         }
@@ -589,13 +621,27 @@ impl Controller {
         // One clock reading serves every retry delay and command deadline.
         let now = crate::Clock::ticks();
         let mut expired = self.retry_and_find_expired(now);
+        if expired != 0 {
+            expired &= !self.behind_a_discard(now);
+        }
         while expired != 0 {
             let tag = expired.trailing_zeros() as usize;
             expired &= expired - 1;
-            let Tag::Running { id, aborted, .. } = &self.tags[tag] else {
+            let Tag::Running {
+                id,
+                aborted,
+                command,
+                ..
+            } = &self.tags[tag]
+            else {
                 unreachable!();
             };
             if *aborted {
+                let (opcode, _) = described(command);
+                parts::note(parts::Recovery::AbortUnanswered {
+                    opcode,
+                    status: self.registers.read32(STATUS).unwrap_or(REMOVED),
+                });
                 self.reset();
                 return;
             }
@@ -613,6 +659,35 @@ impl Controller {
                 }
             }
         }
+    }
+
+    /// The commands whose deadline waits because the disk is erasing: every
+    /// one but the discards, while a discard is inside its own deadline and
+    /// the controller does not report a failure. A cheap SSD serves nothing
+    /// while it erases, and aborting the reads behind a discard would reset
+    /// the disk in the middle of it, the discard to begin again. The
+    /// discards' own deadlines still run, so a disk that died is found by
+    /// the first of them. A flush holds nothing back: macOS sends them all
+    /// the time, and a disk that stopped answering must be found by the
+    /// writes beside one.
+    fn behind_a_discard(&self, now: u64) -> u64 {
+        let (mut others, mut erasing) = (0, false);
+        for (tag, held) in self.tags.iter().enumerate() {
+            match held {
+                Tag::Running {
+                    command: Command::Discard { .. },
+                    deadline,
+                    ..
+                } => erasing |= !deadline.passed_at(now),
+                _ => others |= 1 << tag,
+            }
+        }
+        let healthy = || {
+            self.registers
+                .read32(STATUS)
+                .is_ok_and(|status| status != REMOVED && status & FATAL == 0)
+        };
+        if erasing && healthy() { others } else { 0 }
     }
 
     /// Run all due retries before issuing any Abort. The same counter
@@ -772,6 +847,15 @@ impl Controller {
             0 | 1 => Ok((first, 0)),
             2 => Ok((first, self.tag_page(tag, 1).address()?)),
             pages => {
+                // One PRP list page names 512 pages, so a command of more
+                // than 2 MiB needs a second list page this driver does not
+                // lay out. Refuse it instead of writing past the page
+                // (`nvme/owned.rs`'s typed write).
+                if pages > PAGE / size_of::<u64>() {
+                    return Err(BlockError::Protocol(
+                        "a command spans more PRP pages than one list holds",
+                    ));
+                }
                 for index in 1..pages {
                     let address = self.tag_page(tag, index).address()?;
                     self.tag_page(tag, pages).write(8 * (index - 1), address);
@@ -787,11 +871,34 @@ impl Controller {
             .map_err(|_| BlockError::Unsupported("NVMe requires a representable deadline"))
     }
 
+    /// An I/O command's first deadline from its doorbell
+    /// ([`COMMAND_TIMEOUT_US`], [`LONG_COMMANDS`]).
+    fn timeout_us(&self, command: &Command) -> u64 {
+        match command {
+            Command::Flush | Command::Discard { .. } => {
+                self.command_timeout_us.saturating_mul(LONG_COMMANDS)
+            }
+            Command::Read { .. } | Command::Write { .. } | Command::WriteZeroes { .. } => {
+                self.command_timeout_us
+            }
+        }
+    }
+
     /// Linux `nvme_timeout` for an I/O command's first deadline: abort it
     /// and give it another, unless the controller is fatally failed, which
     /// is reset at once (`false`).
     pub(super) fn abort(&mut self, tag: usize, id: u16) -> Result<bool, BlockError> {
-        match self.registers.read32(STATUS)? {
+        let status = self.registers.read32(STATUS)?;
+        if let Tag::Running { command, .. } = &self.tags[tag] {
+            let (opcode, lba) = described(command);
+            parts::note(parts::Recovery::TimedOut {
+                opcode,
+                lba,
+                status,
+                aborted: status != REMOVED && status & FATAL == 0,
+            });
+        }
+        match status {
             REMOVED => return Err(removed()),
             status if status & FATAL != 0 => return Ok(false),
             _ => {}
@@ -801,7 +908,7 @@ impl Controller {
         command[10] = u32::from(id) << 16 | u32::from(self.io.id);
         let abort = self.publish(false, command, Data::None)?;
         self.aborts.push(abort);
-        let renewed = self.deadline(self.command_timeout_us)?;
+        let renewed = self.deadline(self.command_timeout_us.min(ABORT_TIMEOUT_US))?;
         if let Tag::Running {
             deadline, aborted, ..
         } = &mut self.tags[tag]
@@ -836,6 +943,20 @@ fn deallocate_ranges(extents: &[crate::block::Extent]) -> Result<u32, BlockError
         _ => Err(BlockError::Unsupported(
             "an NVMe Deallocate holds 1 to 256 ranges",
         )),
+    }
+}
+
+/// The NVM opcode and first block of `command`, for a recovery note.
+fn described(command: &Command) -> (u8, u64) {
+    match command {
+        Command::Read { lba, .. } => (IO_READ, *lba),
+        Command::Write { lba, .. } => (IO_WRITE, *lba),
+        Command::Flush => (IO_FLUSH, 0),
+        Command::Discard { extents } => (
+            IO_DATASET_MANAGEMENT,
+            extents.first().map_or(0, |extent| extent.lba),
+        ),
+        Command::WriteZeroes { lba, .. } => (IO_WRITE_ZEROES, *lba),
     }
 }
 

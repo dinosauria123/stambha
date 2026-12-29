@@ -345,90 +345,115 @@ impl<R: Registers, T: Timer> Controller<R, T> {
         {
             return Err(ErrorKind::AlreadyInitialized.into());
         }
-        let result = (|| {
-            self.device_command(Port::Mouse, DISABLE_REPORTING, &[])?;
-            self.synaptics
-                .as_mut()
-                .expect("passthrough capabilities belong to the Synaptics engine")
-                .child
-                .get_or_insert_with(Mouse::default)
-                .identities
-                .clear();
-            // Source PT connection settles for at least10ms before probing.
-            let start = self.timer.start();
-            while !self.expired(start, 10_000) {
-                self.timer.relax();
+        self.start_synaptics_mouse().map_err(|kind| self.fail(kind))
+    }
+    /// [`Self::initialize_synaptics_mouse`]'s commands. The caller contains
+    /// a failure.
+    fn start_synaptics_mouse(&mut self) -> Result<MouseProtocol, ErrorKind> {
+        self.device_command(Port::Mouse, DISABLE_REPORTING, &[])?;
+        self.synaptics
+            .as_mut()
+            .expect("passthrough capabilities belong to the Synaptics engine")
+            .child
+            .get_or_insert_with(Mouse::default)
+            .identities
+            .clear();
+        // Source PT connection settles for at least10ms before probing.
+        let start = self.timer.start();
+        while !self.expired(start, 10_000) {
+            self.timer.relax();
+        }
+        let reset =
+            self.synaptics_child_transaction(RESET, None, 2, self.config.reset_timeout_us)?;
+        if reset[0].byte != BAT_OK || !matches!(reset[1].byte, 0 | 3 | 4) {
+            return Err(ErrorKind::Synaptics(Error::ChildReset([
+                reset[0].byte,
+                reset[1].byte,
+            ])));
+        }
+        self.synaptics_child().enhanced_scroll = false;
+        let timeout = self.config.command_timeout_us;
+        for command in [DEFAULTS, DISABLE_REPORTING] {
+            self.synaptics_child_transaction(command, None, 0, timeout)?;
+        }
+        self.synaptics_child_transaction(SET_RESOLUTION, Some(2), 0, timeout)?;
+        let mut id = 0;
+        for rates in [[200, 100, 80], [200, 200, 80]] {
+            for rate in rates {
+                self.synaptics_child_transaction(SET_RATE, Some(rate), 0, timeout)?;
             }
-            let reset =
-                self.synaptics_child_transaction(RESET, None, 2, self.config.reset_timeout_us)?;
-            if reset[0].byte != BAT_OK || !matches!(reset[1].byte, 0 | 3 | 4) {
-                return Err(ErrorKind::Synaptics(Error::ChildReset([
-                    reset[0].byte,
-                    reset[1].byte,
-                ])));
+            id = self.synaptics_child_transaction(GET_ID, None, 1, timeout)?[0].byte;
+            if !matches!(id, 0 | 3 | 4) {
+                return Err(ErrorKind::UnsupportedMouseId(id));
             }
-            self.synaptics_child().enhanced_scroll = false;
-            let timeout = self.config.command_timeout_us;
-            for command in [DEFAULTS, DISABLE_REPORTING] {
-                self.synaptics_child_transaction(command, None, 0, timeout)?;
-            }
-            self.synaptics_child_transaction(SET_RESOLUTION, Some(2), 0, timeout)?;
-            let mut id = 0;
-            for rates in [[200, 100, 80], [200, 200, 80]] {
-                for rate in rates {
-                    self.synaptics_child_transaction(SET_RATE, Some(rate), 0, timeout)?;
-                }
-                id = self.synaptics_child_transaction(GET_ID, None, 1, timeout)?[0].byte;
-                if !matches!(id, 0 | 3 | 4) {
-                    return Err(ErrorKind::UnsupportedMouseId(id));
-                }
-            }
-            let protocol = match id {
-                0 => MouseProtocol::Standard,
-                3 => MouseProtocol::IntelliMouse,
-                4 => MouseProtocol::Explorer,
-                _ => unreachable!(),
-            };
-            if self
-                .synaptics_child()
-                .protocol
-                .is_some_and(|old| old != protocol)
-            {
-                return Err(ErrorKind::Synaptics(Error::ChildIdentityChanged));
-            }
-            self.synaptics_child_transaction(SET_RATE, Some(100), 0, timeout)?;
-            self.synaptics_child_transaction(SCALE_ONE_TO_ONE, None, 0, timeout)?;
-            let mode = self
-                .synaptics_capabilities()
-                .and_then(|c| c.mode)
-                .ok_or(ErrorKind::NotInitialized)?;
-            let mode = if protocol == MouseProtocol::Standard {
-                mode & !2
-            } else {
-                mode | 2
-            };
-            let engine = self
-                .synaptics
-                .as_mut()
-                .expect("passthrough capabilities belong to the Synaptics engine");
-            engine.format_transition = true;
-            self.synaptics_sliced(mode)?;
-            self.device_command(Port::Mouse, SET_RATE, &[0x14])?;
-            let engine = self
-                .synaptics
-                .as_mut()
-                .expect("passthrough capabilities belong to the Synaptics engine");
-            engine
-                .capabilities
-                .as_mut()
-                .expect("the mode was read from these capabilities")
-                .mode = Some(mode);
-            engine.format_transition = false;
-            self.synaptics_child_transaction(ENABLE_REPORTING, None, 0, timeout)?;
-            self.synaptics_child().activate(protocol);
-            self.device_command(Port::Mouse, ENABLE_REPORTING, &[])?;
-            Ok(protocol)
-        })();
-        result.map_err(|kind| self.fail(kind))
+        }
+        let protocol = match id {
+            0 => MouseProtocol::Standard,
+            3 => MouseProtocol::IntelliMouse,
+            4 => MouseProtocol::Explorer,
+            _ => unreachable!(),
+        };
+        if self
+            .synaptics_child()
+            .protocol
+            .is_some_and(|old| old != protocol)
+        {
+            return Err(ErrorKind::Synaptics(Error::ChildIdentityChanged));
+        }
+        self.synaptics_child_transaction(SET_RATE, Some(100), 0, timeout)?;
+        self.synaptics_child_transaction(SCALE_ONE_TO_ONE, None, 0, timeout)?;
+        let mode = self
+            .synaptics_capabilities()
+            .and_then(|c| c.mode)
+            .ok_or(ErrorKind::NotInitialized)?;
+        let mode = if protocol == MouseProtocol::Standard {
+            mode & !2
+        } else {
+            mode | 2
+        };
+        let engine = self
+            .synaptics
+            .as_mut()
+            .expect("passthrough capabilities belong to the Synaptics engine");
+        engine.format_transition = true;
+        self.synaptics_sliced(mode)?;
+        self.device_command(Port::Mouse, SET_RATE, &[0x14])?;
+        let engine = self
+            .synaptics
+            .as_mut()
+            .expect("passthrough capabilities belong to the Synaptics engine");
+        engine
+            .capabilities
+            .as_mut()
+            .expect("the mode was read from these capabilities")
+            .mode = Some(mode);
+        engine.format_transition = false;
+        self.synaptics_child_transaction(ENABLE_REPORTING, None, 0, timeout)?;
+        self.synaptics_child().activate(protocol);
+        self.device_command(Port::Mouse, ENABLE_REPORTING, &[])?;
+        Ok(protocol)
+    }
+    /// Note that a reset of the mouse port stopped the passthrough mouse, so
+    /// it can be started again, and drop the wrapped records of before it:
+    /// whether it ran.
+    pub(in crate::input::ps2) fn synaptics_mouse_stopped(&mut self) -> bool {
+        let ran = self
+            .synaptics
+            .as_mut()
+            .and_then(|engine| engine.child.as_mut())
+            .is_some_and(|child| core::mem::take(&mut child.active));
+        if ran {
+            drop(self.drain_synaptics_passthrough());
+        }
+        ran
+    }
+    /// Start the passthrough mouse again on a port set up again. Where it
+    /// does not start it is left out: false, the port to be set up without it.
+    pub(in crate::input::ps2) fn restart_synaptics_mouse(&mut self) -> bool {
+        let started = self.start_synaptics_mouse().is_ok();
+        if !started && let Some(engine) = &mut self.synaptics {
+            engine.child = None;
+        }
+        started
     }
 }

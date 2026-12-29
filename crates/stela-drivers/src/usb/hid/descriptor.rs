@@ -485,7 +485,8 @@ impl Descriptor {
                 actual: bytes.len(),
             });
         };
-        let body = &bytes[usize::from(self.numbered)..];
+        // A described report of no bits has no ID byte in its size either.
+        let body = bytes.get(usize::from(self.numbered)..).unwrap_or_default();
         let mut samples = Vec::new();
         for (index, field) in layout.fields.iter().enumerate() {
             for element in 0..field.count {

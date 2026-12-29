@@ -260,7 +260,7 @@ pub struct GlobalSpan {
 }
 
 impl GlobalSpan {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             first: AtomicU64::new(u64::MAX),
             last: AtomicU64::new(0),
@@ -368,9 +368,10 @@ pub(super) enum Maintenance {
 
 /// The code pages a mailbox keeps before it keeps one invalidation of
 /// every page instead: a PE that sleeps for minutes still reads its mail at
-/// once and from bounded memory. One PE's full outgoing list still arrives
-/// whole.
-const MAIL_SCOPES: usize = OUTGOING;
+/// once and from bounded memory (1,024 entries, ~64 KiB per PE — 4x [`MAIL_TLB_SCOPES`]),
+/// while JIT bursts (e.g. WebKit/JSC `IC IVAU` across dozens or hundreds of
+/// 16 KiB pages) stay per-page instead of wiping the entire shared code board.
+const MAIL_SCOPES: usize = 16 * OUTGOING;
 
 /// The TLB scopes a mailbox keeps ([`Mail::keep`]): past them, each new one
 /// merges into the kept scope that makes the narrowest range with it, and
@@ -555,6 +556,10 @@ struct Inbox {
     /// The host count of the first wake with guest work since it began
     /// serving, 0 for none: how long that work has waited.
     serving_woken: AtomicU64,
+    /// The host count of the first line change it accepts since it began
+    /// serving, 0 for none: the interrupt or fast IPI another core's XNU
+    /// times, for [`Hub::end_gate_call`].
+    serving_lines: AtomicU64,
     /// The device lines that bring it back to guest work while it serves
     /// ([`Machine::accepted_lines`], [`pack_accepts`]): a line change is
     /// guest work for it only while it accepts some line.
@@ -778,6 +783,10 @@ pub struct Hub {
     /// kick to their sleep's end, summed and the longest
     /// ([`Hub::take_wake_latency`]).
     wake_latency: [AtomicU64; 3],
+    /// Gate calls during which an interrupt or fast IPI came for their PE,
+    /// and the host ticks from the first such line to the call's end,
+    /// summed and the longest ([`Hub::take_gate_waits`]).
+    gate_waits: [AtomicU64; 3],
     /// Cluster state by physical cluster (MPIDR_EL1 Aff1).
     clusters: Mutex<BTreeMap<u64, Cluster>>,
     /// The count every PE reads, from the home machine's as the board went
@@ -884,6 +893,7 @@ impl Hub {
                     outside: AtomicBool::new(false),
                     serving: AtomicU64::new(NOT_SERVING),
                     serving_woken: AtomicU64::new(0),
+                    serving_lines: AtomicU64::new(0),
                     serving_accepts: AtomicU8::new(ACCEPTS_ALL),
                     active: AtomicU64::new(0),
                     doing: AtomicU64::new(0),
@@ -904,6 +914,7 @@ impl Hub {
                 .collect(),
             kick: Box::new(kick),
             wake_latency: Default::default(),
+            gate_waits: Default::default(),
             clusters: Mutex::new(BTreeMap::new()),
             clock: Arc::new(SharedClock::new(pes)),
             home: Padded(AtomicUsize::new(0)),
@@ -941,6 +952,38 @@ impl Hub {
             ticks.swap(0, Ordering::Relaxed),
             longest.swap(0, Ordering::Relaxed),
         )
+    }
+
+    /// Since the last call: the gate calls during which an interrupt or a
+    /// fast IPI came for their PE, and the host ticks ([`Kick::count`])
+    /// from the first such line to the call's end, summed and the longest.
+    /// What another core's XNU waited for an answer while the PE was in
+    /// the host's GPU or compile work; past the stall limit the shared
+    /// count held for it ([`Machine::run_gate_call`]).
+    pub fn take_gate_waits(&self) -> (u64, u64, u64) {
+        let [count, ticks, longest] = &self.gate_waits;
+        (
+            count.swap(0, Ordering::Relaxed),
+            ticks.swap(0, Ordering::Relaxed),
+            longest.swap(0, Ordering::Relaxed),
+        )
+    }
+
+    /// PE `pe`'s gate call ends: count how long a line it accepts waited
+    /// for it ([`Self::take_gate_waits`]).
+    pub(super) fn end_gate_call(&self, pe: usize) {
+        let lined = self.inboxes[pe].serving_lines.swap(0, Ordering::Relaxed);
+        if lined == 0 {
+            return;
+        }
+        let Some(now) = self.kick.count() else {
+            return;
+        };
+        let waited = now.saturating_sub(lined);
+        let [count, ticks, longest] = &self.gate_waits;
+        count.fetch_add(1, Ordering::Relaxed);
+        ticks.fetch_add(waited, Ordering::Relaxed);
+        longest.fetch_max(waited, Ordering::Relaxed);
     }
 
     /// What the code the board's PEs share came to: `None` while each
@@ -1134,6 +1177,12 @@ impl Hub {
         if pending == Pending::Lines
             && let Some(host) = host
         {
+            let _ = self.inboxes[pe].serving_lines.compare_exchange(
+                0,
+                host.max(1),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
             let count = self.clock.count(|| host);
             self.clock.pending(pe, count);
         }
@@ -1156,6 +1205,7 @@ impl Hub {
         let word = epoch.unwrap_or(NOT_SERVING);
         if epoch.is_some() {
             inbox.serving_woken.store(0, Ordering::Relaxed);
+            inbox.serving_lines.store(0, Ordering::Relaxed);
         }
         let was = inbox.serving.swap(word, Ordering::SeqCst);
         if let Some(epoch) = epoch {

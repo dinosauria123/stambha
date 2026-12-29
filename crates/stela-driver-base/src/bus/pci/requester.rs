@@ -471,9 +471,11 @@ fn extended<C: ConfigSpace>(config: &C) -> Result<(), ClaimError> {
             }
             _ => {
                 inactive(config, offset + 4, 3)?;
-                if read16(config, offset + 6)? & 0x100 == 0 {
-                    return Err(ClaimError::Active { offset: offset + 6 });
-                }
+                // Its status is read for a response alone: with the interface
+                // disabled the function issues no page request, and Skylake's
+                // GPU leaves Stopped clear then. Linux looks at Stopped only
+                // before it enables the interface (`pci_enable_pri`).
+                read16(config, offset + 6)?;
             }
         }
     }

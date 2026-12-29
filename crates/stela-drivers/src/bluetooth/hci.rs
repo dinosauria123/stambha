@@ -38,6 +38,18 @@ pub(crate) fn packet(opcode: u16, parameters: &[u8]) -> Result<Vec<u8>, &'static
     Ok(packet)
 }
 
+/// Whether `event` is the whole answer to a command other than `opcode`.
+pub(crate) fn answers_another(event: &[u8], opcode: u16) -> bool {
+    let answered = match event {
+        [COMMAND_COMPLETE, length, _, low, high, ..] if event.len() == usize::from(*length) + 2 => {
+            u16::from_le_bytes([*low, *high])
+        }
+        [COMMAND_STATUS, 4, _, _, low, high] => u16::from_le_bytes([*low, *high]),
+        _ => return false,
+    };
+    answered != NOP && answered != opcode
+}
+
 /// Read `event` against the command `opcode` in flight.
 pub(crate) fn response(event: &[u8], opcode: u16) -> Result<Response<'_>, &'static str> {
     let (credits, returned_opcode) = match event {
@@ -107,6 +119,11 @@ mod tests {
             Err("malformed command event")
         );
         assert_eq!(response(&[0xff, 1, 6], reset), Ok(Response::Other));
+        assert!(answers_another(&[0x0e, 4, 1, 1, 0x10, 0], reset));
+        assert!(answers_another(&[0x0f, 4, 0, 1, 1, 0x10], reset));
+        assert!(!answers_another(&[0x0e, 4, 1, 3, 0x0c, 0], reset));
+        assert!(!answers_another(&[0x0e, 3, 1, 0, 0], reset));
+        assert!(!answers_another(&[0x0e, 9, 1, 1, 0x10, 0], reset));
     }
     #[test]
     fn statusless_nop_grants_require_exact_lengths_and_do_not_complete_commands() {

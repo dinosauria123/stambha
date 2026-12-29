@@ -7,6 +7,7 @@ mod power;
 mod reconnect;
 mod scaling;
 mod scanout;
+mod slowed;
 
 fn mode(width: u16, height: u16, kind: u32) -> ModeInfo {
     ModeInfo {
@@ -107,6 +108,9 @@ struct Card {
     /// property 69, "DPMS", and property 71, "EDID", which every connector
     /// offers.
     scaler: bool,
+    /// The scaling mode offers no "None", and one set is refused, as a
+    /// laptop panel's on i915 and xe.
+    always_scales: bool,
     /// Connector 50's and 51's EDID, blobs 90 and 91; none is blob 0.
     edids: [Option<Vec<u8>>; 2],
     /// Connector 50's and 51's scaling mode.
@@ -163,6 +167,7 @@ impl Card {
             removed: Vec::new(),
             unmapped: 0,
             scaler: false,
+            always_scales: false,
             edids: [None, None],
             scaling: [SCALE_NONE; 2],
             scalings: Vec::new(),
@@ -346,10 +351,11 @@ unsafe impl Drm for &mut Card {
                     info.name = [0; 32];
                     info.name[..name.len()].copy_from_slice(name);
                     let values = info.values as *mut u64;
-                    for value in 0..4u32.min(info.value_count) {
-                        values.add(value as usize).write(u64::from(value));
+                    let least = u32::from(self.always_scales);
+                    for value in least..4u32.min(info.value_count) {
+                        values.add((value - least) as usize).write(u64::from(value));
                     }
-                    info.value_count = 4;
+                    info.value_count = 4 - least;
                 }
                 GET_BLOB => {
                     let blob = &mut *argument.cast::<Blob>();
@@ -379,6 +385,9 @@ unsafe impl Drm for &mut Card {
                     assert!(!runs, "scaling set on a connector a controller runs");
                     if let Some(error) = self.scaling_error.take() {
                         return error;
+                    }
+                    if self.always_scales && set.value == SCALE_NONE {
+                        return -22;
                     }
                     self.scaling[(set.object - 50) as usize] = set.value;
                     self.scalings.push((set.object, set.value));

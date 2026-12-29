@@ -25,7 +25,7 @@ impl Timer for Time {
     }
 }
 /// The probe's start budget for one PCI function (`probe::DEVICE_START_US`).
-const START_BUDGET_US: u64 = 30_000_000;
+const START_BUDGET_US: u64 = 20_000_000;
 #[derive(Default)]
 struct State {
     bytes: Vec<u8>,
@@ -316,3 +316,36 @@ mod packet_io;
 mod registers;
 mod stop;
 mod stuck_registers;
+
+#[test]
+fn a_jam_restarts_with_longer_waits_and_a_healthy_minute_starts_over() {
+    let jam = |jam: &mut Jam, from: u64| {
+        (0..)
+            .map(|at| from + at * 10_000)
+            .find(|&at| jam.overflowed(at))
+    };
+    let mut state = Jam::default();
+    let mut at = 0;
+    for restart in 0..3 {
+        let restarted = jam(&mut state, at).unwrap();
+        assert_eq!(restarted - at, JAM_US << restart);
+        state.restarted();
+        at = restarted + 1_000;
+    }
+    // Frames for less than the healthy time keep the longer wait.
+    state.received(|| at);
+    state.received(|| at + JAM_HEALTHY_US - 1);
+    let restarted = jam(&mut state, at + JAM_HEALTHY_US).unwrap();
+    assert_eq!(restarted - (at + JAM_HEALTHY_US), JAM_US << 3);
+    state.restarted();
+    at = restarted;
+    state.received(|| at);
+    state.received(|| at + JAM_HEALTHY_US);
+    at += JAM_HEALTHY_US + 1;
+    assert_eq!(jam(&mut state, at), Some(at + JAM_US));
+    // Out of restarts, it stays as it is.
+    for _ in 0..JAM_RESTARTS {
+        state.restarted();
+    }
+    assert!((0..1_000).all(|tick| !state.overflowed(at + tick * JAM_US)));
+}

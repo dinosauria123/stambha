@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Garvit Surana <251430630+garvitsurana271@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:34:43 +0000
+Subject: [PATCH] nouveau: a panel whose level GSP-RM's PWM control refuses is
+ lit and dimmed over DisplayPort AUX where it takes that
+
+GSP-RM answers the backlight read of a panel that takes its brightness over
+AUX with an error (-28 on OmAjitJadhav's GB203 laptop, #149), and the init
+ended there without looking at the panel's DPCD. The laptop's firmware names
+AUX as the brightness source, and its ACPI _BCM lit nothing, so the panel
+showed a picture with no light. Such a backlight is named nv_edp_backlight.
+---
+ drivers/gpu/drm/nouveau/nouveau_backlight.c | 61 +++++++++++++++------
+ 1 file changed, 45 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_backlight.c b/drivers/gpu/drm/nouveau/nouveau_backlight.c
+index b9b8ef8..c108452 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_backlight.c
++++ b/drivers/gpu/drm/nouveau/nouveau_backlight.c
+@@ -42,20 +42,22 @@
+ #include "nouveau_acpi.h"
+ 
+ static struct ida bl_ida;
+-#define BL_NAME_SIZE 24 // 12 for name + 11 for digits + 1 for '\0'
++#define BL_NAME_SIZE 28 // 16 for name + 11 for digits + 1 for '\0'
+ 
+ static bool
+ nouveau_get_backlight_name(char backlight_name[BL_NAME_SIZE],
+ 			   struct nouveau_backlight *bl)
+ {
+ 	const int nb = ida_alloc_max(&bl_ida, 99, GFP_KERNEL);
++	/* Stambha takes the brightness keys to a panel's own AUX control. */
++	const char *name = bl->uses_dpcd ? "nv_edp_backlight" : "nv_backlight";
+ 
+ 	if (nb < 0)
+ 		return false;
+ 	if (nb > 0)
+-		snprintf(backlight_name, BL_NAME_SIZE, "nv_backlight%d", nb);
++		snprintf(backlight_name, BL_NAME_SIZE, "%s%d", name, nb);
+ 	else
+-		snprintf(backlight_name, BL_NAME_SIZE, "nv_backlight");
++		snprintf(backlight_name, BL_NAME_SIZE, "%s", name);
+ 	bl->id = nb;
+ 	return true;
+ }
+@@ -236,16 +238,22 @@ nv50_backlight_init(struct nouveau_backlight *bl,
+ {
+ 	struct nouveau_drm *drm = nouveau_drm(nv_encoder->base.base.dev);
+ 	int level;
++	bool refused;
+ 
+ 	/*
+ 	 * Note when this runs the connectors have not been probed yet,
+ 	 * so nv_conn->base.status is not set yet.
+ 	 */
+ 	level = nvif_outp_bl_get(&nv_encoder->outp);
+-	if (level < 0) {
++	/*
++	 * GSP-RM refuses the PWM of a panel that takes its level over AUX
++	 * instead, so a refusal still leaves the panel's own control to look
++	 * for. Any failure there is then no control, not an error that would
++	 * take the connector with it.
++	 */
++	refused = level < 0;
++	if (refused)
+ 		*why = "the GPU's PWM control refused a read";
+-		return -ENODEV;
+-	}
+ 	if (drm_helper_probe_detect(&nv_conn->base, NULL, false) != connector_status_connected) {
+ 		*why = "the panel is not connected";
+ 		return -ENODEV;
+@@ -259,29 +267,48 @@ nv50_backlight_init(struct nouveau_backlight *bl,
+ 
+ 		ret = drm_dp_dpcd_read(&nv_conn->aux, DP_EDP_DPCD_REV, edp_dpcd,
+ 				       EDP_DISPLAY_CTL_CAP_SIZE);
+-		if (ret < 0)
+-			return ret;
++		if (ret < 0) {
++			if (!refused)
++				return ret;
++			*why = "the GPU's PWM control refused a read and the panel's DPCD did not answer";
++			return -ENODEV;
++		}
+ 
+-		NV_INFO(drm, "backlight on %s: eDP DPCD revision %02x, capabilities %02x %02x\n",
+-			nv_conn->base.name, edp_dpcd[0], edp_dpcd[1], edp_dpcd[2]);
+-		/* TODO: Add support for hybrid PWM/DPCD panels */
++		NV_INFO(drm, "backlight on %s: eDP DPCD revision %02x, capabilities %02x %02x %02x\n",
++			nv_conn->base.name, edp_dpcd[0], edp_dpcd[1], edp_dpcd[2], edp_dpcd[3]);
++		/*
++		 * TODO: Add support for hybrid PWM/DPCD panels. Without the
++		 * GPU's PWM, a panel that takes either its level or its enable
++		 * over AUX is given what it takes; one that takes no level has
++		 * a maximum of zero.
++		 */
+ 		if (drm_edp_backlight_supported(edp_dpcd) &&
+-		    (edp_dpcd[1] & DP_EDP_BACKLIGHT_AUX_ENABLE_CAP) &&
+-		    (edp_dpcd[2] & DP_EDP_BACKLIGHT_BRIGHTNESS_AUX_SET_CAP)) {
++		    (refused ?
++		     (edp_dpcd[1] & DP_EDP_BACKLIGHT_AUX_ENABLE_CAP) ||
++		     (edp_dpcd[2] & DP_EDP_BACKLIGHT_BRIGHTNESS_AUX_SET_CAP) :
++		     (edp_dpcd[1] & DP_EDP_BACKLIGHT_AUX_ENABLE_CAP) &&
++		     (edp_dpcd[2] & DP_EDP_BACKLIGHT_BRIGHTNESS_AUX_SET_CAP))) {
+ 			NV_DEBUG(drm, "DPCD backlight controls supported on %s\n",
+ 				 nv_conn->base.name);
+ 
+ 			ret = drm_edp_backlight_init(&nv_conn->aux, &bl->edp_info,
+ 						     0, 0, edp_dpcd,
+ 						     &current_level, &current_mode, false);
+-			if (ret < 0)
+-				return ret;
++			if (ret < 0) {
++				if (!refused)
++					return ret;
++				*why = "the GPU's PWM control refused a read and the panel's AUX control failed";
++				return -ENODEV;
++			}
+ 
+ 			ret = drm_edp_backlight_enable(&nv_conn->aux, &bl->edp_info, current_level);
+ 			if (ret < 0) {
+ 				NV_ERROR(drm, "Failed to enable backlight on %s: %d\n",
+ 					 nv_conn->base.name, ret);
+-				return ret;
++				if (!refused)
++					return ret;
++				*why = "the GPU's PWM control refused a read and the panel's AUX control failed";
++				return -ENODEV;
+ 			}
+ 
+ 			*ops = &nv50_edp_bl_ops;
+@@ -291,6 +318,8 @@ nv50_backlight_init(struct nouveau_backlight *bl,
+ 			return 0;
+ 		}
+ 	}
++	if (refused)
++		return -ENODEV;
+ 
+ 	*ops = &nv50_bl_ops;
+ 	props->max_brightness = 100;

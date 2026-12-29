@@ -7,7 +7,7 @@
 //! Copyright (c) 2004 Takashi Iwai <tiwai@suse.de>
 //!                     PeiSen Hou <pshou@realtek.com.tw>
 use super::{Controller, Registers};
-use crate::{Error, Timer};
+use crate::{Error, Phase, Timer};
 
 impl<R: Registers, T: Timer> Controller<R, T> {
     /// Stop all streams/command engines, then reset and restart command DMA.
@@ -109,6 +109,18 @@ impl ProbePolicy {
     }
 }
 
+/// The attempts a controller with a retry budget gets when its link reports
+/// codecs and none of them answers its first command, at most that budget.
+///
+/// Linux gives such a codec up at once too, but only after it listened for
+/// the one answer up to three times a second (`azx_rirb_get_response`:
+/// interrupts, polling, then without MSI). This transport only polls, so one
+/// second was all the codec had: on a MECHREVO Jiaolong 16 Pro (AMD
+/// 1022:15e3, a Conexant codec) that lost the sound of a whole boot, and the
+/// boot before had the answer at once. Here each further second follows a
+/// link reset and asks again, which also covers a command that was lost.
+const SILENT_ATTEMPTS: u8 = 3;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodecFailure {
     /// One-based attempt and the codec address that failed enumeration.
@@ -141,8 +153,10 @@ impl<R: Registers, T: Timer> Controller<R, T> {
     /// required. Codec-specific failures are held even on partial success.
     /// Each retry delays, then fully reinitializes the link and command rings;
     /// timed-out/ambiguous responses are never followed by another unsafe verb.
-    /// A retry follows only while a codec is reported and answers its vendor
-    /// ID, so a controller with no codec costs one attempt and no delay.
+    /// A retry follows while a codec is reported and answers its vendor ID,
+    /// and up to [`SILENT_ATTEMPTS`] in all where every reported codec left
+    /// that unanswered; a controller with no codec costs one attempt and no
+    /// delay.
     /// This adapts the bounded retry in Linux intel.c::azx_probe_continue and
     /// common/controller.c::azx_codec_configure; vendor/OEM codec configuration
     /// and analog route success remain separate explicit operations.
@@ -173,7 +187,12 @@ impl<R: Registers, T: Timer> Controller<R, T> {
         self.discovery_ready = false;
         for attempt in 1..=limit {
             let mut codecs = alloc::vec::Vec::new();
-            let mut error = Error::CodecAbsent;
+            // A codec the link no longer reports after a reset is the one
+            // that failed before it.
+            let mut error = failures
+                .last()
+                .map_or(Error::CodecAbsent, |failure: &CodecFailure| failure.error);
+            let mut silent = false;
             for address in 0..15 {
                 if self.codec_mask & (1 << address) == 0 {
                     continue;
@@ -187,6 +206,7 @@ impl<R: Registers, T: Timer> Controller<R, T> {
                         address,
                         error: fault,
                     });
+                    silent |= fault == Error::Timeout(Phase::Verb);
                     self.codec_mask &= !(1 << address);
                     if self.codec_mask == 0 || self.command_poisoned {
                         break;
@@ -225,8 +245,10 @@ impl<R: Registers, T: Timer> Controller<R, T> {
             }
             // azx_probe_continue retries azx_codec_configure only while
             // bus->codec_mask names a codec: none reported, or none left
-            // once the silent ones were dropped, is final at once.
-            if attempt == limit || self.codec_mask == 0 {
+            // once those with no usable ID were dropped, is final at once.
+            // One that did not answer at all is asked again.
+            let again = self.codec_mask != 0 || (silent && attempt < SILENT_ATTEMPTS);
+            if attempt == limit || !again {
                 return Err(DiscoveryFailure {
                     attempts: attempt,
                     error,

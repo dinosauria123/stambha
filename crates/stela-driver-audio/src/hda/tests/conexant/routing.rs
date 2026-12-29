@@ -47,6 +47,50 @@ fn eapd_inventory() {
     }
 }
 
+/// The path the host's sound takes: the setup by identity, a route that
+/// leaves EAPD out (one that names it is refused, untouched), the codec's
+/// own switch, then the live stream. Two EAPD pins are on from the setup
+/// and four only from the switch; either way the played pin's is on.
+#[test]
+fn a_live_output_turns_eapd_on_by_the_codecs_own_switch() {
+    for count in [2, 4] {
+        let mut fixture = Fixture::new();
+        let model = device(0x14f1_5098, count);
+        let mut controller = create(&model, &mut fixture, config()).unwrap();
+        let graph = controller.enumerate_codec(0).unwrap();
+        let setup = controller.initialize_codec(&graph).unwrap();
+        assert!(setup.owns_eapd());
+        let route = graph.analog_route(Direction::Playback, 4, 2).unwrap();
+        let stream = controller
+            .allocate_stream(
+                Direction::Playback,
+                stereo(),
+                128,
+                8,
+                &mut fixture.allocator,
+            )
+            .unwrap();
+        let named = PinOptions::Playback {
+            headphone: true,
+            eapd: Some(true),
+        };
+        assert_eq!(
+            controller.configure_analog_route(&graph, &route, stream, 0, named),
+            Err(Error::InvalidPinControl)
+        );
+        assert!(!controller.routing_failed);
+        controller
+            .configure_analog_route(&graph, &route, stream, 0, playback_options())
+            .unwrap();
+        let before = if count > 2 { 5 } else { 2 };
+        assert_eq!(model.borrow().route_controls[&(4, 0xf0c)], before);
+        controller.enable_codec_outputs(&graph).unwrap();
+        assert_eq!(model.borrow().route_controls[&(4, 0xf0c)], 2);
+        controller.start_live_playback(stream).unwrap();
+        assert!(controller.status(stream).unwrap().running);
+    }
+}
+
 #[test]
 fn selected_adc_amp_indices() {
     for codec in [0x14f1_5045, 0x14f1_5047, 0x14f1_5098] {

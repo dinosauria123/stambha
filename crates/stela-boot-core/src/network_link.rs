@@ -371,6 +371,109 @@ pub fn address<T>(
     (result, retried)
 }
 
+/// How often the install's own network is served while nothing reads it
+/// ([`keep_every_ms`]): a Wi-Fi link's connection keeper runs only when its
+/// link is polled, at the pace the guest's idle Wi-Fi is; a wired link needs
+/// it for its DHCP lease alone.
+const KEEP_STEADY_MS: u64 = 3;
+const KEEP_SLOW_MS: u64 = 100;
+
+/// How many milliseconds may pass without a poll of the install's own
+/// network before the host service polls it. `steady`: its link is a Wi-Fi
+/// keeper's, or it is getting an address. While transfers are open
+/// (`in_use`) their owner polls it, and only a pause in that is filled.
+///
+/// An Offline install asks Apple for signatures about 15 minutes after its
+/// Wi-Fi got an address, and nothing polled the link in between: it was gone
+/// by then, in six installs of six (GitHub #162).
+pub fn keep_every_ms(steady: bool, in_use: bool) -> u64 {
+    match steady && !in_use {
+        true => KEEP_STEADY_MS,
+        false => KEEP_SLOW_MS,
+    }
+}
+
+/// How many requests a link that went may end before they count as failed
+/// attempts ([`LinkWait::forgive`]).
+const FORGIVEN: u32 = 3;
+
+/// Where the search for another adapter stands, which the host service
+/// makes for a request that waits ([`LinkWait::step`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Search {
+    #[default]
+    Idle,
+    /// Asked for; the next host service makes it.
+    Asked,
+    /// The network moved to another adapter.
+    Found,
+    /// No other adapter has a link.
+    Nowhere,
+}
+
+/// What a request does about its network's link now ([`LinkWait::step`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkStep {
+    /// The link is there: send it.
+    Go,
+    /// Ask again at a later service.
+    Wait,
+    /// Have another adapter looked for, then ask again.
+    Search,
+    /// The wait is over: the attempt failed.
+    Fail,
+}
+
+/// A request's wait for its network's link, before the request counts as a
+/// failed attempt. A link that dropped joins again by itself in seconds
+/// while it is polled, but the five attempts' pauses alone are 15 s, less
+/// than one scan, join and handshake may take.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkWait {
+    /// Since when the link has been waited for, none while it is there.
+    since_ms: Option<u64>,
+    /// The network moved to another adapter in this wait: it moves at most
+    /// once in each, so two dead adapters do not take turns for good.
+    moved: bool,
+    losses: u32,
+}
+
+impl LinkWait {
+    /// The step at `now_ms`, `ready` being whether the network can carry a
+    /// request, `patience_ms` how long it may take to and `search` the last
+    /// word on another adapter, which is asked for once that has passed. A
+    /// move starts the wait again, for the new adapter.
+    pub fn step(&mut self, now_ms: u64, ready: bool, patience_ms: u64, search: Search) -> LinkStep {
+        if ready {
+            (self.since_ms, self.moved) = (None, false);
+            return LinkStep::Go;
+        }
+        if search == Search::Found {
+            (self.since_ms, self.moved) = (Some(now_ms), true);
+        }
+        let since = *self.since_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) < patience_ms {
+            return LinkStep::Wait;
+        }
+        match search {
+            Search::Idle if !self.moved => LinkStep::Search,
+            Search::Asked | Search::Found => LinkStep::Wait,
+            Search::Idle | Search::Nowhere => {
+                (self.since_ms, self.moved) = (None, false);
+                LinkStep::Fail
+            }
+        }
+    }
+
+    /// Whether a request its link ended is made again once the link is
+    /// back, not counted as an attempt: the first [`FORGIVEN`] are, so a
+    /// link that drops at every request still ends.
+    pub fn forgive(&mut self) -> bool {
+        self.losses = self.losses.saturating_add(1);
+        self.losses <= FORGIVEN
+    }
+}
+
 /// What became of the host adapter's receive signal once the guest's link
 /// came up ([`receive_signal`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

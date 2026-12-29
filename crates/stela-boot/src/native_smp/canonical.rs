@@ -311,8 +311,12 @@ pub(crate) unsafe fn prepare_with_locks<'host, D: Devices>(
     }
     machine
         .install_shared_memory_for_active_processors(ram, &EventDomain::new())
-        .map_err(|_| {
-            refuse!("cold source controls/canonical CPU ownership refused before entry")
+        .map_err(|status| {
+            refuse!(
+                "the machine's memory owner refused its first state ({status}): this is \
+                 Stambha's own mistake, please send the log",
+                status = %status.name()
+            )
         })?;
     // Initial handoff bindings must settle before any physical worker owner
     // publishes. Later changes require the complete held native cohort.

@@ -855,6 +855,17 @@ impl PixelFormat {
         }
     }
 
+    /// The format shaders read the 32-bit codes words of an IOSurface's
+    /// one-plane `BGR10_XR` texture through ('w30r' surfaces), as they read
+    /// [`Self::extended_planes`]' first plane. `BGRA10_XR`'s 64-bit texels
+    /// ('w40a') have none: their codes lie in the high bits of 16-bit words.
+    pub const fn extended_words(self) -> Option<Self> {
+        match self {
+            Self::Bgr10Xr | Self::Bgr10XrSrgb => Some(Self::Rgb10A2Unorm),
+            _ => None,
+        }
+    }
+
     pub(super) fn index(self) -> usize {
         usize::from(INDICES[self.raw() as usize])
     }
@@ -1702,6 +1713,7 @@ mod tests {
                 })
             );
             assert_eq!(format.extended_planes().is_some(), planes);
+            assert_eq!(format.extended_words().is_some(), !alpha);
             assert_eq!(description.block.bytes, bytes);
             assert_eq!(
                 realization.swizzle[3],

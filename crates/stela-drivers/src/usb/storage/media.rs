@@ -135,9 +135,36 @@ struct Begun<L> {
     attention: bool,
     /// Its runs down the recovery ladder ([`Ladder`]).
     ladder: Ladder,
+    /// Its runs again for a NEEDS_RETRY sense ([`Begun::sense_retry`]).
+    senses: u32,
+    /// When it may run again, by the transport's clock: a unit not ready
+    /// gets sd's requeue delay.
+    due: u64,
     /// The unit's first blocks once the command completes, where it
     /// writes them ([`Owner::first_blocks_after`]).
     first_blocks: Option<Option<Vec<u8>>>,
+}
+impl<L> Begun<L> {
+    /// The delay after which the command, which ended with `sense` at `now`,
+    /// runs again, as [`Disk::io`] retries a waiting one: `scsi_check_sense`'s
+    /// NEEDS_RETRY senses at once, up to sd's retries, and then what
+    /// `scsi_io_completion_action` requeues. A SATA drive that fails one
+    /// queued command aborts the others with it, and its bridge answers each
+    /// of those with ABORTED COMMAND. `None` where sd fails it, or past its
+    /// runtime limit.
+    fn sense_retry(&mut self, sense: Sense, removable: bool, now: u64) -> Option<u64> {
+        if self.ladder.expired(now) {
+            return None;
+        }
+        if sense.needs_retry() && self.senses < SD_MAX_RETRIES {
+            self.senses += 1;
+            return Some(0);
+        }
+        match sense.completion(removable) {
+            SenseCompletion::Retry(delay) => Some(delay),
+            _ => None,
+        }
+    }
 }
 /// A command begun without waiting: running on the transport under its
 /// handle there, waiting to run again until the transport's recovery has
@@ -536,8 +563,17 @@ impl<T: Scsi> Owner<T> {
             Err(error) => {
                 let step = self.step(begun.generation, rebound);
                 let usable = self.usable(begun.lun);
+                let now = self.transport.now_us();
                 if let Some(reset) = self.failed_reset.take() {
                     begun.ladder.reset_failed(error, &reset);
+                } else if let BlockError::Sense(sense) = error
+                    && !rebound
+                    && usable
+                    && let Some(delay) = begun.sense_retry(*sense, removable, now)
+                {
+                    super::recovery::sense_retried(*sense);
+                    begun.due = now.saturating_add(delay);
+                    return self.retry(handle, begun);
                 } else if begun
                     .ladder
                     .again(error, step, self.transport.now_us(), usable)
@@ -557,7 +593,8 @@ impl<T: Scsi> Owner<T> {
     }
 
     /// Begin `begun` again: `None` while it runs or waits for the
-    /// transport's recovery to settle ([`Queued::Waiting`]), its failure to
+    /// transport's recovery to settle or for its delay
+    /// ([`Queued::Waiting`]), its failure to
     /// begin as its result. A class reset that completed since it began
     /// raises the UNIT ATTENTION its run again may meet first.
     fn retry(
@@ -565,7 +602,7 @@ impl<T: Scsi> Owner<T> {
         handle: usize,
         mut begun: Begun<T::Lun>,
     ) -> Option<Result<Vec<u8>, BlockError>> {
-        if !self.transport.room() {
+        if !self.transport.room() || self.transport.now_us() < begun.due {
             self.store(handle, Queued::Waiting(begun));
             return None;
         }
@@ -687,6 +724,9 @@ impl<T: Scsi> Owner<T> {
             Err((operation, error)) => {
                 self.declined = true;
                 self.failed_reset = Some(error.clone());
+                if !self.units.is_empty() {
+                    super::recovery::reset_failed(format!("{}: {operation}: {error}", self.prefix));
+                }
                 self.reset_failure = Some((
                     format!(
                         "{} port reset after a failed command: {operation}",
@@ -947,6 +987,8 @@ impl<T: Scsi> Scsi for Owner<T> {
             generation: self.transport.generation(),
             attention: true,
             ladder: Ladder::new(self.transport.now_us()),
+            senses: 0,
+            due: 0,
             first_blocks,
         };
         Some(self.begin_attempt(handle, begun)?.map(|()| handle))

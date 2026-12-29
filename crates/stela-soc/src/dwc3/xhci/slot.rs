@@ -1003,6 +1003,7 @@ impl Xhci {
     fn gather(port: &mut Port<'_, '_>, ring: Ring, dci: usize) -> Result<Option<Td>> {
         let mut at = ring;
         let mut trbs = Vec::new();
+        let mut links = 0;
         loop {
             let mut bytes = [0u8; 16];
             port.read(at.dequeue, &mut bytes)
@@ -1019,6 +1020,11 @@ impl Xhci {
                     return Err(refuse!(
                         "xHCI Link TRB with IOC on a transfer ring is not modeled"
                     ));
+                }
+                // Link TRBs alone, in a circle, would be followed forever.
+                links += 1;
+                if links > MAX_TD_TRBS {
+                    return Err(refuse!("xHCI transfer ring links lead to no TRB"));
                 }
                 at = Ring {
                     dequeue: parameter & !0xf,
@@ -1446,7 +1452,10 @@ impl Xhci {
             if trb.control & IDT != 0 {
                 let immediate = trb.parameter.to_le_bytes();
                 let start = offset as usize;
-                buffer[filled..filled + take].copy_from_slice(&immediate[start..start + take]);
+                let held = immediate.get(start..start + take).ok_or_else(|| {
+                    refuse!("xHCI immediate data is longer than the TRB's eight bytes")
+                })?;
+                buffer[filled..filled + take].copy_from_slice(held);
             } else {
                 port.read(
                     trb.parameter + u64::from(offset),

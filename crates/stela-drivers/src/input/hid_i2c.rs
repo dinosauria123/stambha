@@ -38,6 +38,9 @@ const WAKE_DELAY_US: u64 = 60_000;
 const ADDRESS_WAKE_DELAY_US: u64 = 400;
 const GOODIX_RESUME_DELAY_US: u64 = 1_500_000;
 const QUIRK_RESET_DELAY_US: u64 = 100_000;
+/// How long a started device may leave its input reads unanswered (address
+/// NACK) before it is given up as gone, its held keys and buttons released.
+const UNANSWERED_LIMIT_US: u64 = 60_000_000;
 
 /// Platform IRQ provider. Masking must acknowledge the CPU route's
 /// mask/drain, not change a local boolean. `asserted` samples this
@@ -152,6 +155,13 @@ pub enum InputReport {
     Data(Vec<u8>),
     Empty,
     SpuriousInterrupt,
+    /// The device did not acknowledge its address, so no byte moved: a pad
+    /// dozing or busy. Linux `i2c_hid_get_input` returns and reads again at
+    /// the next interrupt; the device stays ready.
+    Unanswered {
+        /// Whether the read before it was answered.
+        first: bool,
+    },
     /// A zero-length input on the asserted pin with no reset pending: a reset
     /// completed, the device's own or a late response to the host's. Linux
     /// `i2c_hid_get_input` drops it; the device stays ready, and a device
@@ -166,6 +176,15 @@ pub enum InputReport {
         reported_length: u16,
         read_length: u16,
     },
+}
+
+/// Input reads in a row a started device left unanswered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Silence {
+    /// How many.
+    pub reads: u32,
+    /// From the first of them to the last look, in microseconds.
+    pub us: u64,
 }
 
 /// Evidence for the most recent successful reset sequence. These outcomes are
@@ -211,6 +230,10 @@ pub struct Device<B, I, T> {
     quirks: Quirks,
     discarded_before_start: u64,
     reset_completion: Option<ResetCompletion>,
+    /// The input reads in a row not answered so far, and when they began.
+    unanswered: Option<(u32, u64)>,
+    /// The last such silence, once a read was answered again.
+    answered: Option<Silence>,
 }
 impl<B: Bus, I: Interrupt, T: Timer> Device<B, I, T> {
     /// No HID I/O. Every provider is parked before timing preflight callbacks;
@@ -244,6 +267,8 @@ impl<B: Bus, I: Interrupt, T: Timer> Device<B, I, T> {
             quirks: Quirks::default(),
             discarded_before_start: 0,
             reset_completion: None,
+            unanswered: None,
+            answered: None,
         });
         let checked = (|| {
             if !matches!(
@@ -338,6 +363,18 @@ impl<B: Bus, I: Interrupt, T: Timer> Device<B, I, T> {
     }
     pub fn reset_completion(&self) -> Option<ResetCompletion> {
         self.reset_completion
+    }
+    /// The silence the device ended since the last call, if any.
+    pub fn take_answered(&mut self) -> Option<Silence> {
+        self.answered.take()
+    }
+    /// One more input read was not acknowledged: whether the device may
+    /// still be waited for ([`UNANSWERED_LIMIT_US`]).
+    fn unanswered(&mut self) -> bool {
+        let now = self.timer.now_us();
+        let (reads, since) = self.unanswered.unwrap_or((0, now));
+        self.unanswered = Some((reads.saturating_add(1), since));
+        now.wrapping_sub(since) < UNANSWERED_LIMIT_US
     }
     fn ready(&self) -> Result<(), Error> {
         if self.state == State::Faulted {
@@ -452,9 +489,6 @@ impl<B: Bus, I: Interrupt, T: Timer> Device<B, I, T> {
                 if length == 0 {
                     return Ok(());
                 }
-                if !(self.quirks.elan && length == u16::MAX) {
-                    self.input_length(length)?;
-                }
                 self.discarded_before_start = self.discarded_before_start.saturating_add(1);
                 if self.timer.elapsed_us(start) >= self.reset_timeout_us {
                     return Err(ErrorKind::InputDrainTimeout);
@@ -463,10 +497,7 @@ impl<B: Bus, I: Interrupt, T: Timer> Device<B, I, T> {
             }
         }
         while self.interrupt.asserted().map_err(ErrorKind::Interrupt)? {
-            let length = self.read_input()?;
-            if length != 0 && !(self.quirks.elan && length == u16::MAX) {
-                self.input_length(length)?;
-            }
+            self.read_input()?;
             self.discarded_before_start = self.discarded_before_start.saturating_add(1);
             if self.timer.elapsed_us(start) >= self.reset_timeout_us {
                 return Err(ErrorKind::InputDrainTimeout);
@@ -599,6 +630,7 @@ impl<B: Bus, I: Interrupt, T: Timer> Device<B, I, T> {
             State::Faulted => return Err(ErrorKind::NeedsReset.into()),
             _ => return Err(ErrorKind::NotReady.into()),
         }
+        self.unanswered = None;
         self.act(State::Ready, Self::start)
     }
     /// Watch the pin for `us` after a command that can make the device
@@ -606,7 +638,10 @@ impl<B: Bus, I: Interrupt, T: Timer> Device<B, I, T> {
     /// zero-length input) came, which ends the watch. Reports in the window
     /// are discarded and counted with those before start. A polled device
     /// cannot tell a reset from its empty register: it waits the window out
-    /// and drains its register.
+    /// and drains its register. A report of an impossible length is discarded
+    /// like any other, as Linux's `i2c_hid_get_input` drops an incomplete
+    /// one: the pads that send one right after their mode switch (00 FF on
+    /// three testers' laptops) lost touchpad mode for it.
     pub fn settle(&mut self, us: u64) -> Result<bool, Error> {
         self.ready()?;
         self.act(State::Ready, |this| {
@@ -622,9 +657,6 @@ impl<B: Bus, I: Interrupt, T: Timer> Device<B, I, T> {
                     if length == 0 {
                         return Ok(true);
                     }
-                    if !(this.quirks.elan && length == u16::MAX) {
-                        this.input_length(length)?;
-                    }
                     this.discarded_before_start = this.discarded_before_start.saturating_add(1);
                 }
                 this.timer.relax();
@@ -635,13 +667,32 @@ impl<B: Bus, I: Interrupt, T: Timer> Device<B, I, T> {
     /// Read only when the device IRQ pin is asserted, or a polled device is
     /// due. Returned HID bytes
     /// include the report ID if the device's descriptor uses numbered reports.
+    /// A read the device does not acknowledge is no failure of it until it
+    /// has answered none for [`UNANSWERED_LIMIT_US`].
     pub fn poll(&mut self) -> Result<Option<InputReport>, Error> {
         self.ready()?;
         self.act(State::Ready, |this| {
             if !this.interrupt.asserted().map_err(ErrorKind::Interrupt)? {
+                // A released pin wants no read: the silence is over. A
+                // polled device is only not due yet.
+                if !this.interrupt.polled() {
+                    this.unanswered = None;
+                }
                 return Ok(None);
             }
-            let length = this.read_input()?;
+            let first = this.unanswered.is_none();
+            let length = match this.read_input() {
+                Err(error) if Self::address_nack(error) && this.unanswered() => {
+                    return Ok(Some(InputReport::Unanswered { first }));
+                }
+                read => read?,
+            };
+            if let Some((reads, since)) = this.unanswered.take() {
+                this.answered = Some(Silence {
+                    reads,
+                    us: this.timer.now_us().wrapping_sub(since),
+                });
+            }
             if length == 0 {
                 // A polled device answers an empty register with no length;
                 // only an asserted pin makes it a reset. Linux
@@ -655,7 +706,10 @@ impl<B: Bus, I: Interrupt, T: Timer> Device<B, I, T> {
             if this.quirks.elan && length == u16::MAX {
                 return Ok(Some(InputReport::SpuriousInterrupt));
             }
-            let effective = this.input_length(length)?;
+            // Linux logs an incomplete report and goes on with the next one.
+            let Ok(effective) = this.input_length(length) else {
+                return Ok(Some(InputReport::Empty));
+            };
             if length == 2 {
                 return Ok(Some(InputReport::Empty));
             }
@@ -847,6 +901,11 @@ const MODE_SETTLE_US: u64 = QUIRK_RESET_DELAY_US;
 /// [`RESTORE_WINDOW_US`]; one more reads it as a mouse.
 const MAX_RESTORES: u32 = 3;
 const RESTORE_WINDOW_US: u64 = 10_000_000;
+/// A silence after which a touchpad's mode is read back: long enough for the
+/// pad to have lost its power and restarted.
+const MODE_CHECK_US: u64 = 1_000_000;
+/// The silences a boot's log names of one device.
+const NAMED_SILENCES: u32 = 8;
 
 /// Why a precision touchpad is read in its firmware's mouse mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -885,6 +944,10 @@ pub enum Notice {
     /// The touchpad reset itself and lost touchpad mode; it was started
     /// again and switched back, the `count`th time in the restore window.
     ModeRestored { count: u32 },
+    /// The device did not answer an input read; it is read again.
+    Unanswered,
+    /// It answers again after this.
+    Answered(Silence),
     /// Touchpad mode was not kept: the pad is read in its firmware's mouse
     /// mode from now on, so it still moves the pointer.
     MouseMode(Fallback),
@@ -901,6 +964,16 @@ impl core::fmt::Display for Notice {
                 f,
                 "the touchpad reset itself and lost touchpad mode: started again and switched \
                  back (restore {count})"
+            ),
+            Self::Unanswered => f.write_str(
+                "a read was not answered (address NACK): the device is kept and read again, as \
+                 Linux i2c_hid_get_input does",
+            ),
+            Self::Answered(silence) => write!(
+                f,
+                "it answers again after {} unanswered reads in {} ms",
+                silence.reads,
+                silence.us / 1000
             ),
             Self::MouseMode(cause) => write!(
                 f,
@@ -925,6 +998,8 @@ pub struct HidInput<B, I, T> {
     /// Mode restores in the window that started at `restored_at`.
     restores: u32,
     restored_at: u64,
+    /// The silences so far, of which the log names [`NAMED_SILENCES`].
+    silences: u32,
 }
 
 impl<B: Bus, I: Interrupt, T: Timer> HidInput<B, I, T> {
@@ -967,6 +1042,7 @@ impl<B: Bus, I: Interrupt, T: Timer> HidInput<B, I, T> {
                     reset_dropped: false,
                     restores: 0,
                     restored_at: 0,
+                    silences: 0,
                 })
             }
             Err(error) => Err(Refusal::descriptor(device, error)),
@@ -1022,22 +1098,32 @@ impl<B: Bus, I: Interrupt, T: Timer> HidInput<B, I, T> {
     /// [`MAX_RESTORES`] in [`RESTORE_WINDOW_US`], else read as a mouse;
     /// any other device is left in its power-on state, as Linux leaves it.
     fn reset(&mut self, inputs: &mut Vec<Input>) {
+        if self.lost_mode() {
+            self.restore(inputs);
+        } else if !core::mem::replace(&mut self.reset_dropped, true) {
+            self.notices.push(Notice::ResetDropped);
+        }
+    }
+
+    /// Whether the device is a precision touchpad out of touchpad mode.
+    fn lost_mode(&mut self) -> bool {
+        let Self { device, ptp, .. } = self;
+        ptp.as_ref()
+            .is_some_and(|pad| !Self::holds_mode(device, pad.profile()))
+    }
+
+    /// Start a precision touchpad that lost touchpad mode again and switch
+    /// it back ([`Self::reset`]).
+    fn restore(&mut self, inputs: &mut Vec<Input>) {
         let Self {
             device,
             ptp,
             notices,
-            reset_dropped,
             restores,
             restored_at,
             ..
         } = self;
-        let Some(pad) = ptp
-            .as_mut()
-            .filter(|pad| !Self::holds_mode(device, pad.profile()))
-        else {
-            if !core::mem::replace(reset_dropped, true) {
-                notices.push(Notice::ResetDropped);
-            }
+        let Some(pad) = ptp.as_mut() else {
             return;
         };
         pad.release(inputs);
@@ -1062,6 +1148,37 @@ impl<B: Bus, I: Interrupt, T: Timer> HidInput<B, I, T> {
                 *ptp = None;
             }
         }
+    }
+
+    /// Name the read a silence begins with.
+    fn went_silent(&mut self) {
+        self.silences = self.silences.saturating_add(1);
+        if self.silences <= NAMED_SILENCES {
+            self.notices.push(Notice::Unanswered);
+        }
+    }
+
+    /// The device answers again. A precision touchpad silent for
+    /// [`MODE_CHECK_US`] may have restarted in its firmware's mouse mode,
+    /// which a polled one cannot tell: it is set back if so.
+    fn answers(&mut self, silence: Silence, inputs: &mut Vec<Input>) {
+        if self.silences <= NAMED_SILENCES {
+            self.notices.push(Notice::Answered(silence));
+        }
+        if silence.us >= MODE_CHECK_US && self.lost_mode() {
+            self.restore(inputs);
+        }
+    }
+
+    /// The error of a device a restart left failed.
+    fn restarted(&self) -> Result<(), Error> {
+        if self.device.needs_reset() {
+            return Err(self
+                .device
+                .first_error()
+                .unwrap_or_else(|| ErrorKind::NeedsReset.into()));
+        }
+        Ok(())
     }
 
     /// What the device did on its own since the last call, for the log.
@@ -1094,8 +1211,19 @@ impl<B: Bus, I: Interrupt, T: Timer> HidInput<B, I, T> {
     pub fn poll(&mut self, inputs: &mut Vec<Input>) -> Result<(), Error> {
         let mut events = Vec::new();
         for _ in 0..POLL_REPORTS {
-            match self.device.poll()? {
+            let polled = self.device.poll()?;
+            if let Some(silence) = self.device.take_answered() {
+                self.answers(silence, inputs);
+                self.restarted()?;
+            }
+            match polled {
                 None => break,
+                Some(InputReport::Unanswered { first }) => {
+                    if first {
+                        self.went_silent();
+                    }
+                    break;
+                }
                 Some(
                     InputReport::Data(report) | InputReport::CorrectedLength { data: report, .. },
                 ) => {
@@ -1116,12 +1244,7 @@ impl<B: Bus, I: Interrupt, T: Timer> HidInput<B, I, T> {
                 Some(InputReport::Empty | InputReport::SpuriousInterrupt) => {}
                 Some(InputReport::Reset) => {
                     self.reset(inputs);
-                    if self.device.needs_reset() {
-                        return Err(self
-                            .device
-                            .first_error()
-                            .unwrap_or_else(|| ErrorKind::NeedsReset.into()));
-                    }
+                    self.restarted()?;
                     break;
                 }
             }

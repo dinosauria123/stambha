@@ -39,7 +39,7 @@ use core::{
 mod failure;
 #[path = "heap/stop.rs"]
 mod stop;
-pub use failure::{FailedHeap, Failure};
+pub use failure::{FailedHeap, Failure, Refused};
 pub use stop::StopCounts;
 #[path = "heap/tally.rs"]
 pub mod tally;
@@ -698,6 +698,8 @@ pub struct Heap {
     /// where the metadata was held), for a report that can no longer ask
     /// the heap ([`Heap::first_failure`]).
     failed: [AtomicUsize; 6],
+    /// The last failed allocation, one word ([`Heap::last_failure`]).
+    refused: AtomicUsize,
     state: UnsafeCell<State>,
     /// Each tagged core's cache and counts.
     cores: [Core; CPUS],
@@ -744,6 +746,13 @@ impl Heap {
         failure::first(self)
     }
 
+    /// The last allocation that found no memory before a stop, once one has.
+    /// A caller that can do without its memory leaves the first failure
+    /// behind long before the one that ends the run.
+    pub fn last_failure(&self) -> Option<Refused> {
+        failure::last(self)
+    }
+
     pub const fn new() -> Self {
         Self {
             held: AtomicBool::new(false),
@@ -751,6 +760,7 @@ impl Heap {
             failures: AtomicU64::new(0),
             failure_sink: |_| {},
             failed: [const { AtomicUsize::new(0) }; 6],
+            refused: AtomicUsize::new(0),
             cores: [const { Core::new() }; CPUS],
             tagged: AtomicUsize::new(0),
             any_tagged: AtomicBool::new(false),
@@ -1540,6 +1550,7 @@ unsafe impl GlobalAlloc for Heap {
         };
         if block.is_null() {
             self.failures.fetch_add(1, Ordering::Relaxed);
+            failure::note(self, layout);
             failure::report(self, layout);
         } else {
             let large = class.is_none() && tracked(block, layout.size(), true);

@@ -785,6 +785,11 @@ impl Xhci {
                             return Err(refuse!("xHCI ERSTSZ exceeds ERST Max"));
                         }
                         i.erstsz = value;
+                        // Zero segments turn the event ring off: what it
+                        // held is delivered nowhere.
+                        if value == 0 {
+                            i.ring = None;
+                        }
                     }
                     0x0c => return Err(refuse!("reserved xHCI interrupter register")),
                     // A split 64-bit write takes effect with its high

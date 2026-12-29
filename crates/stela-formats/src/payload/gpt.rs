@@ -274,6 +274,11 @@ pub struct Table {
     /// `HD()` node names it), so [`encode`] keeps each partition in its
     /// entry: a rewrite that moved one would renumber it.
     pub slots: Vec<u32>,
+    /// The whole name field of each partition as [`parse_entries`] read it,
+    /// by its GUID; empty for a table made in memory. A system may leave old
+    /// bytes after a name's end (Windows does), and [`encode`] writes them
+    /// back: an entry that stays keeps every byte.
+    pub names: Vec<(Guid, [u8; NAME_BYTES])>,
 }
 
 /// Tables are equal when they put the same partitions in the same entries:
@@ -289,6 +294,16 @@ impl PartialEq for Table {
 impl Eq for Table {}
 
 impl Table {
+    /// The name field `partition` was read with, if it still has that name.
+    fn name_field(&self, partition: &Partition) -> Option<&[u8; NAME_BYTES]> {
+        self.names
+            .iter()
+            .find(|(guid, field)| {
+                *guid == partition.unique_guid && name_of(field) == partition.name
+            })
+            .map(|(_, field)| field)
+    }
+
     /// The entry partition `index` is in.
     pub fn slot(&self, index: usize) -> u32 {
         match self.slots.get(index) {
@@ -325,6 +340,19 @@ impl Table {
 
 /// The IEEE CRC-32 of GPT headers and entry arrays.
 pub use stela_contracts::crc::crc32_ieee as crc32;
+
+/// Bytes of an entry's name: 36 UTF-16 units, from byte 56 on.
+const NAME_BYTES: usize = 72;
+
+/// The name a name field holds, up to its NUL.
+fn name_of(field: &[u8]) -> String {
+    let units: Vec<u16> = field
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
+}
 
 fn guid_at(bytes: &[u8], at: usize) -> Guid {
     Guid(array(bytes, at))
@@ -409,6 +437,7 @@ pub fn parse_entries(info: &HeaderInfo, bytes: &[u8]) -> Result<Table, PayloadEr
     }
     let mut partitions = Vec::new();
     let mut slots = Vec::new();
+    let mut names = Vec::new();
     for (slot, entry) in bytes[..length]
         .chunks(info.entry_bytes as usize)
         .enumerate()
@@ -417,18 +446,14 @@ pub fn parse_entries(info: &HeaderInfo, bytes: &[u8]) -> Result<Table, PayloadEr
         if type_guid.is_zero() {
             continue;
         }
-        let units: Vec<u16> = entry[56..128]
-            .chunks(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .take_while(|&u| u != 0)
-            .collect();
+        let name = &entry[56..56 + NAME_BYTES];
         let partition = Partition {
             type_guid,
             unique_guid: guid_at(entry, 16),
             first_lba: le64(entry, 32),
             last_lba: le64(entry, 40),
             attributes: le64(entry, 48),
-            name: String::from_utf16_lossy(&units),
+            name: name_of(name),
         };
         if partition.last_lba < partition.first_lba {
             return Err(PayloadError::Disk("GPT entry ends before it starts"));
@@ -436,6 +461,7 @@ pub fn parse_entries(info: &HeaderInfo, bytes: &[u8]) -> Result<Table, PayloadEr
         if partition.first_lba < info.first_usable || partition.last_lba > info.last_usable {
             return Err(PayloadError::Disk("GPT entry outside the usable range"));
         }
+        names.push((partition.unique_guid, array(entry, 56)));
         partitions.push(partition);
         slots.push(slot as u32);
     }
@@ -443,6 +469,7 @@ pub fn parse_entries(info: &HeaderInfo, bytes: &[u8]) -> Result<Table, PayloadEr
         disk_guid: info.disk_guid,
         partitions,
         slots,
+        names,
     })
 }
 
@@ -452,6 +479,35 @@ pub fn parse_entries(info: &HeaderInfo, bytes: &[u8]) -> Result<Table, PayloadEr
 pub struct Usable {
     pub first: u64,
     pub last: u64,
+}
+
+/// The blocks a GPT's two entry arrays start at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arrays {
+    pub primary: u64,
+    pub backup: u64,
+}
+
+impl Arrays {
+    /// Where [`encode`] and nearly every tool puts them: just after the
+    /// primary header and just before the backup's.
+    pub fn ordinary(disk: Disk) -> Self {
+        Self {
+            primary: 2,
+            backup: disk
+                .blocks
+                .saturating_sub(1)
+                .saturating_sub(disk.entry_blocks()),
+        }
+    }
+
+    /// The array of the header at `lba`, the primary (1) or the backup.
+    pub fn of(&self, lba: u64) -> u64 {
+        match lba {
+            1 => self.primary,
+            _ => self.backup,
+        }
+    }
 }
 
 /// What a header field must hold for [`encode_keeping`] to keep the header.
@@ -521,12 +577,16 @@ impl fmt::Display for Unkept {
 
 /// The header in `block`, read from `lba`, the primary (1) or the backup
 /// (the last), when [`encode_keeping`] keeps it: its every field but the
-/// usable blocks [`encode`]'s, so its revision is 1.0, the entry array is 128 entries of 128
-/// bytes just after the primary header and just before the backup, and
-/// the other copy's header at the other end of the disk; and the usable
-/// blocks within [`encode`]'s, so none of them is a GPT's own. Windows,
-/// gdisk, parted and macOS start the usable blocks at [`encode`]'s, and
-/// Linux's fdisk (libfdisk) at 1 MiB.
+/// usable blocks and the entry array's place [`encode`]'s, so its revision
+/// is 1.0, the entry array 128 entries of 128 bytes and the other copy's
+/// header at the other end of the disk; and the usable blocks within
+/// [`encode`]'s, so none of them is a GPT's own. Windows, gdisk, parted and
+/// macOS start the usable blocks at [`encode`]'s, and Linux's fdisk
+/// (libfdisk) at 1 MiB. The entry array is [`encode`]'s ([`Arrays::ordinary`])
+/// or, as UEFI's PartitionEntryLBA allows, elsewhere between its header and
+/// the usable blocks: a WD Green's was at LBA 2016, just below 1 MiB, where
+/// gdisk's `j` puts one. Whether the entries are there is the caller's to
+/// check ([`parse_entries`]).
 pub fn keepable(disk: Disk, lba: u64, block: &[u8]) -> Result<HeaderInfo, Unkept> {
     let last = disk
         .blocks
@@ -541,11 +601,16 @@ pub fn keepable(disk: Disk, lba: u64, block: &[u8]) -> Result<HeaderInfo, Unkept
         Err(PayloadError::Disk(why)) => return Err(Unkept::Damaged(why)),
         Err(_) => return Err(Unkept::Damaged("unreadable")),
     };
-    let (entries_lba, other) = match lba {
-        1 => (2, last),
-        lba if lba == last => (last - disk.entry_blocks(), 1),
+    let end = info.entries_lba.checked_add(disk.entry_blocks());
+    let (between, other) = match lba {
+        1 => (end.is_some_and(|end| end <= info.first_usable), last),
+        lba if lba == last => (
+            info.entries_lba > info.last_usable && end.is_some_and(|end| end <= last),
+            1,
+        ),
         _ => return Err(Unkept::Damaged("a GPT header is at block 1 or the last")),
     };
+    let ordinary = info.entries_lba == Arrays::ordinary(disk).of(lba);
     let exactly = |field, found: u64, kept: u64| {
         (found != kept).then_some(Unkept::Field {
             field,
@@ -555,7 +620,7 @@ pub fn keepable(disk: Disk, lba: u64, block: &[u8]) -> Result<HeaderInfo, Unkept
     };
     let unkept = exactly("revision", le32(block, 8).into(), REVISION.into())
         .or_else(|| exactly("header size", info.header_bytes.into(), HEADER_BYTES.into()))
-        .or_else(|| exactly("entry array LBA", info.entries_lba, entries_lba))
+        .or_else(|| (!ordinary && !between).then(|| misplaced(disk, lba, info.entries_lba)))
         .or_else(|| exactly("entry count", info.entry_count.into(), ENTRY_COUNT.into()))
         .or_else(|| exactly("entry size", info.entry_bytes.into(), ENTRY_BYTES.into()))
         .or_else(|| exactly("other copy's LBA", info.alternate_lba, other))
@@ -577,6 +642,27 @@ pub fn keepable(disk: Disk, lba: u64, block: &[u8]) -> Result<HeaderInfo, Unkept
         Some(unkept) => Err(unkept),
         None => Ok(info),
     }
+}
+
+/// An entry array of the header at `lba` at block `found`, where a rewrite
+/// does not keep it.
+pub fn misplaced(disk: Disk, lba: u64, found: u64) -> Unkept {
+    Unkept::Field {
+        field: "entry array LBA",
+        found,
+        kept: Kept::Exactly(Arrays::ordinary(disk).of(lba)),
+    }
+}
+
+/// Where both of a disk's headers put their entry arrays, `primary` read
+/// from LBA 1 and `backup` from the last, when [`encode_keeping`] keeps them
+/// ([`kept_layout`]).
+pub fn arrays(disk: Disk, primary: &[u8], backup: &[u8]) -> Result<Arrays, (u64, Unkept)> {
+    kept_layout(disk, primary, backup)?;
+    Ok(Arrays {
+        primary: le64(primary, 72),
+        backup: le64(backup, 72),
+    })
 }
 
 /// The usable blocks both of a disk's headers name, `primary` read from
@@ -715,6 +801,7 @@ pub fn plan(
             disk_guid: Guid::from_entropy(entropy()),
             partitions: Vec::new(),
             slots: Vec::new(),
+            names: Vec::new(),
         },
     };
     let fixed = [
@@ -804,12 +891,13 @@ pub fn encode(disk: Disk, table: &Table) -> Result<Vec<Write>, PayloadError> {
         h[16..20].copy_from_slice(&crc.to_le_bytes());
         h
     };
-    let entry_blocks = disk.entry_blocks();
+    let arrays = Arrays::ordinary(disk);
     Ok(writes(
         disk,
+        arrays,
         entries,
-        header(last, 1, last - entry_blocks),
-        header(1, last, 2),
+        header(last, 1, arrays.backup),
+        header(1, last, arrays.primary),
     ))
 }
 
@@ -820,8 +908,9 @@ pub fn encode(disk: Disk, table: &Table) -> Result<Vec<Write>, PayloadError> {
 /// rewrite keeps ([`kept_layout`]), and every partition of `table` must
 /// lie in the usable blocks they name, which may be fewer than
 /// [`encode`]'s: a GPT Linux's fdisk made gives partitions the blocks
-/// from 1 MiB. On a disk [`encode`] laid out, the writes are [`encode`]'s
-/// byte for byte.
+/// from 1 MiB. Each entry array is written where its header names it, and
+/// nothing between. On a disk [`encode`] laid out, the writes are
+/// [`encode`]'s byte for byte.
 pub fn encode_keeping(
     disk: Disk,
     table: &Table,
@@ -829,8 +918,9 @@ pub fn encode_keeping(
     backup: &[u8],
 ) -> Result<Vec<Write>, PayloadError> {
     disk.validate()?;
-    let usable = kept_layout(disk, primary, backup)
-        .map_err(|_| PayloadError::Disk("the disk's GPT headers are not ones a rewrite keeps"))?;
+    let unkept = |_| PayloadError::Disk("the disk's GPT headers are not ones a rewrite keeps");
+    let usable = kept_layout(disk, primary, backup).map_err(unkept)?;
+    let arrays = arrays(disk, primary, backup).map_err(unkept)?;
     let disk_guid = guid_at(primary, 56);
     if table.disk_guid != disk_guid {
         return Err(PayloadError::Disk(
@@ -846,7 +936,7 @@ pub fn encode_keeping(
         h[16..20].copy_from_slice(&crc.to_le_bytes());
         h
     };
-    Ok(writes(disk, entries, keep(backup), keep(primary)))
+    Ok(writes(disk, arrays, entries, keep(backup), keep(primary)))
 }
 
 /// The entry array holding `table`, each partition in its entry and in
@@ -879,6 +969,10 @@ fn entry_array(table: &Table, usable: Usable) -> Result<(Vec<u8>, u32), PayloadE
         slot[32..40].copy_from_slice(&partition.first_lba.to_le_bytes());
         slot[40..48].copy_from_slice(&partition.last_lba.to_le_bytes());
         slot[48..56].copy_from_slice(&partition.attributes.to_le_bytes());
+        if let Some(field) = table.name_field(partition) {
+            slot[56..56 + NAME_BYTES].copy_from_slice(field);
+            continue;
+        }
         // At most 35 of the 36 UTF-16 units, so the name keeps the
         // terminating NUL UEFI specifies.
         for (unit, out) in partition
@@ -894,9 +988,16 @@ fn entry_array(table: &Table, usable: Usable) -> Result<(Vec<u8>, u32), PayloadE
     Ok((entries, entries_crc))
 }
 
-/// The writes of a GPT of `entries` with these headers: the backup entries
-/// and header, the primary entries and header, then a protective MBR.
-fn writes(disk: Disk, entries: Vec<u8>, backup: Vec<u8>, primary: Vec<u8>) -> Vec<Write> {
+/// The writes of a GPT of `entries` at `arrays` with these headers: the
+/// backup entries and header, the primary entries and header, then a
+/// protective MBR.
+fn writes(
+    disk: Disk,
+    arrays: Arrays,
+    entries: Vec<u8>,
+    backup: Vec<u8>,
+    primary: Vec<u8>,
+) -> Vec<Write> {
     let block = disk.block_bytes as usize;
     let entry_blocks = disk.entry_blocks();
     let last = disk.blocks - 1;
@@ -914,7 +1015,7 @@ fn writes(disk: Disk, entries: Vec<u8>, backup: Vec<u8>, primary: Vec<u8>) -> Ve
     mbr[511] = 0xaa;
     vec![
         Write {
-            lba: last - entry_blocks,
+            lba: arrays.backup,
             bytes: padded.clone(),
         },
         Write {
@@ -922,7 +1023,7 @@ fn writes(disk: Disk, entries: Vec<u8>, backup: Vec<u8>, primary: Vec<u8>) -> Ve
             bytes: backup,
         },
         Write {
-            lba: 2,
+            lba: arrays.primary,
             bytes: padded,
         },
         Write {

@@ -414,10 +414,15 @@ fn fill(error: u64, rflags: u64, address: u64, entered: u64) -> Filled {
         Ok(slot) => slot,
         Err(_) => {
             // The half's frames are exhausted: start it over and map again.
+            // The mapping may have made the root's entry before it ran out,
+            // which a reset clears only once it is recorded: left there, it
+            // would name a table whose frame the reset gives out again.
             state.exhausted += 1;
             if half == LOWER {
+                state.record_lower(root_entry);
                 state.reset_lower();
             } else {
+                state.record_upper(root_entry);
                 state.reset_shadow(Cause::Exhausted);
             }
             state.pool.half = half;

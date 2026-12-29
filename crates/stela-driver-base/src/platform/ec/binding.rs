@@ -482,6 +482,18 @@ impl Context {
             Ok(())
         })
     }
+    fn recover(&self) -> Result<bool, Failure> {
+        self.with_state(|state| {
+            if !state.ec.needs_reset() {
+                return Ok(false);
+            }
+            state.begin_io();
+            state.ec.recover().map_err(|error| {
+                state.last_error = Some(error);
+                Failure::Controller(error)
+            })
+        })
+    }
     fn poll_query(&self) -> Result<(), Failure> {
         self.with_state(|state| {
             if self.pending_query.load(Ordering::Acquire) != 0 {
@@ -688,6 +700,11 @@ impl<'a> Binding<'a> {
     pub fn write_region(&self, address: u64, width: u32, value: u64) -> Result<(), Failure> {
         self.context().write(address, width, value)
     }
+    /// [`Ec::recover`] for an EC whose last transaction failed: Ok(true) when
+    /// it is in use again, Ok(false) when it needed nothing.
+    pub fn recover(&self) -> Result<bool, Failure> {
+        self.context().recover()
+    }
     /// Consume one SCI-checked QR_EC response. The semaphore and FACS
     /// lock are released before returning; evaluate AML only after this call.
     pub fn poll_query(&self) -> Result<Option<Event<'a>>, Failure> {
@@ -760,6 +777,31 @@ impl<'a> Binding<'a> {
     #[cfg(test)]
     pub(crate) fn context_for_test(&self) -> *mut c_void {
         self.context.cast()
+    }
+    /// One access of ACPICA's to a field of `data`'s size, wider than the
+    /// u64 it passes narrower ones in, at `address`: a read with `function`
+    /// 0, a write with 1.
+    #[cfg(test)]
+    pub(crate) fn wide_region_for_test(
+        &self,
+        function: u32,
+        address: u64,
+        data: &mut [u8],
+    ) -> Status {
+        assert!(data.len() > 8);
+        let context = self.context.cast::<c_void>();
+        // SAFETY: the installed handler's live context, and a buffer of the
+        // access's bytes.
+        unsafe {
+            region(
+                function,
+                address,
+                data.len() as u32 * 8,
+                data.as_mut_ptr().cast(),
+                context,
+                context,
+            )
+        }
     }
     fn close(&mut self) -> Result<(), acpi::Error> {
         self.context().supplier.close_admission();
@@ -839,6 +881,34 @@ unsafe extern "C" fn region(
     }
     // SAFETY: setup publishes only this Context pointer.
     let context = unsafe { &*context.cast::<Context>() };
+    // ACPICA reads and writes an EC field wider than a byte in one access of
+    // the whole field (exprep.c, "Allow full data read from EC address
+    // space"), up to 255 bytes: a 128-bit field such as a battery's name
+    // comes as 16 bytes through `value`. Linux's acpi_ec_space_handler takes
+    // any `bits / 8` bytes one at a time; widths the EC can't move in one
+    // transfer are done the same way here.
+    if width.is_multiple_of(8)
+        && width != 0
+        && width <= 255 * 8
+        && !matches!(width, 8 | 16 | 32 | 64)
+    {
+        let bytes = u64::from(width / 8);
+        let data = value.cast::<u8>();
+        let result = (0..bytes).try_for_each(|n| {
+            // SAFETY: ACPICA's buffer holds `width / 8` bytes for this access.
+            let byte = unsafe { data.add(n as usize) };
+            if function == 0 {
+                let read = context.read(address + n, 8)?;
+                // SAFETY: as above.
+                unsafe { byte.write(read as u8) };
+                Ok(())
+            } else {
+                // SAFETY: as above.
+                context.write(address + n, 8, u64::from(unsafe { byte.read() }))
+            }
+        });
+        return result.map_or_else(mapped, |()| 0);
+    }
     let result = if function == 0 {
         context.read(address, width).map(|data| {
             // SAFETY: ACPICA supplies this nonnull aligned u64 result slot.

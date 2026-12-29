@@ -7,13 +7,17 @@
 use super::*;
 use crate::{
     block::{BlockDevice, Command, Finished},
-    usb::storage::{Disk, Scsi, media},
+    usb::storage::{Disk, SD_MAX_RETRIES, Scsi, media, take_sense_retries},
 };
 use alloc::collections::{BTreeMap, VecDeque};
 
 /// xHCI Stall Error.
 const STALL: u32 = 6;
 const MEDIUM_ERROR: u32 = 0x03_11_00;
+/// ABORTED COMMAND, NAK RECEIVED.
+const ABORTED: u32 = 0x0b_4b_04;
+/// NOT READY, a command in progress.
+const NOT_READY: u32 = 0x02_04_07;
 
 #[derive(Clone, Copy)]
 struct QTicket {
@@ -60,6 +64,8 @@ struct Device {
     link_free: u64,
     /// A read of this block fails with this sense, once.
     fail: Option<(u64, u32)>,
+    /// The next commands received each fail with this sense: how many.
+    abort: Option<(u32, usize)>,
     /// Reads of these blocks stall their status stream, each once.
     stalls: Vec<u64>,
     /// A port reset fails.
@@ -164,6 +170,11 @@ impl Io for Queue {
             if lba.is_some() && lba == d.fail.map(|(at, _)| at) {
                 reply.sense = d.fail.take().map(|(_, sense)| sense);
                 reply.data.clear();
+            }
+            if let Some((sense, left @ 1..)) = &mut d.abort {
+                reply.sense = Some(*sense);
+                reply.data.clear();
+                *left -= 1;
             }
             if let Some(at) = d.stalls.iter().position(|at| Some(*at) == lba) {
                 d.stalls.remove(at);
@@ -419,6 +430,7 @@ fn stack(memory: &mut [u64], streams: u16) -> Stack {
         per_kib: 0,
         link_free: 0,
         fail: None,
+        abort: None,
         stalls: Vec::new(),
         refuse_reset: false,
         reset_attempts: 0,
@@ -699,6 +711,80 @@ fn a_failed_reset_is_not_tried_again_for_the_commands_it_leaves() {
     assert!(owner.borrow().transport.engine.poisoned);
     // The unit is given up until a rescan rebinds it.
     assert!(disk.start(Command::Read { lba: 0, bytes: 512 }).is_err());
+}
+
+/// A SATA drive that fails one queued command aborts every other, and its
+/// bridge answers each with ABORTED COMMAND: Linux's `scsi_check_sense` runs
+/// each again, so none of them reaches macOS as a data transfer error.
+#[test]
+fn queued_commands_the_unit_aborted_together_each_run_again() {
+    let mut memory = vec![0u64; 512 * 1024];
+    let (mut disk, device, owner) = stack(&mut memory, 32);
+    take_sense_retries();
+    let lbas: Vec<u64> = (0..8).map(|i| 700 + i * 8).collect();
+    for &lba in &lbas[..7] {
+        disk.write(lba, &block(lba)).unwrap();
+    }
+    device.borrow_mut().abort = Some((ABORTED, 8));
+    let mut tags: Vec<u32> = lbas[..7]
+        .iter()
+        .map(|&lba| disk.start(Command::Read { lba, bytes: 4096 }).unwrap())
+        .collect();
+    let write = Command::Write {
+        lba: lbas[7],
+        data: block(lbas[7]),
+        fua: false,
+    };
+    tags.push(disk.start(write).unwrap());
+    let results = drain(&mut disk, &device, &tags);
+    for (tag, lba) in tags.iter().zip(&lbas).take(7) {
+        assert_eq!(results[tag], Ok(Some(block(*lba))), "lba {lba}");
+    }
+    assert_eq!(results[&tags[7]], Ok(None));
+    let mut written = vec![0; 4096];
+    disk.read(lbas[7], &mut written).unwrap();
+    assert_eq!(written, block(lbas[7]));
+    assert_eq!(device.borrow().resets, 0);
+    assert!(!owner.borrow().transport.engine.poisoned);
+    let aborted = Sense {
+        key: Sense::ABORTED_COMMAND,
+        asc: 0x4b,
+        ascq: 4,
+    };
+    assert_eq!(take_sense_retries(), (8, Some(aborted)));
+}
+
+#[test]
+fn a_queued_command_the_unit_keeps_aborting_fails_after_sd_retries() {
+    let mut memory = vec![0u64; 512 * 1024];
+    let (mut disk, device, _owner) = stack(&mut memory, 32);
+    device.borrow_mut().abort = Some((ABORTED, usize::MAX));
+    let tag = disk.start(Command::Read { lba: 0, bytes: 512 }).unwrap();
+    let results = drain(&mut disk, &device, &[tag]);
+    assert!(matches!(results[&tag], Err(BlockError::Sense(_))));
+    assert_eq!(device.borrow().received, SD_MAX_RETRIES as usize + 1);
+    // The unit is still published: the next command runs.
+    device.borrow_mut().abort = None;
+    let tag = disk.start(Command::Read { lba: 0, bytes: 512 }).unwrap();
+    assert!(drain(&mut disk, &device, &[tag])[&tag].is_ok());
+}
+
+#[test]
+fn a_queued_command_of_a_busy_unit_waits_out_sd_requeue_delay() {
+    let mut memory = vec![0u64; 512 * 1024];
+    let (mut disk, device, _owner) = stack(&mut memory, 32);
+    device.borrow_mut().abort = Some((NOT_READY, 1));
+    let started = device.borrow().now;
+    let tag = disk.start(Command::Read { lba: 0, bytes: 512 }).unwrap();
+    device.borrow_mut().advance();
+    assert_eq!(disk.finish(tag), None);
+    assert_eq!(device.borrow().received, 1, "not before its delay");
+    assert!(disk.posted(), "a waiting command is looked at");
+    assert!(!disk.room(), "and goes before new ones");
+    let results = drain(&mut disk, &device, &[tag]);
+    assert_eq!(results[&tag], Ok(Some(vec![0x5a; 512])));
+    assert_eq!(device.borrow().received, 2);
+    assert!(device.borrow().now - started >= 9_000);
 }
 
 /// Modelled reads per second of `count` random 16 KiB reads kept `depth`

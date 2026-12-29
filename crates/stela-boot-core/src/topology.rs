@@ -1049,5 +1049,68 @@ pub fn enabled_unselected<'a>(
         .map(|(index, _)| index))
 }
 
+/// The inventory of firmware without UEFI MP Services, from the ACPI MADT
+/// (`madt`, the whole table) as Linux's `acpi_parse_lapic` and
+/// `acpi_parse_x2apic` read it: each enabled local APIC or x2APIC entry
+/// once, in table order, numbered from 0. Without MP Services no AP can run
+/// Stela's observation before ExitBootServices, so only the boot processor
+/// (APIC ID `bsp`) is marked healthy and runs a PE; every other enabled
+/// processor is enabled and unhealthy, which keeps it out of the PEs and
+/// still gets it INIT at the handoff ([`enabled_unselected`]), as Linux
+/// sends INIT to every processor the MADT lists. Locations are left for
+/// [`place_by_apic_id`]. `None` when the table is malformed or does not
+/// list the boot processor.
+pub fn madt_inventory(madt: &[u8], bsp: u64) -> Option<Vec<Processor>> {
+    const ENTRIES: usize = 44;
+    let length = usize::try_from(u32::from_le_bytes(madt.get(4..8)?.try_into().ok()?)).ok()?;
+    let table = madt.get(..length)?;
+    let mut ids: Vec<u64> = Vec::new();
+    let mut at = ENTRIES;
+    while let Some(&[kind, size]) = table.get(at..at + 2) {
+        let entry = table
+            .get(at..at + usize::from(size))
+            .filter(|_| size >= 2)?;
+        let word = |offset: usize| {
+            entry
+                .get(offset..offset + 4)
+                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+        };
+        let found = match kind {
+            // Processor Local APIC: UID, APIC ID, flags.
+            0 if size >= 8 => Some((u64::from(entry[3]), word(4)?, 0xff)),
+            // Processor Local x2APIC: reserved, x2APIC ID, flags, UID.
+            9 if size >= 16 => Some((u64::from(word(4)?), word(8)?, 0xffff_ffff)),
+            _ => None,
+        };
+        if let Some((id, flags, invalid)) = found
+            && flags & 1 != 0
+            && id != invalid
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+        at += usize::from(size);
+    }
+    if !ids.contains(&bsp) {
+        return None;
+    }
+    Some(
+        ids.into_iter()
+            .enumerate()
+            .map(|(number, apic_id)| Processor {
+                processor_number: number as u32,
+                apic_id,
+                flags: if apic_id == bsp {
+                    BSP | ENABLED | HEALTHY
+                } else {
+                    ENABLED
+                },
+                topology_version: 1,
+                ..Processor::default()
+            })
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests;

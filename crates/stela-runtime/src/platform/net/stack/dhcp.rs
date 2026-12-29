@@ -19,14 +19,15 @@ const MAGIC: [u8; 4] = [0x63, 0x82, 0x53, 0x63];
 const OPTIONS: usize = 240;
 
 /// DHCP message types (RFC 2132 section 9.6).
-const DISCOVER: u8 = 1;
-const OFFER: u8 = 2;
-const REQUEST: u8 = 3;
-const ACK: u8 = 5;
-const NAK: u8 = 6;
+pub(in crate::platform::net) const DISCOVER: u8 = 1;
+pub(in crate::platform::net) const OFFER: u8 = 2;
+pub(in crate::platform::net) const REQUEST: u8 = 3;
+pub(in crate::platform::net) const DECLINE: u8 = 4;
+pub(in crate::platform::net) const ACK: u8 = 5;
+pub(in crate::platform::net) const NAK: u8 = 6;
 
 /// A DHCP message in a frame, with what the client's checks need.
-struct Message<'a> {
+pub(in crate::platform::net) struct Message<'a> {
     /// The frame went to the broadcast address.
     broadcast: bool,
     /// The IPv4 header and UDP checksums hold.
@@ -42,10 +43,13 @@ impl Message<'_> {
     fn chaddr(&self) -> &[u8] {
         &self.bootp[28..34]
     }
-    fn yiaddr(&self) -> Ipv4Addr {
+    pub(in crate::platform::net) fn kind(&self) -> Option<u8> {
+        self.kind
+    }
+    pub(in crate::platform::net) fn yiaddr(&self) -> Ipv4Addr {
         address(&self.bootp[16..20])
     }
-    fn option(&self, code: u8) -> Option<&[u8]> {
+    pub(in crate::platform::net) fn option(&self, code: u8) -> Option<&[u8]> {
         let mut options = &self.bootp[OPTIONS..];
         while let [kind, rest @ ..] = options {
             match *kind {
@@ -65,7 +69,7 @@ impl Message<'_> {
         }
         None
     }
-    fn option_address(&self, code: u8) -> Option<Ipv4Addr> {
+    pub(in crate::platform::net) fn option_address(&self, code: u8) -> Option<Ipv4Addr> {
         self.option(code)
             .filter(|value| value.len() >= 4)
             .map(|value| address(&value[..4]))
@@ -135,6 +139,19 @@ fn message(frame: &[u8], from: u16, to: u16) -> Option<(Message<'_>, bool)> {
     };
     message.kind = message.option(53).and_then(|kind| kind.first().copied());
     Some((message, tagged))
+}
+
+/// The type of the DHCP message a client's `frame` carries, if any.
+pub(in crate::platform::net) fn client_message(frame: &[u8]) -> Option<u8> {
+    let (message, _) = message(frame, CLIENT_PORT, SERVER_PORT)?;
+    message.kind.filter(|_| message.bootp[0] == 1)
+}
+
+/// The undamaged reply to the client at `mac` that a server's `frame`
+/// carries, if any.
+pub(in crate::platform::net) fn server_message(frame: &[u8], mac: [u8; 6]) -> Option<Message<'_>> {
+    let (message, _) = message(frame, SERVER_PORT, CLIENT_PORT)?;
+    (message.bootp[0] == 2 && message.checksums && message.chaddr() == mac).then_some(message)
 }
 
 /// Replies the client did not take, by smoltcp's reason.
@@ -484,7 +501,7 @@ fn unicast(address: Ipv4Addr) -> bool {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(in crate::platform::net) mod tests {
     use super::*;
     use alloc::{vec, vec::Vec};
 

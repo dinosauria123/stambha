@@ -369,6 +369,8 @@ pub struct Experiment {
     usb: UsbId,
     driver: Driver<Source, MuxStream>,
     proxy: Option<ReverseProxy>,
+    /// The network the signing requests use ([`Self::keep_network`]).
+    kept: Option<network::Shared>,
     terminal: bool,
     /// The restore failed: why, and the counter then. The board stops
     /// [`FAILURE_GRACE_MS`] later.
@@ -442,6 +444,9 @@ pub struct Services {
     pub signer: Option<stela_runtime::restore::tss::Signer>,
     pub fdr_storage: Option<Box<dyn BlockDevice>>,
     pub network: Option<network::Shared>,
+    /// The network the signing requests and a remote image use, kept alive
+    /// between them while the restore runs ([`Experiment::keep_network`]).
+    pub kept: Option<network::Shared>,
     /// Whether a signing request the staged answers do not hold can reach
     /// Apple's signing server over the host network.
     pub signing_network: bool,
@@ -835,6 +840,7 @@ impl Experiment {
             signer,
             fdr_storage,
             network,
+            kept,
             signing_network,
         } = services;
         let manifest = inventory(handoff)?;
@@ -997,6 +1003,7 @@ impl Experiment {
             usb,
             driver,
             proxy: network.map(|network| ReverseProxy::new(network, handoff.tsc_hz)),
+            kept,
             terminal: false,
             failure: None,
             ledger: 0,
@@ -1008,6 +1015,29 @@ impl Experiment {
             prefetch_chunks,
         })
     }
+    /// Whether the network the restore signs over is to be polled now: it
+    /// is while the restore runs, however long it asks nothing.
+    pub fn network_due(&self) -> bool {
+        !self.terminal
+            && self.kept.as_ref().is_some_and(|network| {
+                network
+                    .0
+                    .try_borrow()
+                    .is_ok_and(|network| network.keep_due())
+            })
+    }
+
+    /// Poll that network ([`network::HostNetwork::keep`]), without the
+    /// guest's devices; the slowest step its adapter took.
+    pub fn keep_network(
+        &mut self,
+        guest: Option<&mut network::GuestNetwork>,
+    ) -> Option<(&'static str, u64)> {
+        let mut network = self.kept.as_ref()?.0.try_borrow_mut().ok()?;
+        network.keep(guest);
+        network.slowest_step()
+    }
+
     /// Read ahead from the host's storage, without the guest's devices.
     pub fn pump(&mut self) {
         let source = self.driver.answers.store.reader_mut();

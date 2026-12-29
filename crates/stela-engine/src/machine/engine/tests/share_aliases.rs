@@ -5,6 +5,8 @@
 //! run that ends in shared code at another page base names that page's
 //! alias. Off, each VA compiles its own (`shared_code.rs`).
 
+use super::super::board;
+use super::super::parallel::{Hub, Kick};
 use super::*;
 
 const PAGE: u64 = 0x1000;
@@ -228,4 +230,176 @@ fn a_fault_in_an_alias_recovers_at_the_aliass_pc() {
     machine.step().unwrap();
     assert_eq!(machine.cpu.read(SystemRegister::ELR_EL1), MOVED);
     assert_eq!(machine.statistics.share_aliases.shared_fetches, 1);
+}
+
+#[test]
+fn alias_table_prune_threshold_grows_geometrically_and_shrinks_after_eviction() {
+    let mut machine = two_mappings(true);
+    let owners = fetch_all(&mut machine, BASE);
+    let live_slot = owners[0] as u32;
+    let dead_slot = u32::MAX - 1;
+    let bound = super::super::share_aliases::TABLE_BOUND;
+
+    let mut table = machine.code.aliases.lock().unwrap();
+    // Seed a live table past TABLE_BOUND: one sweep runs and raises next_prune to 2 * live.
+    table.test_seed(bound + 100, live_slot);
+    assert!(table.prune_if_needed(&machine.code.blocks));
+    let (slots, owners_len, next_prune) = table.test_state();
+    assert!(slots >= bound + 100);
+    assert!(owners_len >= bound + 100);
+    assert_eq!(next_prune, slots * 2);
+    // Subsequent inserts below the doubled threshold do not trigger O(N) sweeps.
+    assert!(!table.prune_if_needed(&machine.code.blocks));
+
+    // When entries become dead and the threshold is reached again, dead slots
+    // are dropped and next_prune returns to TABLE_BOUND.
+    table.test_seed(next_prune, dead_slot);
+    assert!(table.prune_if_needed(&machine.code.blocks));
+    let (after_slots, _, after_next) = table.test_state();
+    assert!(after_slots < bound);
+    assert_eq!(after_next, bound);
+}
+
+#[test]
+fn shared_block_same_page_exit_to_unshared_target_settles_through_relative_tail() {
+    // B +0x10 at offset 0 (position independent) -> MRS X0, SCTLR_EL1 at offset 0x10 (not shared).
+    const B_PLUS_16: u32 = 0x1400_0004;
+    const MRS_X0_SCTLR_EL1: u32 = 0xd538_1000;
+    let mut machine = two_mappings(true);
+    machine.host.ram[..4].copy_from_slice(&B_PLUS_16.to_le_bytes());
+    machine.host.ram[0x10..0x14].copy_from_slice(&MRS_X0_SCTLR_EL1.to_le_bytes());
+
+    let Ok(Fetched::Block(owner)) = machine.fetch_block(BASE, false) else {
+        panic!("shared source block");
+    };
+    let Ok(Fetched::Block(target)) = machine.fetch_block(BASE + 0x10, false) else {
+        panic!("unshared target block");
+    };
+    assert!(machine.code.blocks[owner].marks.independent());
+    assert!(!machine.code.blocks[target].marks.shared());
+
+    // First link settles the exit through a relative lookup tail instead of
+    // leaving it unlinked forever.
+    assert!(machine.link(owner, BASE + 0x10, ExitKind::Direct));
+    let record = machine.code.blocks.record(owner);
+    assert!(record.linked(0));
+    assert!(!record.chained(0));
+
+    // Subsequent calls (from owner or an alias) see the exit already settled.
+    assert!(!machine.link(owner, BASE + 0x10, ExitKind::Direct));
+    let Ok(Fetched::Block(alias)) = machine.fetch_block(MOVED, false) else {
+        panic!("alias block");
+    };
+    assert!(machine.code.blocks[alias].marks.alias());
+    assert!(!machine.link(alias, MOVED + 0x10, ExitKind::Direct));
+}
+
+struct NoKick;
+impl Kick for NoKick {
+    fn kick(&self, _pe: usize) {}
+}
+
+/// [`two_mappings`], sharing, as PE 0 of a board of two PEs whose code goes
+/// to a ring over `memory`.
+fn board_of_two(memory: &mut [u8]) -> (Machine<FakeHost, NoDevices>, Arc<Hub>) {
+    let mut machine = two_mappings(true);
+    let address = memory.as_mut_ptr() as usize;
+    machine.code = Arc::new(board::Code::new(
+        board::slot_capacity(Some(memory.len())),
+        chain::MIN_LOOKUP_ENTRIES,
+        Some(CodeWindow {
+            exec: address,
+            write: address,
+            bytes: memory.len(),
+        }),
+    ));
+    let hub = Hub::new(2, NoKick);
+    machine.code_hub = Some(Arc::clone(&hub));
+    (machine, hub)
+}
+
+/// Fill the part the code of `slot` lies in, move the ring on and choose
+/// that part to go, as an install of another PE does with the ring full.
+fn choose_part_of(machine: &Machine<FakeHost, NoDevices>, slot: usize) -> u32 {
+    let arena = machine.code.arena.as_ref().expect("an arena");
+    let part = arena.part_of(machine.code.blocks[slot].code.0).unwrap() as u32;
+    let ring = &arena.ring;
+    while let Ok(place) = ring.take(board::YOUNG, 16, 16) {
+        ring.release(place);
+    }
+    let full = ring.head(board::YOUNG);
+    assert_eq!(
+        ring.advance(board::YOUNG, full, &board::Grace::new(1), None),
+        board::Advance::Moved
+    );
+    assert!(ring.choose_part(part));
+    part
+}
+
+/// The run that ended in block `owner` at [`MOVED`]'s page is named by an
+/// alias that serves its exit and is found by nothing else.
+fn ends_in_code_that_went(machine: &mut Machine<FakeHost, NoDevices>, owner: usize) {
+    let (code, targets) = {
+        let block = &machine.code.blocks[owner];
+        let targets: Vec<u64> = block.successors.iter().map(|exit| exit.target.0).collect();
+        (block.code, targets)
+    };
+    let rows: Vec<u64> = row_pcs(machine, owner)
+        .iter()
+        .map(|pc| pc + (MOVED - BASE))
+        .collect();
+    let alias = machine.shared_block(owner, MOVED).unwrap();
+    // The slot may be `owner`'s own, given again.
+    let blocks = &machine.code.blocks;
+    assert_eq!((blocks[alias].pc, blocks[alias].code), (MOVED, code));
+    let moved: Vec<u64> = (blocks[alias].successors.iter())
+        .map(|exit| exit.target.0 - (MOVED - BASE))
+        .collect();
+    assert_eq!(moved, targets);
+    // A fault in it recovers at its own page.
+    assert!(!rows.is_empty());
+    assert_eq!(row_pcs(machine, alias), rows);
+    assert!(!machine.code.blocks.record(alias).live());
+    let counts = machine.statistics.share_aliases;
+    assert_eq!((counts.gone, counts.failed, counts.made), (1, 0, 0));
+    // The next fetch there finds no block of the part that goes.
+    let Ok(Fetched::Block(fetched)) = machine.fetch_block(MOVED, false) else {
+        panic!("a block");
+    };
+    assert_ne!(machine.code.blocks[fetched].code, code);
+    assert!(machine.code.blocks.record(fetched).live());
+}
+
+/// Issue #164: with the code cache full, another PE retired the part this
+/// PE's run was in, and the run's end in shared code stopped the machine.
+#[test]
+fn a_run_that_ends_in_shared_code_another_pe_retired_goes_on() {
+    let mut memory = vec![0u8; 4 * 4096];
+    let (mut machine, hub) = board_of_two(&mut memory);
+    let Ok(Fetched::Block(owner)) = machine.fetch_block(BASE, false) else {
+        panic!("a block");
+    };
+    hub.board.grace.enter(0);
+    let part = choose_part_of(&machine, owner);
+    let range = machine.code.arena.as_ref().expect("an arena").range(part);
+    machine.evict_code(range);
+    assert!(!machine.code.blocks.record(owner).live());
+    ends_in_code_that_went(&mut machine, owner);
+    hub.board.grace.leave(0);
+}
+
+/// The same between the choice of the part and the retirement of its
+/// blocks: the block is still installed, its part takes no more.
+#[test]
+fn a_run_that_ends_in_shared_code_of_a_part_chosen_to_go_goes_on() {
+    let mut memory = vec![0u8; 4 * 4096];
+    let (mut machine, hub) = board_of_two(&mut memory);
+    let Ok(Fetched::Block(owner)) = machine.fetch_block(BASE, false) else {
+        panic!("a block");
+    };
+    hub.board.grace.enter(0);
+    choose_part_of(&machine, owner);
+    assert!(machine.code.blocks.record(owner).live());
+    ends_in_code_that_went(&mut machine, owner);
+    hub.board.grace.leave(0);
 }

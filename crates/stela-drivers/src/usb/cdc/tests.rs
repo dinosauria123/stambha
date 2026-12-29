@@ -60,6 +60,7 @@ fn poisoned_output_refuses_to_rewrite_the_active_dma_buffer() {
             },
             framing: Framing::Ecm,
             mac: Mac([2, 0, 0, 0, 0, 1]),
+            any_station: false,
             receive: dma.allocate(FRAME_BYTES, FRAME_BYTES).unwrap(),
             pending: VecDeque::new(),
             send,
@@ -1157,6 +1158,100 @@ fn rndis_phone_binds_over_its_control_channel_and_moves_packet_messages() {
             model.borrow_mut().push_acl(rndis_packet(&first));
             assert_eq!(link.receive().unwrap(), Some(first));
         }
+    }
+}
+
+/// A phone whose USB tethering is turned on while macOS runs starts over the
+/// service turns' steps with the requests it starts with at boot, and carries
+/// frames for the address macOS already has. Unplugged, it has no carrier
+/// and says it is gone.
+#[test]
+fn rndis_phone_turned_on_after_boot_starts_in_steps_and_takes_macos_s_address() {
+    use crate::net::{Link, Mac};
+    let _clock = crate::test_clock::virtualize();
+    let phone = [0x2a, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let blank = || [vec![9, 2, 9, 0, 0, 42, 0, 0x80, 50]];
+    let mut dma = TestRegion::new(128 * 1024 * 8);
+    let (controller, at_boot) =
+        unconfigured_cancellation_controller_with_configurations(&mut dma, &blank());
+    rndis_answers(&at_boot, phone);
+    let shared = Rc::new(RefCell::new(controller));
+    let mut found = Found::default();
+    bind(
+        &shared,
+        rndis_device(&shared, (0xe0, 1, 3), true),
+        &mut dma,
+        &mut found,
+    );
+    let mut dma = TestRegion::new(128 * 1024 * 8);
+    let (controller, model) =
+        unconfigured_cancellation_controller_with_configurations(&mut dma, &blank());
+    rndis_answers(&model, phone);
+    let shared = Rc::new(RefCell::new(controller));
+    let device = rndis_device(&shared, (0xe0, 1, 3), true);
+    let (mut found, steps) = model::bind_after_boot(&shared, &device, &mut dma);
+    assert!(found.failures.is_empty(), "{:?}", found.failures);
+    assert!(found.unused.is_empty(), "{:?}", found.unused);
+    assert!(steps > 9, "{steps} steps for nine control transfers");
+    let requests = |model: &Rc<RefCell<CancelModel>>| -> Vec<[u8; 8]> {
+        model
+            .borrow()
+            .setup
+            .iter()
+            .map(|(setup, _)| *setup)
+            .collect()
+    };
+    assert_eq!(requests(&model), requests(&at_boot));
+    let link = &mut found.links[0];
+    assert_eq!(link.tethering.as_deref(), Some("samsung SM-G991B"));
+    assert!(link.carrier() && !link.gone());
+    let macos = Mac([2, 0, 0, 0, 0, 9]);
+    assert!(link.adopts_station() && link.adopt_station(macos));
+    assert_eq!(link.mac(), macos);
+    let frame: Vec<u8> = (0..60).collect();
+    link.transmit(&frame).unwrap();
+    assert_eq!(model.borrow().outgoing, [rndis_packet(&frame)]);
+    model.borrow_mut().push_acl(rndis_packet(&frame));
+    assert_eq!(link.receive().unwrap(), Some(frame));
+    model::retire(&shared, &device);
+    assert!(link.gone() && !link.carrier());
+}
+
+/// A CDC Ethernet function that arrives after boot is asked for every frame,
+/// so it carries macOS's address; one bound at boot keeps its own.
+#[test]
+fn cdc_adapter_after_boot_passes_frames_for_every_address() {
+    use crate::net::Link;
+    let _clock = crate::test_clock::virtualize();
+    for late in [false, true] {
+        let mut dma = TestRegion::new(128 * 1024 * 8);
+        let (controller, model) = unconfigured_cancellation_controller_with_configurations(
+            &mut dma,
+            &[vec![9, 2, 9, 0, 0, 42, 0, 0x80, 50]],
+        );
+        model.borrow_mut().descriptors = vec![(STRING_DESCRIPTOR, 1, cdc_mac_descriptor())];
+        let shared = Rc::new(RefCell::new(controller));
+        let device = cdc_device(&shared, None);
+        let found = match late {
+            true => model::bind_after_boot(&shared, &device, &mut dma).0,
+            false => {
+                let mut found = Found::default();
+                bind(&shared, device, &mut dma, &mut found);
+                found
+            }
+        };
+        assert!(found.failures.is_empty(), "{:?}", found.failures);
+        assert_eq!(found.links.len(), 1);
+        assert_eq!(found.links[0].adopts_station(), late);
+        let filter = FILTER | if late { PROMISCUOUS } else { 0 };
+        assert!(
+            model
+                .borrow()
+                .setup
+                .iter()
+                .any(|(request, _)| request[1] == SET_ETHERNET_PACKET_FILTER
+                    && request[2] == filter as u8)
+        );
     }
 }
 

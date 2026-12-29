@@ -275,6 +275,20 @@ pub fn mask_line(line: &str) -> Cow<'_, str> {
             };
             continue;
         }
+        // macOS names the computer in `message from root@<name>.local`.
+        const ROOT: &str = "root@";
+        if word_start && bytes[at..].starts_with(ROOT.as_bytes()) {
+            let start = at + ROOT.len();
+            let end = bytes[start..]
+                .iter()
+                .position(|&byte| byte.is_ascii_whitespace() || matches!(byte, b'.' | b':' | b')'))
+                .map_or(bytes.len(), |end| start + end);
+            at = match end > start && !is_tag(&line[start..end]) {
+                true => replace(start, end, &Name(&line[start..end])),
+                false => end,
+            };
+            continue;
+        }
         if let Some(folder) = ACCOUNT_FOLDERS.iter().find(|folder| {
             bytes
                 .get(at..at + folder.len())
@@ -431,6 +445,16 @@ mod tests {
         assert_eq!(Name("Someones-MacBook").to_string(), tag);
         assert_ne!(Name("Other-MacBook").to_string(), tag);
         assert_eq!(Name("").to_string(), "none");
+    }
+
+    #[test]
+    fn the_computers_name_after_root_is_masked() {
+        let name = Name("Someones-MacBook");
+        let line = "shutdown[91]: message from root@Someones-MacBook.local at 10:26";
+        let masked = format!("shutdown[91]: message from root@{name}.local at 10:26");
+        assert_eq!(mask_line(line), masked);
+        // Masked again it stays.
+        assert_eq!(mask_line(&masked), masked);
     }
 
     #[test]

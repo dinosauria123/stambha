@@ -523,6 +523,11 @@ impl Framebuffer {
         self.encoding.encode((red << 16) | (green << 8) | blue)
     }
 
+    /// One pixel, `colour` with blue in the low byte.
+    pub fn set_pixel(&self, x: usize, y: usize, colour: u32) {
+        self.rectangle(x, y, 1, 1, self.encoding.encode(colour));
+    }
+
     /// Fill `width` by `height` pixels from (`x`, `y`), cut to the mode's
     /// visible rows and columns.
     pub fn rectangle(&self, x: usize, y: usize, width: usize, height: usize, value: u32) {

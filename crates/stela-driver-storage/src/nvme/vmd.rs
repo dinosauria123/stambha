@@ -48,13 +48,14 @@ pub fn block(error: Error) -> BlockError {
         Error::Readback => Protocol("VMD hierarchy register did not read back as written"),
         Error::Mapping => Protocol("VMD hierarchy register window not mapped"),
         Error::Quarantined => Protocol("VMD hierarchy quarantined after a fault"),
-        // Kept whole: which child, which register and what it still reads.
-        Error::UnstoppedChild { .. } => BlockError::Vmd(error),
+        // Kept whole: which child, and which register and what it still
+        // reads, or which check of its BAR, window or buses and the values.
+        Error::UnstoppedChild { .. } | Error::Unroutable { .. } => BlockError::Vmd(error),
         Error::UnsupportedDevice => {
             Unsupported("VMD endpoint or a function on its path is not one this driver takes")
         }
         Error::InvalidResource => {
-            Unsupported("VMD endpoint BAR, bridge window or bus range does not route")
+            Unsupported("VMD host's own BARs, windows or buses changed or cannot be used")
         }
         Error::Address => Unsupported("VMD child address outside the hierarchy's buses"),
         Error::Capability => Unsupported("VMD hierarchy capability list malformed"),

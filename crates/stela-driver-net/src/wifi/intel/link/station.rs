@@ -89,6 +89,9 @@ const MANAGEMENT_TID: u8 = 15;
 /// switching, Multiple BSSID, operating mode notifications and the largest
 /// count of MSDUs in an A-MSDU.
 const EXTENDED_CAPABILITIES: [u8; 9] = [4, 0, 0x40, 0, 0, 0, 0, 0xc0, 1];
+/// The same without Multiple BSSID, which iwlmvm gives a radio with HE alone
+/// (`SUPPORTS_MULTI_BSSID`).
+const EXTENDED_CAPABILITIES_WITHOUT_HE: [u8; 9] = [4, 0, 0, 0, 0, 0, 0, 0xc0, 1];
 /// `IWL_MVM_MISSED_BEACONS_THRESHOLD_LONG`.
 const MISSED_BEACONS: u32 = 19;
 /// `IWL_MVM_MISSED_BEACONS_SINCE_RX_THOLD`.
@@ -418,6 +421,17 @@ impl Client {
         }
     }
 
+    /// Name once why the station refused a frame.
+    fn refused_frame(&mut self, error: &station::Error) {
+        const REFUSED: &str = "a management frame the station refuses";
+        if !self.reported.contains(&REFUSED) {
+            self.reported.push(REFUSED);
+            self.events.push_back(keeper::Event::Notice(format!(
+                "iwlwifi unsupported: {REFUSED}: {error:?}"
+            )));
+        }
+    }
+
     fn command(&mut self, id: command::Id, bytes: Vec<u8>) {
         self.steps.push_back(Step::Command {
             id,
@@ -433,6 +447,60 @@ impl Client {
     /// Whether anything the keeper's next step must follow is outstanding.
     fn keys_settled(&self) -> bool {
         self.keys.iter().all(|key| key.acknowledged)
+    }
+
+    /// Authorizes the station's port on the PTK and, for each link, the
+    /// newest group key of its AP.
+    #[expect(
+        clippy::result_large_err,
+        reason = "preserve complete typed PCI and timing causes without allocating on recovery or refusal"
+    )]
+    fn authorize_keys(&mut self, context: &AssociationContext, epoch: u64) -> Result<(), Error> {
+        let ptk = self
+            .keys
+            .iter()
+            .find(|key| key.pairwise)
+            .ok_or(Error::Refused("no pairwise key"))?;
+        let links = self
+            .station
+            .on_air()
+            .map(|link| {
+                let gtk = self
+                    .keys
+                    .iter()
+                    .rev()
+                    .find(|key| !key.pairwise && key.ap == link.ap)
+                    .ok_or(Error::Refused("no group key"))?;
+                Ok((&ptk.slot, &gtk.slot))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        if self.station.requires_protected_management() {
+            self.station
+                .authorize_protected_port(context, epoch, &links)
+        } else {
+            self.station.authorize_port(epoch, &links)
+        }
+        .map_err(Error::Station)
+    }
+
+    /// mac80211 keeps the AP's station authorized across a rekey; the station
+    /// layer authorizes one PTK and a GTK for each link, which newer keys
+    /// leave behind. Without this the frames under the first new group key
+    /// were refused, and with the second, which takes the first one's index,
+    /// all data was, both ways, on a link that still looked up (an AX201 on
+    /// an EliteBook 840 G7, 70 minutes into its start). The keeper installs a
+    /// key only from an authenticated handshake.
+    fn authorize_renewed_keys(&mut self) {
+        if !self.port_open || !self.keys_settled() {
+            return;
+        }
+        let (Some(epoch), Some(context)) = (self.station.association_epoch(), self.context.clone())
+        else {
+            return;
+        };
+        if self.authorize_keys(&context, epoch).is_err() {
+            self.unsupported("the port on the keys of a rekey");
+        }
     }
 
     /// The way down finished.
@@ -1037,6 +1105,7 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
                     .complete_install(*ticket, InstallOutcome::Accepted)
                     .map_err(Error::Key)?;
                 key.acknowledged = true;
+                client.authorize_renewed_keys();
             }
             Then::Authorized => {
                 client.port_open = true;
@@ -1064,10 +1133,7 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
                     // mac80211 drops a frame the station cannot use; the
                     // exchange it answers retries or times out.
                     Ok(normalized) => match self.frame(normalized, &observed.metadata(), now) {
-                        Err(Error::Station(_)) => {
-                            self.client
-                                .unsupported("a management frame the station refuses");
-                        }
+                        Err(Error::Station(error)) => self.client.refused_frame(&error),
                         result => result?,
                     },
                     Err(_) => self.client.unsupported("an MPDU the receive path refuses"),
@@ -2071,7 +2137,7 @@ struct Device {
 /// them.
 fn capability_elements(band: Band, device: Device, widest: phy::Width) -> Vec<u8> {
     let mut elements = probe_elements(band, device, widest);
-    if device.family == Family::Ax200 {
+    if device.family == Family::Ax200 && device.radio != Rf::Jf {
         // `iwl_vendor_caps`: Intel's capabilities, with improved HE feedback.
         elements.extend_from_slice(&[221, 6, 0x00, 0x17, 0x35, 8, 1, 0]);
     }
@@ -2134,7 +2200,14 @@ fn probe_elements(band: Band, device: Device, widest: phy::Width) -> Vec<u8> {
     if band != Band::Ghz6 {
         element(45, &ht);
     }
-    element(127, &EXTENDED_CAPABILITIES);
+    element(
+        127,
+        if radio == Rf::Jf {
+            &EXTENDED_CAPABILITIES_WITHOUT_HE
+        } else {
+            &EXTENDED_CAPABILITIES
+        },
+    );
     if band == Band::Ghz5 {
         let mut vht = [0; 12];
         let capability: u32 = 2 // 11454-byte MPDUs
@@ -2154,14 +2227,18 @@ fn probe_elements(band: Band, device: Device, widest: phy::Width) -> Vec<u8> {
         vht[8..10].copy_from_slice(&map.to_le_bytes());
         element(191, &vht);
     }
-    elements.extend(he::capability(
-        band,
-        family,
-        radio,
-        two_streams,
-        wide,
-        eht.is_some(),
-    ));
+    // `iwl_init_sbands` gives HE to a band where NVM has `sku_cap_11ax_enable`;
+    // no radio before HR has it.
+    if radio != Rf::Jf {
+        elements.extend(he::capability(
+            band,
+            family,
+            radio,
+            two_streams,
+            wide,
+            eht.is_some(),
+        ));
+    }
     if band == Band::Ghz6 {
         elements.extend(he::six_ghz_capability(tx, rx));
     }
@@ -2191,7 +2268,8 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
     }
 
     /// The widest channel `band` offers this device. 320 MHz is EHT's, and
-    /// 6 GHz's alone.
+    /// 6 GHz's alone. A product with `bw_limit` 80 has no 160 MHz whatever the
+    /// channels' flags say.
     fn widest(&self, band: Band) -> phy::Width {
         let open = |closed: u32| {
             self.client
@@ -2200,7 +2278,7 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
                 .any(|(channel, flags)| channel.band == band && flags & closed == 0)
         };
         let eht = self.eht.is_some_and(EhtLimits::reaches_320);
-        if !open(NO_160MHZ) {
+        if self.restart.profile.stops_at_80() || !open(NO_160MHZ) {
             phy::Width::Mhz80
         } else if eht && band == Band::Ghz6 && open(NO_160MHZ | NO_320MHZ) {
             phy::Width::Mhz320
@@ -2715,42 +2793,13 @@ impl<Q: BootIo, B: BiosIo> Radio for Wifi<Q, B> {
         Ok(installed)
     }
 
-    #[expect(
-        clippy::result_large_err,
-        reason = "preserve complete typed PCI and timing causes without allocating on recovery or refusal"
-    )]
     fn authorize_port(&mut self, epoch: u64) -> Result<(), Error> {
         let client = &mut self.client;
         if !client.keys_settled() || !client.idle() {
             return Err(Error::Pending);
         }
         let context = client.context.clone().ok_or(Error::Refused("no context"))?;
-        let ptk = client
-            .keys
-            .iter()
-            .find(|key| key.pairwise)
-            .ok_or(Error::Refused("no pairwise key"))?;
-        let links = client
-            .station
-            .on_air()
-            .map(|link| {
-                let gtk = client
-                    .keys
-                    .iter()
-                    .rev()
-                    .find(|key| !key.pairwise && key.ap == link.ap)
-                    .ok_or(Error::Refused("no group key"))?;
-                Ok((&ptk.slot, &gtk.slot))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        if client.station.requires_protected_management() {
-            client
-                .station
-                .authorize_protected_port(&context, epoch, &links)
-        } else {
-            client.station.authorize_port(epoch, &links)
-        }
-        .map_err(Error::Station)?;
+        client.authorize_keys(&context, epoch)?;
         let stage = core::mem::replace(&mut self.stage, Stage::Moving);
         let Stage::Ready(mut queue) = stage else {
             self.stage = stage;
@@ -2859,8 +2908,15 @@ impl<Q: BootIo, B: BiosIo> Wifi<Q, B> {
         };
         let peer =
             commands::station_config(peer_version, peer_state(context, explicit_mfp, true, seat));
+        let bssid = context.bssid().0;
         let client = &mut self.client;
         client.command(commands::BEACON_FILTER, commands::beacon_filter(filter));
+        // Group-addressed frames for the guest bridged on this station: its
+        // IPv6 neighbor solicitations go to addresses the host never joins.
+        client.command(
+            commands::MULTICAST_FILTER,
+            commands::multicast_filter(bssid),
+        );
         client.command(commands::MAC_CONFIG, commands::mac_config(mac_version, mac));
         client.command(commands::STATION_CONFIG, peer);
         client.steps.push_back(Step::Command {

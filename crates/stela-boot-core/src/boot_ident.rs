@@ -8,6 +8,7 @@
 //! The parts come from the code that learns them, each a short text kept
 //! without the heap ([`Part`]); a part no code has set reads `-`. None
 //! holds a serial number, an address or a name of the person or the PC.
+use alloc::format;
 use alloc::string::String;
 use core::fmt::{self, Write as _};
 
@@ -92,6 +93,16 @@ pub struct Ident<'a> {
     pub disk: &'a str,
 }
 
+/// ` build="…"` for the boot's marker line: the name `STELA_BUILD` gave this
+/// build (`0.6.7-beta.2, release/0.6.7 69a99654a`), and nothing for a build
+/// without one. A quote or a line break in it would end the field early.
+pub fn build_note(name: Option<&str>) -> String {
+    match name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => format!(" build=\"{}\"", name.replace(['"', '\r', '\n'], " ")),
+        None => String::new(),
+    }
+}
+
 /// `BOOT IDENT version=… boot=… cpu="…" gpu="…" display="…" network="…"
 /// disk="…"`.
 pub fn line(ident: &Ident<'_>) -> String {
@@ -111,6 +122,17 @@ pub fn line(ident: &Ident<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_marker_line_names_a_build_that_has_a_name() {
+        assert_eq!(
+            build_note(Some("0.6.7-beta.2, release/0.6.7 69a99654a")),
+            " build=\"0.6.7-beta.2, release/0.6.7 69a99654a\""
+        );
+        assert_eq!(build_note(Some("a\"b\nc")), " build=\"a b c\"");
+        assert_eq!(build_note(Some("  ")), "");
+        assert_eq!(build_note(None), "");
+    }
 
     #[test]
     fn the_line_names_each_part_and_an_unset_one_reads_as_none() {

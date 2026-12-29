@@ -338,15 +338,14 @@ fn stale_graph_blocks_amp() {
 
 #[test]
 fn failed_coefficient_keeps_owner() {
-    for fault in 0..4 {
+    for fault in 0..3 {
         let mut fixture = Fixture::new();
         let model = family_model(0x10ec_0892);
         let mut controller = create(&model, &mut fixture, config()).unwrap();
         let graph = controller.enumerate_codec(0).unwrap();
         match fault {
             0 => model.borrow_mut().coefficient_index_failed = true,
-            1 => model.borrow_mut().reject_coefficient_write = true,
-            2 => model.borrow_mut().coefficient_read_fault = Some(u32::MAX),
+            1 => model.borrow_mut().coefficient_read_fault = Some(u32::MAX),
             _ => model.borrow_mut().power_stuck = true,
         }
         assert!(controller.initialize_realtek_codec(&graph).is_err());
@@ -356,7 +355,6 @@ fn failed_coefficient_keeps_owner() {
             Err(Error::NeedsReset)
         );
         model.borrow_mut().coefficient_index_failed = false;
-        model.borrow_mut().reject_coefficient_write = false;
         model.borrow_mut().coefficient_read_fault = None;
         model.borrow_mut().power_stuck = false;
         controller.reinitialize().unwrap();

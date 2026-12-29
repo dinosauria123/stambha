@@ -252,6 +252,8 @@ fn a_wifi_network_requires_an_rtl8822cs_image_under_the_chips_binding() {
 #[test]
 fn a_wifi_network_requires_every_image_an_intel_device_can_select() {
     for (device, names) in [
+        (0x3165, &["iwlwifi-7265D-29.ucode"][..]),
+        (0x3166, &["iwlwifi-7265D-29.ucode"][..]),
         (0x2723, &["iwlwifi-cc-a0-77.ucode"][..]),
         (
             0x2725,
@@ -267,12 +269,16 @@ fn a_wifi_network_requires_every_image_an_intel_device_can_select() {
                 "iwlwifi-Qu-b0-hr-b0-77.ucode",
                 "iwlwifi-Qu-c0-hr-b0-77.ucode",
                 "iwlwifi-QuZ-a0-hr-b0-77.ucode",
+                "iwlwifi-Qu-b0-jf-b0-77.ucode",
+                "iwlwifi-Qu-c0-jf-b0-77.ucode",
+                "iwlwifi-QuZ-a0-jf-b0-77.ucode",
             ][..],
         ),
         (
             0x51f0,
             &[
                 "iwlwifi-so-a0-hr-b0-89.ucode",
+                "iwlwifi-so-a0-jf-b0-77.ucode",
                 "iwlwifi-so-a0-gf-a0-89.ucode",
                 "iwlwifi-so-a0-gf-a0.pnvm",
                 "iwlwifi-ma-b0-gf-a0-89.ucode",
@@ -323,7 +329,7 @@ fn a_wifi_network_requires_every_image_an_intel_device_can_select() {
             Plan::select(&inventory).unwrap();
         }
     }
-    assert_eq!(listed, 26);
+    assert_eq!(listed, 28);
 }
 
 const RTL8852C_IMAGE: &str = "rtw89/rtw8852c_fw-2.bin";
@@ -481,6 +487,10 @@ fn rtl8852cu_bluetooth_requests_bind_btrtls_two_images_and_the_linked_config() {
                 ("rtl_bt/rtl8852cu_fw_v2.bin", 112953),
                 ("rtl_bt/rtl8852cu_fw.bin", 113336),
                 ("rtl_bt/rtl8761bu_config.bin", 6),
+                ("rtl_bt/rtl8761bu_fw.bin", 44484),
+                ("rtl_bt/rtl8822b_fw.bin", 51176),
+                ("rtl_bt/rtl8822b_config.bin", 14),
+                ("rtl_bt/rtl8852bu_fw.bin", 129733),
             ]
         );
     }
@@ -532,6 +542,129 @@ fn rtl8852cu_bluetooth_requests_bind_btrtls_two_images_and_the_linked_config() {
     for request in &refused {
         assert!(recipe(request).is_none(), "{request:?}");
     }
+}
+
+/// Every Realtek chip the driver takes gets its image and config from what
+/// it reads of itself, and no chip gets another's.
+#[test]
+fn each_realtek_bluetooth_chip_binds_its_own_image_and_config() {
+    let chips = [
+        (
+            "v1",
+            "usb:0bda:8771:0200",
+            "hci-0a-000b:lmp-0a-8761",
+            "8761-none",
+            "rtl8761bu",
+            "rtl8761bu",
+        ),
+        (
+            "v1",
+            "usb:0b05:185c:0110",
+            "hci-07-000b:lmp-07-8822",
+            "8822-0002",
+            "rtl8822b",
+            "rtl8822b",
+        ),
+        (
+            "v2",
+            "usb:0bda:b85b:0000",
+            "hci-0b-000b:lmp-0b-8852",
+            "8852-none",
+            "rtl8852bu",
+            "rtl8761bu",
+        ),
+    ];
+    for (index, (container, hardware, version, register, stem, config)) in
+        chips.into_iter().enumerate()
+    {
+        let driver = format!("realtek-bluetooth-usb-epatch-{container}");
+        let label = |register: &str| {
+            format!(
+                "epatch-{container}:{version}:manufacturer-005d:register-{register}:rom-01:security-00-00"
+            )
+        };
+        let member = |name: &str, register: &str| {
+            recipe(&request(&driver, name, hardware, &label(register)))
+                .map(|recipe| recipe.image.member)
+        };
+        let image = format!("rtl_bt/{stem}_fw.bin");
+        assert_eq!(member(&image, register), Some(image.as_str()));
+        assert_eq!(
+            member(&format!("rtl_bt/{stem}_config.bin"), register),
+            Some(format!("rtl_bt/{config}_config.bin").as_str())
+        );
+        // An 8822E, or an 8822 without its revision.
+        assert_eq!(member(&image, "8822-000e"), None);
+        assert_eq!(member(&image, "8822-none"), None);
+        for (other, chip) in chips.iter().enumerate() {
+            if other != index {
+                assert_eq!(member(&format!("rtl_bt/{}_fw.bin", chip.4), register), None);
+            }
+        }
+        assert_eq!(member("rtl_bt/rtl8852cu_fw_v2.bin", register), None);
+    }
+}
+
+/// The Intel controllers the driver takes by USB ID and had no file for:
+/// the AX210 and BE200 (TLV), the 9260's two revisions, the 8265 and 8260.
+#[test]
+fn each_listed_intel_bluetooth_controller_has_its_files() {
+    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let tlv = format!("tlv-v1:sha256:{digest}");
+    let rsa = |head: &str| {
+        format!(
+            "37:{head}:otp-00-00-00:key-00-00:locks-00-00-00:min-00-00-00:loader-01-1e-1a-00:unlock-00"
+        )
+    };
+    for (driver, usb, revision, stem) in [
+        (
+            "intel-bluetooth-usb-tlv",
+            "0032",
+            tlv.clone(),
+            "ibt-0041-0041",
+        ),
+        ("intel-bluetooth-usb-tlv", "0036", tlv, "ibt-0291-0291"),
+        (
+            "intel-bluetooth-usb-rsa",
+            "0025",
+            rsa("12:10:01:dev-0005"),
+            "ibt-18-16-1",
+        ),
+        (
+            "intel-bluetooth-usb-rsa",
+            "0025",
+            rsa("12:00:01:dev-0005"),
+            "ibt-18-0-1",
+        ),
+        (
+            "intel-bluetooth-usb-rsa",
+            "0a2b",
+            rsa("0c:10:00:dev-0010"),
+            "ibt-12-16",
+        ),
+        (
+            "intel-bluetooth-usb-rsa",
+            "0a2b",
+            rsa("0b:10:00:dev-0005"),
+            "ibt-11-5",
+        ),
+    ] {
+        for suffix in ["sfi", "ddc"] {
+            let name = format!("intel/{stem}.{suffix}");
+            let request = request(driver, &name, &format!("usb:8087:{usb}:0001"), &revision);
+            assert_eq!(
+                recipe(&request).map(|recipe| recipe.image.member),
+                Some(name.as_str())
+            );
+        }
+    }
+    let wrong = request(
+        "intel-bluetooth-usb-rsa",
+        "intel/ibt-12-16.sfi",
+        "usb:8087:0a2b:0001",
+        &rsa("0c:10:00:dev-0011"),
+    );
+    assert!(recipe(&wrong).is_none());
 }
 
 /// An RTL8852CE combo's RTL_CHIP_SUBVER reads 0xbeef (TUF A16 FA608PP,

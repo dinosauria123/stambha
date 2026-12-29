@@ -30,7 +30,10 @@
 //! ([`Machine::shared_block`]): the slot of that code at that page, made
 //! now if the code has none there. Every alias joins its owner's arena part
 //! list, so it goes with its code; its fault rows are the owner's moved to
-//! its page.
+//! its page. A run may outlast its code's part: another PE chose the part to
+//! go while this one ran in it. The alias that names such a run is retired
+//! from its start: no fetch, lookup or link finds it, and it serves the
+//! run's exit or fault alone, as a block retired under a PE does.
 use super::*;
 
 /// What a block's slot is besides its code ([`Block::marks`]).
@@ -78,14 +81,57 @@ impl Marks {
 /// at, owners among them; read and written under its own lock, inside a
 /// shard's when both are held. An entry may outlive its slot: each is
 /// checked against the slot's block before it is used.
-#[derive(Default)]
 pub(super) struct Table {
     slots: BTreeMap<(usize, u64), u32>,
     owners: BTreeMap<usize, u32>,
+    /// Number of `slots` entries at which dead entries are next swept,
+    /// growing geometrically with live size so a large live working set
+    /// never triggers an O(N) sweep on every alias insert.
+    next_prune: usize,
 }
 
-/// Entries past which [`Table`] drops those whose slots went.
-const TABLE_BOUND: usize = 1 << 16;
+impl Default for Table {
+    fn default() -> Self {
+        Self {
+            slots: BTreeMap::new(),
+            owners: BTreeMap::new(),
+            next_prune: TABLE_BOUND,
+        }
+    }
+}
+
+impl Table {
+    /// Drop entries whose slots are no longer installed once `slots` reaches
+    /// `next_prune`, then advance `next_prune` geometrically above the
+    /// surviving live count. Returns whether a sweep ran.
+    pub(super) fn prune_if_needed(&mut self, blocks: &board::Blocks) -> bool {
+        if self.slots.len() < self.next_prune {
+            return false;
+        }
+        self.slots
+            .retain(|_, slot| blocks.installed(*slot as usize).is_some());
+        self.owners
+            .retain(|_, slot| blocks.installed(*slot as usize).is_some());
+        self.next_prune = self.slots.len().saturating_mul(2).max(TABLE_BOUND);
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_seed(&mut self, count: usize, slot: u32) {
+        for i in 0..count {
+            self.slots.insert((i, 0), slot);
+            self.owners.insert(i, slot);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_state(&self) -> (usize, usize, usize) {
+        (self.slots.len(), self.owners.len(), self.next_prune)
+    }
+}
+
+/// Minimum `slots` entries before [`Table`] sweeps dead slots.
+pub(super) const TABLE_BOUND: usize = 1 << 16;
 
 /// What sharing did, for the beat's log (`PES SHARE ALIASES`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -109,9 +155,13 @@ pub struct ShareAliasCounts {
     pub shared_fetches: u64,
     pub made: u64,
     pub unindexed: u64,
-    /// Aliases that could not be made (no slot, the owner went): the fetch
-    /// compiled its own block, or the run's exit stopped the engine.
+    /// Aliases that could not be made (no slot, or at a fetch the owner
+    /// went): the fetch compiled its own block, or the run's exit stopped
+    /// the engine.
     pub failed: u64,
+    /// Runs that ended in shared code whose part went meanwhile, named by
+    /// an alias that served their exit alone.
+    pub gone: u64,
     /// Blocks installed as owners, and those compiled position independent
     /// that are not (a native completion, a stored form).
     pub owners: u64,
@@ -127,6 +177,7 @@ impl ShareAliasCounts {
         self.made += other.made;
         self.unindexed += other.unindexed;
         self.failed += other.failed;
+        self.gone += other.gone;
         self.owners += other.owners;
         self.unshared += other.unshared;
     }
@@ -329,10 +380,18 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// alias, in its page's place: its successors and fault rows moved to
     /// `pc`'s page, in its owner's arena part list, indexed unless the
     /// index holds another block of its key there (for `fetch`, that block
-    /// is returned instead). `None` when no slot is left or the code went.
+    /// is returned instead). `None` when no slot is left, or when the code
+    /// went and it is for `fetch`. A run's end (not `fetch`) in code that
+    /// went takes the slot all the same, retired and in no list: the slot
+    /// `source` keeps its block and rows until this PE's section ends.
     fn make_alias(&mut self, source: usize, pc: u64, fetch: bool) -> Result<Option<usize>, Stop> {
         let shared = Arc::clone(&self.code);
-        let Some(block) = shared.blocks.installed(source) else {
+        let incarnation = shared.blocks.record(source).incarnation();
+        let block = match fetch {
+            true => shared.blocks.installed(source),
+            false => shared.blocks.get(source),
+        };
+        let Some(block) = block else {
             return Ok(None);
         };
         let (code, physical, variant) = (block.code, block.physical, block.variant);
@@ -345,17 +404,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
         let Some(rows) = rows else {
             return Ok(None);
         };
-        let slot = match self.take_slot() {
-            Some(slot) => slot,
-            None => match self.retire_for_slot() {
-                Some(slot) => slot,
-                None => return Ok(None),
-            },
-        };
-        let Some(block) = shared.blocks.installed(source) else {
-            self.release_alias(slot);
-            return Ok(None);
-        };
+        // Everything `source`'s slot holds is read before a slot is taken:
+        // that may wait outside this PE's section, and another PE may give
+        // `source`'s slot its next block then.
         let mut successors = core::mem::take(&mut self.successor_scratch);
         successors.clear();
         successors.extend(block.successors.iter().map(|exit| Successor {
@@ -379,6 +430,10 @@ impl<H: Host, D: Devices> Machine<H, D> {
             hle: None,
             tier2: false,
         };
+        let Some(slot) = self.take_slot().or_else(|| self.retire_for_slot()) else {
+            self.successor_scratch = successors;
+            return Ok(None);
+        };
         if let Some(old) = shared.blocks.vacate(slot) {
             self.keep_successor_box(old.successors);
         }
@@ -396,41 +451,42 @@ impl<H: Host, D: Devices> Machine<H, D> {
         let held = cache.index.get(&shared.blocks, pc, physical, variant);
         if fetch && let Some(held) = held {
             drop(cache);
-            self.release_alias(slot);
+            self.release_alias(slot, false);
             return Ok(Some(held));
         }
         // The code is still its source's, in a part a retirement has not
         // chosen: listed under the part lists' lock, as an install is.
-        let listed = shared
-            .blocks
-            .installed(source)
-            .is_some_and(|block| block.code == code)
-            && {
-                let mut code_slots = shared
-                    .code_slots
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                let live = match &shared.arena {
-                    Some(arena) => arena
-                        .part_of(code.0)
-                        .is_some_and(|part| arena.ring.part_live(part)),
-                    None => true,
-                };
-                if live {
-                    code_slots.record(code.0, slot, || {
-                        shared
-                            .arena
-                            .as_ref()
-                            .map(board::Arena::partitions)
-                            .or_else(|| self.host.code_partitions())
-                    });
-                }
-                live
+        let held_source = shared.blocks.record(source);
+        let listed = held_source.live() && held_source.incarnation() == incarnation && {
+            let mut code_slots = shared
+                .code_slots
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let live = match &shared.arena {
+                Some(arena) => arena
+                    .part_of(code.0)
+                    .is_some_and(|part| arena.ring.part_live(part)),
+                None => true,
             };
+            if live {
+                code_slots.record(code.0, slot, || {
+                    shared
+                        .arena
+                        .as_ref()
+                        .map(board::Arena::partitions)
+                        .or_else(|| self.host.code_partitions())
+                });
+            }
+            live
+        };
         if !listed {
             drop(cache);
-            self.release_alias(slot);
-            return Ok(None);
+            self.release_alias(slot, !fetch);
+            if fetch {
+                return Ok(None);
+            }
+            self.statistics.share_aliases.gone += 1;
+            return Ok(Some(slot));
         }
         if held.is_none() {
             cache.index.insert(&shared.blocks, slot);
@@ -442,14 +498,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 .aliases
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if table.slots.len() > TABLE_BOUND {
-                table
-                    .slots
-                    .retain(|_, slot| shared.blocks.installed(*slot as usize).is_some());
-                table
-                    .owners
-                    .retain(|_, slot| shared.blocks.installed(*slot as usize).is_some());
-            }
+            table.prune_if_needed(&shared.blocks);
             table.slots.insert((code.0, pc & !PAGE), slot as u32);
         }
         drop(cache);
@@ -457,10 +506,12 @@ impl<H: Host, D: Devices> Machine<H, D> {
         Ok(Some(slot))
     }
 
-    /// Give back `slot`, filled for an alias that was never published.
-    fn release_alias(&mut self, slot: usize) {
+    /// Give back `slot`, filled for an alias that was never published. With
+    /// `ends`, the run that just ended is named by it: its rows stay with
+    /// its block until the slot takes its next, as a retired block's do.
+    fn release_alias(&mut self, slot: usize, ends: bool) {
         let shared = Arc::clone(&self.code);
-        if shared.blocks.record(slot).live() {
+        if !ends {
             shared.blocks.record(slot).mark_lost();
             shared.blocks.recovery().remove(&slot);
         }

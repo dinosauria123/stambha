@@ -47,7 +47,7 @@ use core::{
     cell::{Cell, RefCell},
     ffi::{c_char, c_void},
     ptr::{self, NonNull},
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use stela_boot_core::{
     acpi_hardware::{self as hardware_mode, Admit, EcGovernor, SciGovernor},
@@ -91,6 +91,10 @@ const HEADER: usize = 16;
 /// rather than a stop. Linux has no such bound; it has ACPICA's 30 s per
 /// While loop, which nested methods and repeated loops add up past.
 const AML_BOUND_MS: u32 = 10_000;
+
+/// The milliseconds AML's Sleep asked for so far, each of which the boot
+/// processor spins through.
+static SLEPT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// `call` into the firmware's AML under [`AML_BOUND_MS`], and whether it
 /// finished within it. Past it, the methods running end with errors
@@ -329,6 +333,28 @@ impl Provider {
         value: u64,
     ) -> bool {
         if !self.config_writes.get() {
+            // Runtime AMD AML (`\_SB.ALIB`, e.g. from `AC0._PSR`) uses the AMD
+            // Root Complex Host Bridge (`00:00.0`) SMN indirect registers
+            // `0xA0`/`0xA4` to notify SMU of AC/DC state. Admit only that exact
+            // verified pair, in one 32-bit access, once the census is taken: a
+            // 64-bit one at `0xA4` would write its first half and then be
+            // refused. Refuse every other ECAM write.
+            if bytes == 4
+                && !pci.before_census()
+                && ecam_memory::write(
+                    &self.ecam,
+                    physical,
+                    bytes,
+                    value,
+                    |address, offset, width, piece| {
+                        pci.write_amd_root_smn(address, offset, width, piece)
+                            .map_err(|error| (address, offset, error))
+                    },
+                )
+                .is_ok()
+            {
+                return true;
+            }
             self.report(
                 Gap::EcamWrite,
                 format_args!(
@@ -485,6 +511,7 @@ impl Provider {
     /// through it, as through the drivers' own waits: a table load that
     /// sleeps for seconds showed a still screen, which reads as a hang.
     fn milliseconds(&self, milliseconds: u64) {
+        SLEPT_MS.fetch_add(milliseconds, Ordering::Relaxed);
         let start = host::rdtsc();
         let ticks = self.tsc_hz / 1000 * milliseconds;
         while host::rdtsc().wrapping_sub(start) < ticks {
@@ -1241,9 +1268,15 @@ pub struct HostAcpi {
             stela_drivers::platform::acpi::Notification<'static>,
         )>,
     >,
+    /// The EC's panel backlight behind NVIDIA's WMI brightness method,
+    /// which takes the brightness keys before ACPI video and the GPU's own
+    /// ([`Self::attach_backlights`]).
+    wmi_ec: RefCell<Option<stela_drivers::platform::nvidia_wmi_ec::EcBacklight<'static>>>,
     ec_pending: Cell<bool>,
     /// The EC's query budget and failure breaker, from its first event.
     ec_governor: RefCell<Option<EcGovernor>>,
+    /// When a failed EC is tried again ([`Self::recover_ec`]).
+    ec_recovery: Cell<hardware_mode::EcRecovery>,
     hardware: AtomicBool,
     ec_failed: AtomicBool,
     deferred_failed: AtomicBool,
@@ -1256,6 +1289,9 @@ static POWER_CHANGED: AtomicBool = AtomicBool::new(false);
 /// A timed reading of the batteries' state and the AC adapter is due.
 static POWER_POLL: AtomicBool = AtomicBool::new(false);
 static POWER_BUTTON: AtomicBool = AtomicBool::new(false);
+/// Times the EC was brought back ([`HostAcpi::recover_ec`]).
+static EC_RECOVERIES: AtomicU32 = AtomicU32::new(0);
+static EC_RECOVERY_FAILED: AtomicBool = AtomicBool::new(false);
 /// A control-method power button's (PNP0C0C) notifications since the power
 /// control took them: a FADT with PWR_BUTTON set reports presses so.
 static BUTTON_NOTIFIED: AtomicU32 = AtomicU32::new(0);
@@ -1475,8 +1511,10 @@ impl HostAcpi {
             lid_notification: RefCell::new(None),
             backlights: RefCell::new(Vec::new()),
             asus: RefCell::new(None),
+            wmi_ec: RefCell::new(None),
             ec_pending: Cell::new(false),
             ec_governor: RefCell::new(None),
+            ec_recovery: Cell::new(hardware_mode::EcRecovery::default()),
             hardware: AtomicBool::new(false),
             ec_failed: AtomicBool::new(false),
             deferred_failed: AtomicBool::new(false),
@@ -1500,7 +1538,7 @@ impl HostAcpi {
             "device initialization",
             "devices are described as far as it got",
             true,
-            |session| session.initialize_devices(),
+            |session| session.with_interpreter_slack(|| session.initialize_devices()),
         ) {
             Some(Ok(())) => {
                 output::arguments(format_args!("ACPI firmware devices initialized (_INI)\n"));
@@ -1768,8 +1806,25 @@ impl HostAcpi {
                     output::arguments(format_args!("HOST ACPI power button refused: {error:?}\n"));
                 }
                 self.attach_power_buttons();
-                match self.session.notify_all(|path, value| {
-                    POWER_CHANGED.store(true, Ordering::Release);
+                // Their notifications are no power-source change
+                // (`may_change_power`).
+                let processors: Vec<String> = self
+                    .session
+                    .processors()
+                    .map(|found| {
+                        found
+                            .into_iter()
+                            .filter_map(|(handle, _, _)| handle.path().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match self.session.notify_all(move |path, value| {
+                    if stela_boot_core::acpi_hardware::may_change_power(
+                        path.as_deref(),
+                        &processors,
+                    ) {
+                        POWER_CHANGED.store(true, Ordering::Release);
+                    }
                     if stela_drivers::probe::backlight::switches(value) {
                         BRIGHTNESS_SEEN.store(value, Ordering::Release);
                     }
@@ -2075,6 +2130,12 @@ impl HostAcpi {
         if self.hardware_active() {
             provider.dispatch_sci(true);
         }
+        {
+            let bindings = self.ec.borrow();
+            if let Some(binding) = bindings.as_ref() {
+                self.recover_ec(binding, provider.now_ms());
+            }
+        }
         if EC_EVENT.swap(false, Ordering::AcqRel) || self.ec_pending.get() {
             let bindings = self.ec.borrow();
             if let Some(binding) = bindings.as_ref() {
@@ -2136,6 +2197,58 @@ impl HostAcpi {
         self.service_dell_wmi();
     }
 
+    /// An EC whose transaction failed (a timeout during a battery read on a
+    /// ThinkPad's H8 EC, after ten minutes of good reads) refuses everything
+    /// after it, so the battery, the charger, the lid and the EC's events
+    /// stop for the rest of the boot. Linux goes on after such a timeout;
+    /// here the EC is brought back (`Binding::recover`), less often the sooner
+    /// it fails again (`EcRecovery`), and its events go on if they stopped.
+    fn recover_ec(
+        &self,
+        binding: &stela_drivers::platform::ec::binding::Binding<'static>,
+        now: u64,
+    ) {
+        let mut recovery = self.ec_recovery.get();
+        if !recovery.due(now) {
+            return;
+        }
+        match binding.recover() {
+            Ok(false) => {}
+            Ok(true) => {
+                let again = recovery.tried(now);
+                self.ec_recovery.set(recovery);
+                let count = EC_RECOVERIES.fetch_add(1, Ordering::AcqRel) + 1;
+                let events = self
+                    .ec_governor
+                    .borrow_mut()
+                    .as_mut()
+                    .is_some_and(EcGovernor::resume);
+                // Events that stopped left the GPE disabled: `service_ec` reads
+                // the queries that wait and enables it. Any other GPE is
+                // enabled now, or its event is waiting already.
+                if events {
+                    self.ec_pending.set(true);
+                }
+                POWER_CHANGED.store(true, Ordering::Release);
+                output::arguments(format_args!(
+                    "HOST ACPI EC recovered after a failed transaction ({count} this boot; not \
+                     again within {again} s){}\n",
+                    if events { "; its events resume" } else { "" }
+                ));
+            }
+            Err(error) => {
+                let again = recovery.tried(now);
+                self.ec_recovery.set(recovery);
+                if !EC_RECOVERY_FAILED.swap(true, Ordering::AcqRel) {
+                    output::arguments(format_args!(
+                        "HOST ACPI EC recovery failed: {error:?}; tried again in {again} s, longer \
+                         each time, and this is not said again\n"
+                    ));
+                }
+            }
+        }
+    }
+
     /// Linux's `acpi_ec_event_handler`: the EC's queries (`QR_EC`), each
     /// one's `_Qxx` run, until the EC has none, then its GPE resumed, which
     /// its raw handler disabled ([`Session::flag_gpe`]). At most 32 a poll
@@ -2173,8 +2286,19 @@ impl HostAcpi {
                     // SAFETY: as above.
                     let smi_writes = || unsafe { &*self.provider }.smi_writes.get().count;
                     let before = smi_writes();
-                    let result = event.dispatch();
+                    let slept = SLEPT_MS.load(Ordering::Relaxed);
+                    let started = host::fresh_counter();
+                    let result = self.session.with_interpreter_slack(|| event.dispatch());
+                    let took =
+                        host::fresh_counter().wrapping_sub(started) / (host::COUNTER_HZ / 1000);
+                    let slept = SLEPT_MS.load(Ordering::Relaxed).wrapping_sub(slept);
                     let smis = smi_writes().saturating_sub(before);
+                    if governor.held(took) {
+                        output::arguments(format_args!(
+                            "{}",
+                            hardware_mode::held_line(number, took, slept)
+                        ));
+                    }
                     if governor.first(number) {
                         match result {
                             Ok(()) => output::arguments(format_args!(
@@ -2495,6 +2619,7 @@ impl HostAcpi {
         if !BRIGHTNESS_KEYS.load(Ordering::Acquire) {
             return;
         }
+        self.attach_wmi_ec_backlight();
         let found = match backlight::controls(&self.session) {
             Ok(found) => found,
             Err(error) => {
@@ -2605,6 +2730,88 @@ impl HostAcpi {
         }
     }
 
+    /// `acpi_video_get_backlight_type`'s first pick after a quirk: a
+    /// hybrid laptop whose NVIDIA WMI brightness method names the EC as the
+    /// source keeps the panel's backlight there (Advanced Optimus), where
+    /// neither GPU's own backlight reaches the panel, so the brightness keys
+    /// step it (nvidia-wmi-ec-backlight). A TUF A15 FA507UV's keys stepped
+    /// amdgpu_bl1 down to 1% and the panel stayed as bright. One line
+    /// saying what the method answered, none where the firmware has none.
+    fn attach_wmi_ec_backlight(&'static self) {
+        use stela_drivers::platform::nvidia_wmi_ec::{EcBacklight, Found, source_name};
+        match EcBacklight::find(&self.session) {
+            Ok(Some(Found::Ec(backlight))) => {
+                output::arguments(format_args!(
+                    "HOST NVIDIA WMI-EC backlight {}: the EC is the brightness source, level {} \
+                     of {}: as Linux's acpi_video_get_backlight_type picks nvidia_wmi_ec, it \
+                     takes the brightness keys, and the GPUs' own backlights and ACPI video's \
+                     _BCM are left alone\n",
+                    backlight.path, backlight.level, backlight.max
+                ));
+                *self.wmi_ec.borrow_mut() = Some(backlight);
+            }
+            Ok(Some(Found::NotEc { path, source })) => output::arguments(format_args!(
+                "HOST NVIDIA WMI-EC backlight {path}: the brightness source is {} ({source}), \
+                 not the EC, so the panel's brightness is left to the GPU drivers or ACPI \
+                 video\n",
+                source_name(source)
+            )),
+            Ok(None) => {}
+            Err(error) => output::arguments(format_args!(
+                "HOST NVIDIA WMI-EC backlight search refused: {error:?}\n"
+            )),
+        }
+    }
+
+    /// Whether the EC's backlight behind NVIDIA's WMI method takes the
+    /// brightness keys ([`Self::attach_wmi_ec_backlight`]).
+    #[cfg(feature = "nvk")]
+    pub(super) fn wmi_ec_backlight(&self) -> bool {
+        self.wmi_ec.borrow().is_some()
+    }
+
+    /// The EC's backlight a brightness notification steps, where it took
+    /// the keys: false where it did not.
+    fn step_wmi_ec_backlight(&self, seen: u32) -> bool {
+        let mut wmi_ec = self.wmi_ec.borrow_mut();
+        let Some(backlight) = wmi_ec.as_mut() else {
+            return false;
+        };
+        let mut event = 0u32;
+        for slot in &BRIGHTNESS {
+            let pending = slot.swap(0, Ordering::AcqRel);
+            if pending != 0 {
+                event = pending;
+            }
+        }
+        if event == 0 {
+            event = seen;
+        }
+        if event == 0 {
+            return true;
+        }
+        let what = match event {
+            stela_boot_core::panel_backlight::NOTIFY_INC => "up",
+            stela_boot_core::panel_backlight::NOTIFY_DEC => "down",
+            _ => "cycled",
+        };
+        let path = backlight.path.clone();
+        let from = backlight.read().unwrap_or(backlight.level);
+        let Some(to) = stela_boot_core::panel_backlight::step(from, backlight.max, event) else {
+            return true;
+        };
+        let max = backlight.max;
+        match backlight.set(to) {
+            Ok(()) => output::arguments(format_args!(
+                "HOST NVIDIA WMI-EC backlight {path}: brightness {what} {from} -> {to} of {max}\n"
+            )),
+            Err(error) => output::arguments(format_args!(
+                "HOST NVIDIA WMI-EC backlight {path}: brightness {what} refused: {error:?}\n"
+            )),
+        }
+        true
+    }
+
     /// Each followed output's brightness notification since the last poll:
     /// its next level set through its `_BCM`, with a line. A brightness
     /// notification no followed output took is named too. Only up, down and
@@ -2619,6 +2826,9 @@ impl HostAcpi {
         };
         let seen = BRIGHTNESS_SEEN.swap(0, Ordering::AcqRel);
         if !BRIGHTNESS_KEYS.load(Ordering::Acquire) {
+            return;
+        }
+        if self.step_wmi_ec_backlight(seen) {
             return;
         }
         #[cfg(feature = "nvk")]

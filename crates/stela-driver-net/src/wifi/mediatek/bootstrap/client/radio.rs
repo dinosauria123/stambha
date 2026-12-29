@@ -219,9 +219,9 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Client<I, Q, C> {
     }
     pub(super) fn reserve_channel(s: &mut Owned<I, Q, C>) -> Result<(), Error> {
         Self::abort_channel(s)?;
-        // Source's 8-bit ROC token has no firmware epoch. Never silently reuse
-        // one in this owner while an old notification could still exist.
-        let token = s.roc_token.checked_add(1).ok_or(Error::NeedsDrain)?;
+        // The ROC before it was aborted above; its token may come again
+        // after 255 more, as Linux's ++phy->roc_token_id does.
+        let token = next_roc_token(s.roc_token);
         let p = s.profile.ok_or(Error::WrongProfile)?;
         let codec = Self::codec(s);
         let req = codec.roc(p, token, 1000).map_err(Error::Codec)?;
@@ -398,8 +398,30 @@ impl<'a, I: BarIo, Q: QueueIo, C: 'static> Roc<'a, I, Q, C> {
     }
 }
 
+/// The token of the next remain-on-channel request after `current`:
+/// Linux's `++phy->roc_token_id` on its u8 (`mt7921_set_roc`,
+/// `mt7925_set_roc`), which wraps from 255 to 0. Each request's grant is
+/// waited for, and the request before it aborted, before the next is
+/// sent, so a token that comes again names only the newest request.
+pub(super) fn next_roc_token(current: u8) -> u8 {
+    current.wrapping_add(1)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_remain_on_channel_token_wraps_as_linux_s_u8_does() {
+        assert_eq!(super::next_roc_token(0), 1);
+        assert_eq!(super::next_roc_token(254), 255);
+        assert_eq!(super::next_roc_token(255), 0);
+        // A boot's 1000th join still gets a token, where the 256th failed.
+        let mut token = 0u8;
+        for _ in 0..1000 {
+            token = super::next_roc_token(token);
+        }
+        assert_eq!(token, (1000 % 256) as u8);
+    }
+
     use super::super::tests::*;
     use super::*;
     use crate::Mac;

@@ -418,6 +418,10 @@ fn display_layers(
                 PixelFormat::Rgba8888 => (ComposeFormat::Rgba8, 0),
                 PixelFormat::Argb2101010 => (ComposeFormat::Argb2101010, 0),
                 PixelFormat::Xr10A8 { alpha_stride, .. } => (ComposeFormat::Xr10A8, alpha_stride),
+                // The kernel reads extended-range codes with an alpha plane.
+                PixelFormat::Xr10 => {
+                    return Err("the GPU composes no opaque extended-range layer");
+                }
             };
             Ok(DisplayLayer {
                 color,

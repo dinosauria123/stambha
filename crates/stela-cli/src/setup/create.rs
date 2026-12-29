@@ -597,6 +597,12 @@ pub(super) fn plan(
         false => None,
         true => match super::record::interrupted(host, &esp, &command.usb) {
             Some(previous) => Some(previous),
+            None if !environment.macos_updates => bail!(
+                "{} already holds Stambha. Update it with {}, or {}",
+                command.usb.display(),
+                super::fix(&command.usb, "update"),
+                super::START_OVER
+            ),
             None => bail!(
                 "{} already holds Stambha. Update it with {} or {}, or {}",
                 command.usb.display(),
@@ -896,6 +902,10 @@ pub(super) fn setup(environment: &Environment<'_>, mut command: Request) -> Resu
     let host = environment.host;
     // Before anything is erased.
     command.read_wifi_passphrase(environment.ui)?;
+    super::addresses::Addresses::requested(&command)?;
+    if let Some(name) = &command.install {
+        machines::check_name(name)?;
+    }
     if command.fetch {
         builds::find_in(environment.builds, &command.build)?;
         super::prepare::supported_release(environment, &command.build)?;
@@ -1101,8 +1111,24 @@ pub(super) fn setup(environment: &Environment<'_>, mut command: Request) -> Resu
                     None => fs::metadata(&ipsw)?.len(),
                 }
             };
+            // An Online stick keeps the boot files a later version prepares
+            // from. An archive an earlier version kept may lack some, which
+            // was found only after the erase.
+            let inputs = if install_image == InstallImage::Network && ipsw.is_file() {
+                ensure!(
+                    super::inputs::complete(environment, &ipsw, command.model()),
+                    "{} was made by an earlier version and lacks files this one needs; run this \
+                     again without --ipsw, and they are downloaded",
+                    ipsw.display()
+                );
+                let names = super::inputs::names(environment, &ipsw, command.model())?;
+                restore::payload::members_bytes(&ipsw, &names)?
+            } else {
+                0
+            };
             let required = prepared.iter().map(|p| p.bytes).sum::<u64>()
                 + image_bytes
+                + inputs
                 + format::ESP_BYTES
                 + 4 * MARGIN;
             ensure!(
@@ -1118,13 +1144,7 @@ pub(super) fn setup(environment: &Environment<'_>, mut command: Request) -> Resu
         identity.verify(host)?;
         eprintln!("Erasing {disk} ({name})");
         host.erase(&disk, USB_VOLUME)?;
-        let volume = host
-            .disks()?
-            .into_iter()
-            .find(|d| d.identifier == disk)
-            .and_then(|d| d.partitions.into_iter().find_map(|p| p.mount))
-            .with_context(|| format!("{disk} has no mounted volume after it was erased"))?;
-        command.usb = volume;
+        command.usb = erased_volume(host, &disk)?;
     }
     let plan = plan(environment, &command, ipsw, early)?;
     let mut report = describe(&plan)?;
@@ -1294,4 +1314,32 @@ pub(super) fn apply(environment: &Environment<'_>, plan: Plan) -> Result<()> {
         eprintln!("Note: {note}");
     }
     Ok(())
+}
+
+/// Where the volume of `disk`, just erased, is mounted. The host may unmount
+/// it for a moment and mount it again as it looks at the new partitions, so
+/// a listing without it is made again for up to 20 seconds.
+fn erased_volume(host: &dyn Host, disk: &str) -> Result<PathBuf> {
+    const LOOKS: u32 = 100;
+    let mut look = 1;
+    loop {
+        let found = host.disks().map(|disks| {
+            disks
+                .into_iter()
+                .find(|found| found.identifier == disk)
+                .and_then(|found| found.partitions.into_iter().find_map(|p| p.mount))
+        });
+        match found {
+            Ok(Some(volume)) => return Ok(volume),
+            found if look == LOOKS => {
+                found?;
+                bail!(
+                    "{disk} was erased, but this computer did not mount it again; take the stick \
+                     out, plug it in again and run this once more"
+                );
+            }
+            _ => std::thread::sleep(std::time::Duration::from_millis(200)),
+        }
+        look += 1;
+    }
 }

@@ -4,8 +4,8 @@
 //! Initial source MAC/WTBL/basic-rate effects, with the explicit raw-802.11
 //! global translation profile. These observations grant no station or policy.
 use super::{
-    BarIo, Control, Error, MT_CONN_ON_LPCTL, MT_WFDMA0_TX_RING0_EXT_CTRL, Observation, rx_ring,
-    tx_ring,
+    BarIo, Control, Error, MT_CONN_ON_LPCTL, MT_TOP_LPCR_HOST_BAND0, MT_WFDMA0_TX_RING0_EXT_CTRL,
+    Observation, rx_ring, tx_ring,
 };
 use crate::wifi::mediatek::identity::Chip;
 use stela_driver_base::stepped::{block_on, until};
@@ -34,12 +34,16 @@ impl<I: BarIo> Control<I> {
                 // `MT_CONN_ON_LPCTL` and `MT_HW_CHIPID` through the remap
                 // window a moment earlier and then reported
                 // `Unavailable { address: 4321852 }` here. All ones is
-                // therefore "not observable" and the bring-up goes on; any
-                // other value but 0 is still the fault it was.
+                // therefore "not observable" and the bring-up goes on, and
+                // so is the bus's 0xdead.... pattern for a block still asleep
+                // before the firmware runs; any other value but 0 is still
+                // the fault it was.
                 let before = self.registers.read32(0x41f23c)?;
                 self.registers.write32(0x41f23c, 0)?;
                 let actual = self.registers.read32(0x41f23c)?;
-                if actual != 0 && !(actual == u32::MAX && before == u32::MAX) {
+                let unobservable =
+                    (actual == u32::MAX && before == u32::MAX) || actual >> 16 == 0xdead;
+                if actual != 0 && !unobservable {
                     return Err(Error::Readback {
                         address: 0x41f23c,
                         mask: u32::MAX,
@@ -50,8 +54,8 @@ impl<I: BarIo> Control<I> {
                 self.driver_owned = false;
                 // mt7921e_driver_own uses the TOP LPCR FW-own bit, rather
                 // than substituting the common driver's bit2 sync poll.
-                self.registers.write32(0x18060010, 2)?;
-                self.poll(0x18060010, 1, 0, 500_000).await?;
+                self.registers.write32(MT_TOP_LPCR_HOST_BAND0, 2)?;
+                self.poll(MT_TOP_LPCR_HOST_BAND0, 1, 0, 500_000).await?;
                 self.driver_owned = true;
             } else {
                 self.driver_owned = false;
@@ -180,12 +184,7 @@ impl<I: BarIo> Control<I> {
             }
             let value = self.read_control(mdp)?;
             if value & (1 << 19) != 0 {
-                return Err(Error::Readback {
-                    address: mdp,
-                    mask: 1 << 19,
-                    expected: 0,
-                    actual: value,
-                });
+                return Err(self.readback_error(mdp, 1 << 19, 0, value));
             }
             Ok(MacInitialized {
                 global_format: Observation {
@@ -203,28 +202,6 @@ impl<I: BarIo> Control<I> {
 }
 
 impl<I: BarIo> Control<I> {
-    pub(in crate::wifi::mediatek) fn disable_global_translation(&mut self) -> Result<(), Error> {
-        self.guard(true)?;
-        let result = (|| {
-            let address = if self.chip() == Chip::Mt7925 {
-                0x820cc800
-            } else {
-                0x820cd000
-            };
-            self.mac_modify(address, 1 << 19, 0)?;
-            let actual = self.read_control(address)?;
-            if actual & (1 << 19) != 0 {
-                return Err(Error::Readback {
-                    address,
-                    mask: 1 << 19,
-                    expected: 0,
-                    actual,
-                });
-            }
-            Ok(())
-        })();
-        self.finish(result)
-    }
     pub(in crate::wifi::mediatek) fn initial_tx_ext(&mut self) -> Result<(), Error> {
         self.guard(true)?;
         let r = self

@@ -142,6 +142,115 @@ pub const GUEST_LEAST: u64 = 2816 * MIB;
 /// a host takes the guest down to [`GUEST_LEAST`] for it: the 8 GB i5-10400
 /// above held its 522-616 MiB nearly full, and WindowServer died 10 times.
 pub const GPU_STARVED: u64 = GIB;
+/// The free host RAM under which a host is planned with the low-memory
+/// profile ([`low_memory`]): PCs with 8 GB installed show Stela 6.2 to 7.5
+/// GiB free (`HOST MEMORY free=`), 12 GB ones about 11 GiB and 16 GB ones
+/// 14.5 GiB.
+///
+/// On 0.6.6 and 0.6.7 beta 1 such PCs ran their heap out while macOS's
+/// first desktop compiled its shaders: three 8 GB PCs (Iris Xe, UHD
+/// Graphics of a Raptor Lake-U, an Arc B580) stopped in Intel's shader
+/// compiler, its register allocator growing an 87 MB interference graph
+/// (`rerzalloc_size` from `ra_add_node`, a null block zeroed at its old
+/// size), with heaps of 2032 to 2736 MiB; on 0.6.7 the Arc PC stopped with
+/// "LLVM is out of memory" at 2318 MiB live of a 2658 MiB heap, its guest
+/// holding 3806 MiB, 734 MiB past its floor.
+///
+/// It is compared with what the translation pack left ([`sizes`]), so a 12
+/// GB PC, about 11 GiB free before its pack takes a sixteenth, stays past it.
+pub const LOW_MEMORY_FREE: u64 = 9 * GIB;
+
+/// Whether a host with `free` bytes free is on the low-memory profile
+/// ([`LOW_MEMORY_FREE`]): with no integrated GPU that draws, the heap grows
+/// to its target from the guest down to the guest's floor
+/// ([`HeapRule::LOW`]); an integrated GPU's share takes the guest down to
+/// [`GUEST_LEAST`] wherever its room is under [`GPU_FLOOR`], not only under
+/// [`GPU_STARVED`] ([`sizes`]); and a pack's room goes to the heap rather
+/// than the guest ([`give_room`]).
+pub fn low_memory(free: u64) -> bool {
+    free < LOW_MEMORY_FREE
+}
+
+/// The `HOST MEMORY PROFILE` line's words for a host with `free` bytes
+/// free planned as `sizes` for `gpu`: which profile it took, and why.
+pub fn describe_profile(free: u64, sizes: &Sizes, gpu: GpuPlan) -> alloc::string::String {
+    let mib = |bytes: u64| bytes >> 20;
+    if !low_memory(free) {
+        return alloc::format!(
+            "normal: {}M free, at least the {}M under which a PC (8 GB installed) is planned for \
+             low memory",
+            mib(free),
+            mib(LOW_MEMORY_FREE)
+        );
+    }
+    let rule = match gpu.memory {
+        GpuMemory::Shared => alloc::format!(
+            "the integrated GPU's room is {}M: the guest goes down to {}M wherever that gives the \
+             GPU more and its room is under the {}M a desktop needs (above low memory, only \
+             under {}M), and a pack's spare room goes to the GPU, as WindowServer died on 8 GB \
+             PCs with the GPU's memory full",
+            mib(gpu_room(sizes, gpu)),
+            mib(GUEST_LEAST),
+            mib(GPU_FLOOR),
+            mib(GPU_STARVED)
+        ),
+        GpuMemory::Own | GpuMemory::Display => alloc::format!(
+            "the heap is {}M: it grows toward its {}M target from the guest down to the guest's \
+             {}M floor (above low memory, only down to {}M), and a pack's spare room goes to the \
+             heap, as Intel's shader compiler and LLVM ran 8 GB PCs' heaps out",
+            mib(sizes.heap),
+            mib(at_window(HEAP_TARGET, sizes.code.window)),
+            mib(GUEST_FLOOR),
+            mib(GUEST_ROOM)
+        ),
+    };
+    alloc::format!(
+        "low memory: {}M free, under {}M; {rule}; the guest has {}M",
+        mib(free),
+        mib(LOW_MEMORY_FREE),
+        mib(sizes.guest)
+    )
+}
+
+/// The bytes of Linux's page arenas kept as arenas once made, wholly free
+/// or not (`NativeMemory::retain_arenas`), for a host with `free` bytes
+/// free planned as `sizes` for `gpu`: an integrated GPU's share where it
+/// draws, so that its pages turn over in arenas of their own and never
+/// leave 32 MiB holes among the heap's blocks. None on the low-memory
+/// profile ([`low_memory`]), whose heap and share are one pool too small to
+/// hold apart: a free arena goes back for the engine's compiles there. None
+/// beside a discrete GPU, whose pages are its evictions and buffers.
+pub fn arena_keep(free: u64, sizes: &Sizes, gpu: GpuMemory) -> u64 {
+    match (gpu, low_memory(free)) {
+        (GpuMemory::Shared, false) => sizes.gpu,
+        _ => 0,
+    }
+}
+
+/// The `HOST MEMORY ARENAS` line's words for [`arena_keep`].
+pub fn describe_arena_keep(free: u64, sizes: &Sizes, gpu: GpuMemory) -> alloc::string::String {
+    let mib = |bytes: u64| bytes >> 20;
+    match (gpu, low_memory(free)) {
+        (GpuMemory::Shared, false) => alloc::format!(
+            "the integrated GPU's arenas of Linux's pages stay arenas once made, up to its {}M \
+             share, wholly free or not, so the heap's own blocks never split the 32M holes a \
+             freed one leaves (a 16 GB laptop's heap had 2 GiB free in holes of 35M at most \
+             after 15 minutes); past the share one spare is kept",
+            mib(sizes.gpu)
+        ),
+        (GpuMemory::Shared, true) => alloc::format!(
+            "a wholly free arena of Linux's pages goes back to the heap but for one spare, as \
+             the low-memory profile's heap and {}M share are one pool the engine's compiles \
+             need back",
+            mib(sizes.gpu)
+        ),
+        (GpuMemory::Own | GpuMemory::Display, _) => alloc::string::String::from(
+            "a wholly free arena of Linux's pages goes back to the heap but for one spare: no \
+             integrated GPU draws",
+        ),
+    }
+}
+
 /// The step [`Shortfall::needed`] is found in.
 const NEEDED_STEP: u64 = 256 * MIB;
 /// Free host RAM bytes per byte of the persistent translation pack the
@@ -245,6 +354,25 @@ pub const FALLBACK_OPEN: u64 = 480 * MIB;
 /// allows.
 pub const FALLBACK_LEAST: u64 = 768 * MIB;
 
+/// The free host RAM from which a host has plenty: a 32 GB PC and up, whose
+/// guest keeps 14 GiB and more past [`FALLBACK_DESKTOP`]'s room.
+pub const FALLBACK_PLENTY: u64 = 24 * GIB;
+
+/// Linux's pages a whole desktop session takes of an integrated GPU, which
+/// a host with plenty of RAM ([`FALLBACK_PLENTY`]) keeps for one that may
+/// draw in a discrete GPU's place ([`GpuPlan::fallback`]), beside what the
+/// engine keeps at its window ([`engine_keeps`]).
+///
+/// The room past [`HEAP_OWN`] alone was 2712 MiB on a 32 GB laptop
+/// (OmAjitJadhav's, #149: a 2560x1600 panel on Intel Graphics, an RTX 5080
+/// whose claim was refused): with 1599 MiB of it held at 183 s and 3.3 GiB
+/// of the engine's own, 1.8 GiB of that its 1776 MiB window's block
+/// records, which [`HEAP_OWN`] was not measured with, the 5138 MiB heap
+/// failed an allocation of Mesa's and the start stopped, macOS holding 23
+/// GiB. A 3120x2080 laptop's WindowServer held 2575 MiB when it was refused
+/// more: a bound of 4 GiB tells the guest 2.6 GiB.
+pub const FALLBACK_DESKTOP: u64 = 4 * GIB;
+
 /// The least of Linux's pages an integrated GPU needs free under their bound
 /// for its driver to bind it at all: what one that only shows the display
 /// takes ([`DISPLAY_SHARE`]). With less, a fallback to it is refused
@@ -282,7 +410,9 @@ pub struct GpuPlan {
     /// GPU the plan gives the Metal device, and draws in its place should it
     /// not start (`selection::integrated_may_draw_instead`): where no share
     /// is planned, the heap region is made to hold [`FALLBACK_LEAST`] of
-    /// Linux's pages past [`HEAP_OWN`] ([`Sizes::fallback`]), and the engine
+    /// Linux's pages past [`HEAP_OWN`] ([`Sizes::fallback`]), or
+    /// [`FALLBACK_DESKTOP`] of them on a host with plenty of RAM, and the
+    /// engine
     /// holds Linux's pages to [`page_bound`] once it draws
     /// ([`fallback_pages`]). False in an image without such a GPU's driver,
     /// which plans as before.
@@ -320,8 +450,27 @@ pub fn page_bound(sizes: &Sizes, memory: GpuMemory) -> u64 {
         GpuMemory::Shared => shared_bound(sizes),
         GpuMemory::Own | GpuMemory::Display => {
             let region = sizes.heap + sizes.gpu + sizes.fallback;
-            region.saturating_sub(HEAP_OWN).max(PAGES_LEAST).min(region) / ALIGNMENT * ALIGNMENT
+            region
+                .saturating_sub(own_beside_pages(sizes))
+                .max(PAGES_LEAST)
+                .min(region)
+                / ALIGNMENT
+                * ALIGNMENT
         }
+    }
+}
+
+/// What the heap region keeps from Linux's pages where no share is planned:
+/// [`HEAP_OWN`], or what the engine keeps at the window
+/// ([`engine_keeps`]) where the region was made to hold a desktop beside
+/// that ([`FALLBACK_DESKTOP`]), but never so much that the pages have less
+/// than without that room.
+fn own_beside_pages(sizes: &Sizes) -> u64 {
+    let region = sizes.heap + sizes.gpu + sizes.fallback;
+    let keeps = engine_keeps(sizes.code.window);
+    match sizes.fallback > 0 && region >= keeps + FALLBACK_DESKTOP {
+        true => keeps.min(HEAP_OWN + sizes.fallback),
+        false => HEAP_OWN,
     }
 }
 
@@ -427,28 +576,25 @@ impl FallbackPages {
             Self::Hold { limit, room } => alloc::format!(
                 "draws in place of a GPU that could not: Linux's pages, which the plan left \
                  unbounded for the discrete GPU, are held from now on to {}M, what the heap \
-                 holds past its own {}M, so the integrated GPU cannot take the heap's own: {}M \
+                 holds past its own need, so the integrated GPU cannot take the heap's own: {}M \
                  of them free{desktop}",
                 mib(limit),
-                mib(HEAP_OWN),
                 mib(room)
             ),
             Self::Short { held, bound } => alloc::format!(
                 "not started in place of a GPU that could not draw: Linux holds {}M of the {}M \
-                 of pages the heap holds past its own {}M, which leaves under the {}M its \
+                 of pages the heap holds past its own need, which leaves under the {}M its \
                  driver needs to start",
                 mib(held),
                 mib(bound),
-                mib(HEAP_OWN),
                 mib(FALLBACK_START)
             ),
             Self::Over { held, bound } => alloc::format!(
                 "draws in place of a GPU that could not, while Linux holds {}M of pages, past \
-                 the {}M the heap holds past its own {}M: they stay unbounded, and its Metal \
+                 the {}M the heap holds past its own need: they stay unbounded, and its Metal \
                  device alone budgets its allocations to them",
                 mib(held),
-                mib(bound),
-                mib(HEAP_OWN)
+                mib(bound)
             ),
         }
     }
@@ -578,8 +724,8 @@ impl GpuPlan {
         let bound = page_bound(sizes, self.memory);
         let past = alloc::format!(
             "what the {}M heap holds past its own {}M (at least {}M)",
-            mib(sizes.heap + sizes.gpu),
-            mib(HEAP_OWN),
+            mib(sizes.heap + sizes.gpu + sizes.fallback),
+            mib(own_beside_pages(sizes)),
             mib(PAGES_LEAST)
         );
         const UNBOUNDED: &str = "Linux takes the heap as its RAM and TTM its own limit, half of \
@@ -638,6 +784,12 @@ impl GpuPlan {
                 mib(bound),
                 match (sizes.fallback, bound >= FALLBACK_LEAST) {
                     (0, true) => alloc::string::String::new(),
+                    (more, true) if own_beside_pages(sizes) != HEAP_OWN => alloc::format!(
+                        ", for which the heap takes {}M more, as this PC has the RAM to hold a \
+                         whole desktop ({}M) beside what the engine keeps",
+                        mib(more),
+                        mib(FALLBACK_DESKTOP)
+                    ),
                     (more, true) => alloc::format!(
                         ", for which the heap takes {}M more, to hold the {}M it needs",
                         mib(more),
@@ -765,8 +917,9 @@ pub struct Sizes {
     /// same region.
     pub aperture: u64,
     /// What the heap region takes beyond the heap and `gpu` so that it
-    /// holds [`FALLBACK_LEAST`] of Linux's pages past [`HEAP_OWN`], for an
-    /// integrated GPU that may draw in a discrete GPU's place
+    /// holds [`FALLBACK_LEAST`] of Linux's pages past [`HEAP_OWN`]
+    /// ([`FALLBACK_DESKTOP`] past what the engine keeps on a host with
+    /// plenty of RAM), for an integrated GPU that may draw in a discrete GPU's place
     /// ([`GpuPlan::fallback`]), as much as the guest's floor allows; part of
     /// the heap's region, which the heap uses while no such GPU draws. Zero
     /// without such a GPU, and where the heap holds it already.
@@ -809,9 +962,29 @@ pub struct Shortfall {
     pub free: u64,
     pub needed: u64,
     pub gpu: GpuMemory,
+    /// What the firmware keeps for the integrated GPU
+    /// ([`GpuPlan::carve_out`]), zero where that is not known.
+    pub carve_out: u64,
 }
 
 impl Shortfall {
+    /// Where the firmware keeps more for the integrated GPU than most do
+    /// ([`MEASURED_CARVE_OUT`]) and giving that back would be enough: what to
+    /// set. An 8 GB laptop whose firmware kept 2 GB of it (Vega 8, 22 Dec
+    /// 2026) had 4.6 GB free and read only that it needs 6.
+    fn remedy(self) -> alloc::string::String {
+        let back = self.carve_out.saturating_sub(MEASURED_CARVE_OUT);
+        if back == 0 || self.free + back < self.needed {
+            return alloc::string::String::new();
+        }
+        alloc::format!(
+            ". This PC's BIOS keeps {}.{} GB of RAM for the graphics: with \"UMA Frame Buffer \
+             Size\" at 512 MB there, if it has that setting, there is enough",
+            self.carve_out / GIB,
+            self.carve_out % GIB * 10 / GIB
+        )
+    }
+
     /// The refusal the boot stops with, in whole GB rounded up, as RAM is
     /// sold, and the free RAM to a tenth.
     pub fn refusal(self) -> crate::Refusal {
@@ -830,11 +1003,12 @@ impl Shortfall {
         };
         refuse!(
             "this PC has {free} GB of RAM free; Stambha needs at least {needed} GB free: \
-             {floor} GB for macOS and the rest for {rest}",
+             {floor} GB for macOS and the rest for {rest}{remedy}",
             free = %free,
             needed = %needed,
             floor = %floor,
-            rest = %rest
+            rest = %rest,
+            remedy = %self.remedy()
         )
     }
 }
@@ -872,12 +1046,27 @@ fn shared_target(free: u64, gpu: GpuPlan) -> u64 {
 struct HeapRule {
     /// The heap's floor at [`FLOOR_WINDOW`].
     floor: u64,
+    /// The guest DRAM the heap's growth to its target ([`HEAP_TARGET`])
+    /// leaves at least.
+    room: u64,
 }
 
 impl HeapRule {
     /// Beside a discrete GPU, or none: the floor NVIDIA's shader compiler
     /// was measured to need.
-    const ENGINE: Self = Self { floor: HEAP_FLOOR };
+    const ENGINE: Self = Self {
+        floor: HEAP_FLOOR,
+        room: GUEST_ROOM,
+    };
+    /// [`Self::ENGINE`] on the low-memory profile ([`low_memory`]): the heap
+    /// grows to its target from the guest down to the guest's floor, not
+    /// its room. A desktop holds 2.3 to 2.7 GiB of heap live whatever the
+    /// host ([`HEAP_TARGET`]), and Mesa's and LLVM's compiles take more on
+    /// top; an 8 GB PC's guest past its floor is worth less than that.
+    const LOW: Self = Self {
+        floor: HEAP_FLOOR,
+        room: GUEST_FLOOR,
+    };
     /// Beside an integrated GPU that draws: the engine's own peak and the
     /// spike room ([`SHARED_HEAP_FLOOR`]). The heap still grows to its
     /// target where the guest keeps [`GUEST_ROOM`]: past its floor it is
@@ -886,7 +1075,17 @@ impl HeapRule {
     /// 16 GB PC's window ([`code_budget`]).
     const SHARED: Self = Self {
         floor: SHARED_HEAP_FLOOR,
+        room: GUEST_ROOM,
     };
+
+    /// The rule beside a discrete GPU, or none, on the low-memory profile
+    /// or not.
+    fn engine(low: bool) -> Self {
+        match low {
+            true => Self::LOW,
+            false => Self::ENGINE,
+        }
+    }
 }
 
 /// The sizes for `free` host bytes and `runners` of the `cores` executors
@@ -930,14 +1129,16 @@ impl HeapRule {
 /// better. A guest share under [`GUEST_LEAST`] is a [`Shortfall`].
 pub fn sizes(free: u64, cores: usize, runners: usize, gpu: impl Into<GpuPlan>) -> Result<Sizes> {
     let gpu = gpu.into();
-    let full = plan(free, cores, runners, gpu, GUEST_FLOOR)?;
-    let starved =
-        |sizes: &Sizes| gpu.memory == GpuMemory::Shared && gpu_room(sizes, gpu) < GPU_STARVED;
+    let low = low_memory(free);
+    let full = plan(free, cores, runners, gpu, GUEST_FLOOR, low)?;
+    let starved = |sizes: &Sizes| {
+        gpu.memory == GpuMemory::Shared && gpu_room(sizes, gpu) < starved_under(low)
+    };
     match full {
         Some(sizes) if !starved(&sizes) => return Ok(sizes),
         _ => {}
     }
-    match (full, plan(free, cores, runners, gpu, GUEST_LEAST)?) {
+    match (full, plan(free, cores, runners, gpu, GUEST_LEAST, low)?) {
         (Some(full), Some(least))
             if page_bound(&least, gpu.memory) <= page_bound(&full, gpu.memory) =>
         {
@@ -948,33 +1149,52 @@ pub fn sizes(free: u64, cores: usize, runners: usize, gpu: impl Into<GpuPlan>) -
         (None, None) => {}
     }
     let mut needed = free.next_multiple_of(NEEDED_STEP);
-    while plan(needed, cores, runners, gpu, GUEST_LEAST)?.is_none() {
+    while plan(needed, cores, runners, gpu, GUEST_LEAST, low_memory(needed))?.is_none() {
         needed += NEEDED_STEP;
     }
     Err(Shortfall {
         free,
         needed,
         gpu: gpu.memory,
+        carve_out: gpu.carve_out,
     }
     .refusal())
 }
 
+/// The integrated GPU's room ([`gpu_room`]) under which [`sizes`] takes the
+/// guest down to [`GUEST_LEAST`] where that gives the GPU more: on the
+/// low-memory profile the [`GPU_FLOOR`] a desktop needs, else
+/// [`GPU_STARVED`]. Two 8 GB PCs (Iris Xe, UHD Graphics) reached Setup on
+/// 0.6.7 beta 1 with 1118 to 1212 MiB and WindowServer died there each
+/// time, refused a 3840x2160 RGBA16F target of Setup's Liquid Glass with
+/// 970 MiB of the bound held; the one whose guest kept 3072 MiB gives the
+/// GPU 256 MiB more at 2816.
+pub fn starved_under(low: bool) -> u64 {
+    match low {
+        true => GPU_FLOOR,
+        false => GPU_STARVED,
+    }
+}
+
 /// [`sizes`] with the guest at `floor` at least, or `None` where that floor
-/// (and the GPU's least share) does not fit.
+/// (and the GPU's least share) does not fit; `low` for the low-memory
+/// profile ([`low_memory`]).
 fn plan(
     free: u64,
     cores: usize,
     runners: usize,
     gpu: GpuPlan,
     floor: u64,
+    low: bool,
 ) -> Result<Option<Sizes>> {
     let with_room = |share: u64, fallback: u64| -> Result<Option<Sizes>> {
-        let sizes = budgeted(
+        let sizes = budgeted_for(
             free.saturating_sub(share)
                 .saturating_sub(gpu.aperture)
                 .saturating_sub(fallback),
             cores,
             runners,
+            HeapRule::engine(low),
         )?;
         Ok((sizes.guest >= floor).then_some(Sizes {
             gpu: share,
@@ -986,7 +1206,7 @@ fn plan(
     let with_share = |share: u64| -> Result<Option<Sizes>> {
         match gpu.fallback {
             false => with_room(share, 0),
-            true => with_fallback(share, &with_room),
+            true => with_fallback(share, free >= FALLBACK_PLENTY, &with_room),
         }
     };
     let target = match gpu.memory {
@@ -1087,21 +1307,33 @@ fn budgeted_for(free: u64, cores: usize, runners: usize, rule: HeapRule) -> Resu
     estimate_for(free, cores, runners, rule).map(code_budget)
 }
 
-/// What the heap region lacks of [`HEAP_OWN`] and [`FALLBACK_LEAST`] beside
-/// `share` for sizes `sizes`, in whole alignments.
-fn fallback_lack(sizes: &Sizes, share: u64) -> u64 {
-    (HEAP_OWN + FALLBACK_LEAST)
+/// What the heap region lacks beside `share` for sizes `sizes`, in whole
+/// alignments: of [`HEAP_OWN`] and [`FALLBACK_LEAST`], or on a host with
+/// `plenty` of RAM ([`FALLBACK_PLENTY`]) of what the engine keeps at the
+/// window ([`engine_keeps`]) and [`FALLBACK_DESKTOP`].
+fn fallback_lack(sizes: &Sizes, share: u64, plenty: bool) -> u64 {
+    // A heap this large bounds the pages at a desktop's already, and a
+    // reserve would only shrink it.
+    if plenty && sizes.heap + share >= HEAP_OWN + FALLBACK_DESKTOP {
+        return 0;
+    }
+    let wanted = match plenty {
+        true => engine_keeps(sizes.code.window) + FALLBACK_DESKTOP,
+        false => HEAP_OWN + FALLBACK_LEAST,
+    };
+    wanted
         .saturating_sub(sizes.heap + share)
         .next_multiple_of(ALIGNMENT)
 }
 
 /// The plan with `share` beside the heap and room in the heap's region for
 /// an integrated GPU that may draw in a discrete GPU's place: what the heap
-/// and the share lack of [`HEAP_OWN`] and [`FALLBACK_LEAST`], found as the
+/// and the share lack ([`fallback_lack`], `plenty` as there), found as the
 /// heap shrinks with the RAM the reserve takes, or the most of it that
 /// leaves the guest its floor; `with_room` plans a share and a reserve.
 fn with_fallback(
     share: u64,
+    plenty: bool,
     with_room: &dyn Fn(u64, u64) -> Result<Option<Sizes>>,
 ) -> Result<Option<Sizes>> {
     let Some(mut sizes) = with_room(share, 0)? else {
@@ -1111,7 +1343,7 @@ fn with_fallback(
     // to a fixed point from below, at most the whole of it.
     let mut reserve = 0;
     for _ in 0..=(HEAP_OWN + FALLBACK_LEAST) / ALIGNMENT {
-        let lack = fallback_lack(&sizes, share);
+        let lack = fallback_lack(&sizes, share, plenty);
         if lack <= reserve {
             return Ok(Some(sizes));
         }
@@ -1167,8 +1399,9 @@ pub fn sizes_with_room(
     gpu: impl Into<GpuPlan>,
 ) -> Result<Sizes> {
     let gpu = gpu.into();
+    let low = low_memory(free).then_some(gpu);
     match sizes(free.saturating_sub(room), cores, runners, gpu) {
-        Ok(sizes) => Ok(give_room(sizes, room, runners)),
+        Ok(sizes) => Ok(give_room(sizes, room, runners, low)),
         Err(_) => sizes(free, cores, runners, gpu),
     }
 }
@@ -1176,8 +1409,50 @@ pub fn sizes_with_room(
 /// `sizes` with `room` beside them: the window takes it up to the knee
 /// ([`KNEE_PER_RUNNER`] per runner), then half of what is left up to
 /// [`SHARED_PER_RUNNER`] per runner, within [`MAX_WINDOW`], in whole
-/// [`CODE_ALIGNMENT`]s; the guest takes the rest.
-fn give_room(sizes: Sizes, room: u64, runners: usize) -> Sizes {
+/// [`CODE_ALIGNMENT`]s; the guest takes the rest. On the low-memory
+/// profile (`low`, the GPU plan) what the window leaves goes first where
+/// 8 GB PCs ran out ([`low_rest`]).
+fn give_room(sizes: Sizes, room: u64, runners: usize, low: Option<GpuPlan>) -> Sizes {
+    let sizes = give_window(sizes, room, runners);
+    match low {
+        Some(gpu) => low_rest(sizes, gpu),
+        None => sizes,
+    }
+}
+
+/// On the low-memory profile, the guest's DRAM that a pack's room gave it
+/// ([`give_window`]) goes to an integrated GPU that draws, past the guest's
+/// least ([`GUEST_LEAST`], as [`sizes`] takes it there for a GPU under
+/// [`GPU_FLOOR`]) up to the room [`GPU_FLOOR`] gives it ([`gpu_room`]), or
+/// else to the heap, past the guest's floor up to the heap's target at the
+/// window; the guest keeps the rest.
+fn low_rest(sizes: Sizes, gpu: GpuPlan) -> Sizes {
+    match gpu.memory {
+        GpuMemory::Shared => {
+            let spare = sizes.guest.saturating_sub(GUEST_LEAST);
+            let more =
+                spare.min(GPU_FLOOR.saturating_sub(gpu_room(&sizes, gpu))) / ALIGNMENT * ALIGNMENT;
+            Sizes {
+                gpu: sizes.gpu + more,
+                guest: sizes.guest - more,
+                ..sizes
+            }
+        }
+        GpuMemory::Own | GpuMemory::Display => {
+            let spare = sizes.guest.saturating_sub(GUEST_FLOOR) / ALIGNMENT * ALIGNMENT;
+            let target = at_window(HEAP_TARGET, sizes.code.window);
+            let more = spare.min(target.saturating_sub(sizes.heap));
+            Sizes {
+                heap: sizes.heap + more,
+                guest: sizes.guest - more,
+                ..sizes
+            }
+        }
+    }
+}
+
+/// [`give_room`]'s window and guest.
+fn give_window(sizes: Sizes, room: u64, runners: usize) -> Sizes {
     let runners = runners.max(1) as u64;
     let window = sizes.code.window;
     let per_byte = 1 + HEAP_PER_WINDOW;
@@ -1308,8 +1583,9 @@ pub fn pack_budget(free: u64, cores: usize, runners: usize, gpu: impl Into<GpuPl
                 // The room for an integrated GPU that may draw in a discrete
                 // one's place comes before the pack too.
                 if gpu.fallback {
-                    let lack = budgeted(left, cores, runners)
-                        .map_or(0, |sizes| fallback_lack(&sizes, share));
+                    let lack = budgeted(left, cores, runners).map_or(0, |sizes| {
+                        fallback_lack(&sizes, share, rest >= FALLBACK_PLENTY)
+                    });
                     left = left.saturating_sub(lack);
                 }
                 estimate_guest(left, cores, runners).is_ok_and(|guest| guest >= GUEST_FLOOR)
@@ -1396,12 +1672,12 @@ fn estimate_within(
     let shared = shared_heap(free, runners, code.window, rule);
     let base = split(free, shared, code, cores, runners);
     let target = heap_target(shared, code.window);
-    if target <= shared || base.guest <= GUEST_ROOM {
+    if target <= shared || base.guest <= rule.room {
         return Ok(base);
     }
     // The guest shrinks as the heap grows: the most heap up to the target
-    // that leaves the guest its room, in whole alignments.
-    let fits = |heap: u64| split(free, heap, code, cores, runners).guest >= GUEST_ROOM;
+    // that leaves the guest its room (the rule's), in whole alignments.
+    let fits = |heap: u64| split(free, heap, code, cores, runners).guest >= rule.room;
     let (mut low, mut high) = (shared / ALIGNMENT, target / ALIGNMENT);
     while low < high {
         let middle = (low + high).div_ceil(2);

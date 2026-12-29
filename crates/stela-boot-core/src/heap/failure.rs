@@ -128,6 +128,46 @@ pub(super) fn first(heap: &Heap) -> Option<Failure> {
     })
 }
 
+/// The bits of [`Heap::refused`] below its alignment's: more than any
+/// address the heap can hold.
+const REFUSED_BYTES: u32 = 56;
+
+/// An allocation that found no memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused {
+    pub bytes: usize,
+    pub align: usize,
+}
+
+/// Keeps `layout` as the last allocation that failed, in one store, so that
+/// a reader never sees the bytes of one with the alignment of another.
+pub(super) fn note(heap: &Heap, layout: Layout) {
+    let bytes = layout.size().clamp(1, (1 << REFUSED_BYTES) - 1);
+    let align = layout.align().trailing_zeros() as usize;
+    heap.refused
+        .store(align << REFUSED_BYTES | bytes, Ordering::Release);
+}
+
+pub(super) fn last(heap: &Heap) -> Option<Refused> {
+    let word = heap.refused.load(Ordering::Acquire);
+    (word != 0).then(|| Refused {
+        bytes: word & ((1 << REFUSED_BYTES) - 1),
+        align: 1 << (word >> REFUSED_BYTES),
+    })
+}
+
+/// ` (the last one it had no room for: 74711040 bytes aligned to 16)`, for
+/// the stop line, where it is not the first.
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            " (the last one it had no room for: {} bytes aligned to {})",
+            self.bytes, self.align
+        )
+    }
+}
+
 /// ` (the heap had no room for 17609526 bytes aligned to 1: heap=2619M/3072M
 /// carved=2776M largest=16M)`, with BEAT's names, for the stop line the
 /// screen and boot log keep.

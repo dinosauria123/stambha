@@ -82,7 +82,7 @@ impl core::error::Error for Error {}
 /// it: the firmware, then the driver, owns the function, then its identity
 /// registers are read through the remap window its PCI IDs select. `aspm`
 /// is whether its link enables ASPM. The second value is what the chip read
-/// when it gave ownership only after a WLAN subsystem reset
+/// when it refused the first ownership requests and gave way to a later one
 /// ([`Control::driver_own_or_reset`]).
 ///
 /// # Safety
@@ -107,10 +107,12 @@ pub async unsafe fn identify(
     // SAFETY: `identify` requires `Controller::new`'s contract: `clock` is
     // calibrated on this CPU and these are the exclusive requester's registers.
     let mut control = unsafe { Control::new(registers, clock) }.map_err(Error::Control)?;
+    // As found, before the first write, for the log of a chip that refuses.
+    let found = control.chip_state().map_err(Error::Control)?;
     control.firmware_own().await.map_err(Error::Control)?;
     // SAFETY: this control is new and publishes no ring; `identify`'s
     // contract leaves no user of the firmware before this epoch.
-    let (_, refusal) = unsafe { control.driver_own_or_reset(aspm) }
+    let (_, refusal) = unsafe { control.driver_own_or_reset(aspm, found) }
         .await
         .map_err(Error::Control)?;
     let (raw_chip, raw_revision, raw_bound) =
@@ -375,20 +377,18 @@ impl<I: BarIo, Q: QueueIo, C: 'static> Controller<I, Q, C> {
                 .enable_sleep_protection()
                 .map_err(Error::Control)?;
         }
-        if matches!(s.identity.chip, Chip::Mt7925 | Chip::Mt7902) {
-            // SAFETY: mt7925_pci_probe and mt7921_pci_probe: driver-own, WFSYS
-            // reset, then DMA init. No ring is allocated/published or engine
-            // enabled before its ACK.
-            unsafe { s.control.initial_wfsys_reset() }
-                .await
-                .map_err(Error::Control)?;
-        }
+        // SAFETY: mt7925_pci_probe and mt7921_pci_probe, for every chip of the
+        // family: driver-own, WFSYS reset, then DMA init. No ring is
+        // allocated/published or engine enabled before its ACK.
+        unsafe { s.control.initial_wfsys_reset() }
+            .await
+            .map_err(Error::Control)?;
         s.control.stop_dma(true).await.map_err(Error::Control)?;
         s.control.mask_interrupts().map_err(Error::Control)?;
         s.cleared_rings = s.control.clear_unused_queues().map_err(Error::Control)?;
-        s.control
-            .disable_global_translation()
-            .map_err(Error::Control)?;
+        // No MAC register (MT_MDP_DCR0 among them) before the firmware runs:
+        // its domain may still be asleep. `initialize_mac` programs them after
+        // the download, where mt7921_mac_init and mt7925_mac_init do.
         // Source order and complete layout; each returned mapping/queue
         // is held before any subsequent fallible allocation/publication.
         s.data_tx = Some(

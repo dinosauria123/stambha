@@ -241,6 +241,7 @@ impl Commit {
             if entry.offset < DATA_START
                 || !entry.offset.is_multiple_of(ALIGN)
                 || entry.length == 0
+                || entry.length > end
                 || entry.offset.checked_add(aligned(entry.length))? > end
             {
                 return None;

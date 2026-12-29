@@ -198,6 +198,37 @@ fn an_asus_laptop_runs_in_performance_unless_asus_mode_says_otherwise() {
     }
 }
 
+/// `--usb-audio` puts a USB audio interface before HD Audio, and only
+/// where the guest's sound is on: with `--audio`, or `--input` without
+/// `--no-audio`. Without it nothing changes.
+#[test]
+fn usb_audio_comes_before_hd_audio_only_when_asked_and_only_with_sound() {
+    assert!(!System::parse("--system --audio").unwrap().usb_audio);
+    for line in [
+        "--system --audio --usb-audio",
+        "--system --input --usb-audio",
+    ] {
+        let system = System::parse(line).unwrap();
+        assert!(system.usb_audio, "{line}");
+        system.check().unwrap();
+        assert!(alloc::format!("{system}").contains("--usb-audio"), "{line}");
+    }
+    for line in [
+        "--system --usb-audio",
+        "--system --input --no-audio --usb-audio",
+    ] {
+        assert_eq!(
+            System::parse(line).and_then(|s| s.check()),
+            Err(Error::Constraint(Constraint::UsbAudioDependency)),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        System::parse("--system --audio --usb-audio --usb-audio").unwrap_err(),
+        Error::DuplicateUsbAudio
+    );
+}
+
 #[test]
 fn the_refill_cap_is_the_engines_unless_given() {
     assert_eq!(System::parse("--system").unwrap().refill_cap(), None);
@@ -374,11 +405,18 @@ fn the_trackpad_is_cabled_only_beside_host_input() {
         ..cabled
     };
     assert_eq!(no_flag.guest_trackpad(), None);
+    let disabled = System {
+        input: true,
+        trackpad: Some(GuestTrackpad::Off),
+        ..System::default()
+    };
+    assert_eq!(disabled.guest_trackpad(), None);
 }
 
 #[test]
 fn options_round_trip_trackpad() {
     for (word, kind) in [
+        ("off", GuestTrackpad::Off),
         ("mt2", GuestTrackpad::Mt2),
         ("builtin", GuestTrackpad::Builtin),
     ] {
@@ -592,6 +630,16 @@ fn scanout_mirror_round_trips() {
 }
 
 #[test]
+fn ordered_blends_round_trip_and_are_off_unless_written() {
+    let plain = round_trip("--system");
+    assert!(!plain.gpu_order_blends);
+    assert!(!plain.to_string().contains(GPU_ORDER_BLENDS));
+    let ordered = round_trip(&format!("--system {GPU_ORDER_BLENDS}"));
+    assert!(ordered.gpu_order_blends);
+    assert!(ordered.to_string().contains(GPU_ORDER_BLENDS));
+}
+
+#[test]
 fn strict_gpu_families_round_trip_and_are_off_unless_written() {
     let plain = round_trip("--system");
     assert!(!plain.gpu_strict_families);
@@ -599,6 +647,16 @@ fn strict_gpu_families_round_trip_and_are_off_unless_written() {
     let strict = round_trip(&format!("--system {GPU_STRICT_FAMILIES}"));
     assert!(strict.gpu_strict_families);
     assert!(strict.to_string().contains(GPU_STRICT_FAMILIES));
+}
+
+#[test]
+fn nvme_apst_off_round_trips_and_is_off_unless_written() {
+    let plain = round_trip("--system");
+    assert!(!plain.nvme_apst_off);
+    assert!(!plain.to_string().contains(NVME_APST_OFF));
+    let kept = round_trip(&format!("--system {NVME_APST_OFF}"));
+    assert!(kept.nvme_apst_off);
+    assert!(kept.to_string().contains(NVME_APST_OFF));
 }
 
 #[test]
@@ -1330,6 +1388,35 @@ fn intel_wifi_wide_is_a_flag() {
     );
 }
 
+/// The legacy ROM's setup is new: no line gets it unless it asks, and one
+/// that asks keeps it through the round trip.
+#[test]
+fn intel_bluetooth_rom_is_off_unless_given() {
+    assert!(!System::default().intel_bluetooth_rom);
+    for line in ["--system", "--system --input", "--system --wifi HomeNet"] {
+        let options = System::parse(line).unwrap();
+        assert!(!options.intel_bluetooth_rom, "{line}");
+        assert!(!options.to_string().contains(INTEL_BLUETOOTH_ROM), "{line}");
+    }
+    let options = System::parse("--system --input --intel-bluetooth-rom").unwrap();
+    assert!(options.intel_bluetooth_rom);
+    assert!(options.to_string().contains(INTEL_BLUETOOTH_ROM));
+}
+
+/// The Wireless-AC 3165's driver is new: no line gets it unless it asks.
+#[test]
+fn intel_wifi_7000_is_off_unless_given() {
+    assert!(!System::default().intel_wifi_7000);
+    for line in ["--system", "--system --wifi HomeNet"] {
+        let options = System::parse(line).unwrap();
+        assert!(!options.intel_wifi_7000, "{line}");
+        assert!(!options.to_string().contains(INTEL_WIFI_7000), "{line}");
+    }
+    let options = System::parse("--system --wifi HomeNet --intel-wifi-7000").unwrap();
+    assert!(options.intel_wifi_7000);
+    assert!(options.to_string().contains(INTEL_WIFI_7000));
+}
+
 mod constraints;
 mod fork_lines;
 mod grammar;
@@ -1492,5 +1579,33 @@ fn tier2_runs_only_when_asked() {
         ("--system --tier2 off --tier2-check", Error::Tier2CheckOff),
     ] {
         assert_eq!(System::parse(line).err(), Some(error), "{line}");
+    }
+}
+
+#[test]
+fn display_size_takes_a_size_or_native_and_the_last_wins() {
+    use crate::display_choice::Setting;
+    let plain = round_trip("--system");
+    assert_eq!(plain.display_setting(), Setting::Auto);
+    assert!(!plain.to_string().contains(DISPLAY_SIZE));
+    let native = round_trip(&format!("--system {DISPLAY_SIZE} native"));
+    assert_eq!(native.display_setting(), Setting::Native);
+    assert_eq!(native.to_string(), "--system --display-size native");
+    let size = round_trip(&format!("--system {DISPLAY_SIZE} 1366x768"));
+    assert_eq!(size.display_setting(), Setting::Size((1366, 768)));
+    assert_eq!(
+        round_trip("--system --display-size native --display-size 1280x800").display_setting(),
+        Setting::Size((1280, 800))
+    );
+    assert_eq!(
+        round_trip("--system --display-size 1280x800 --display-size native").display_setting(),
+        Setting::Native
+    );
+    for bad in ["auto", "0x768", "1366", "Native"] {
+        assert_eq!(
+            System::parse(&format!("--system --display-size {bad}")),
+            Err(Error::DisplaySize),
+            "{bad}"
+        );
     }
 }

@@ -643,6 +643,46 @@ fn timed_calls_answer_their_phases_once() {
     ));
 }
 
+/// A CAMetalLayer's `BGR10_XR` drawable, a texture over a 'w30r' surface's
+/// rows, is made for each of the two formats; one over a buffer that is no
+/// surface's, and a 'w40a' surface's of `BGRA10_XR`, are refused.
+#[test]
+fn an_opaque_extended_range_surface_has_a_texture() {
+    use crate::metal::{abi::TextureUsage, service::wire::NewBufferTextureRequest};
+    let mut service = super::service();
+    let connection = connect(&mut service);
+    let memory = &mut Memory::default();
+    let buffer = super::cpu_buffer(&mut service, connection, 4096, StorageMode::Shared);
+    let mut make = |format: PixelFormat, surface: &[u8; 4]| {
+        call::<_, TextureResponse>(
+            &mut service,
+            connection,
+            Operation::NewBufferTexture,
+            &NewBufferTextureRequest {
+                buffer: buffer.handle,
+                descriptor: TextureDescriptorRecord {
+                    pixel_format: format.raw(),
+                    usage: (TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ).bits(),
+                    ..texture(StorageMode::Shared)
+                },
+                offset: 0,
+                bytes_per_row: 256,
+                second_offset: 0,
+                second_bytes_per_row: 0,
+                surface_format: u32::from_be_bytes(*surface).into(),
+            },
+            memory,
+        )
+    };
+    for format in [PixelFormat::Bgr10Xr, PixelFormat::Bgr10XrSrgb] {
+        assert!(make(format, b"w30r").is_ok(), "{format:?}");
+        assert!(make(format, &[0; 4]).is_err(), "{format:?}");
+    }
+    for format in [PixelFormat::Bgra10Xr, PixelFormat::Bgra10XrSrgb] {
+        assert!(make(format, b"w40a").is_err(), "{format:?}");
+    }
+}
+
 /// A video wallpaper's 3840x2160 10-bit 4:2:0 frame ('x420', P010-like) is
 /// named in the log with both planes' offsets, rows and extents, and where
 /// the GPU samples it: the line testers' logs carry for a frame that shows

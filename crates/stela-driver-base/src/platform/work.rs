@@ -746,6 +746,20 @@ pub struct TaskContext {
     pub guard_end: usize,
     pub stack_pointer: usize,
 }
+/// A task that left its stack to wait (blocked, or woken and not yet run
+/// again): where its stack ends and the stack pointer it left at, read by
+/// the dispatcher between steps ([`Runtime::parked_stacks`]). A diagnostic
+/// of a wait that never ends reads the words between them for return
+/// addresses: the functions the task waits in.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParkedStack {
+    pub context_id: u64,
+    pub stack_pointer: usize,
+    pub stack_end: usize,
+    /// It was woken and waits for its turn; otherwise it is blocked.
+    pub runnable: bool,
+}
 #[cfg(target_arch = "x86_64")]
 const _: () = {
     assert!(size_of::<TaskContext>() == 64);

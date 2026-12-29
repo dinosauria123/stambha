@@ -213,11 +213,13 @@ impl Taker {
     /// How long a job that ran a slice waits before this taker resumes it,
     /// in milliseconds: at once, but for the boot processor, whose Linux
     /// work a slice holds up. Busy processors are spaced by
-    /// [`busy_pause_after_slice`].
+    /// [`busy_pause_after_slice`]. The boot processor gives a slice back
+    /// after 5 ms, so a long compile finishes while Linux keeps a share of
+    /// the processor.
     pub const fn resume_after_millis(self) -> u64 {
         match self {
             Self::Waiting | Self::Busy => 0,
-            Self::Boot => 100,
+            Self::Boot => 5,
         }
     }
 }
@@ -257,6 +259,28 @@ pub const fn busy_pause_after_slice(slice: u64, millis: u64, waited: u64) -> u64
 /// millisecond.
 pub const fn busy_pause_millis(ran: bool) -> u64 {
     if ran { 10 } else { 1 }
+}
+
+/// How long a job whose compiler (LLVM, Mesa) found no memory for `bytes`
+/// of a heap of `total` waits and asks again before the allocation fails, in
+/// milliseconds: with `others` between their slices, long enough for a long
+/// compile set aside to end and give its memory back (45 s of slices was
+/// the longest measured); alone, for the engine to give back code records.
+/// Not at all for what no wait would find: more than half the heap.
+///
+/// LLVM has no way to fail an allocation, so the PC stopped, and Mesa reads
+/// through the null pointer. An i5-9400F with 8 GB and an Arc B580 stopped
+/// so 200 to 343 s into macOS on 0.6.7's betas while Mesa held 700 to 1100
+/// MiB of other compiles; once with 229 MiB of the heap not carved, in
+/// holes smaller than what was asked.
+pub const fn memory_wait_millis(bytes: usize, total: usize, others: bool) -> u64 {
+    if bytes > total / 2 {
+        0
+    } else if others {
+        60_000
+    } else {
+        2_000
+    }
 }
 
 /// The longest a job waits for a processor when every guest CPU is busy and
@@ -342,6 +366,12 @@ pub struct Lanes {
     pub aside: Option<bool>,
     /// Slices of other jobs since the job set aside last ran.
     pub since_aside: u32,
+    /// A slice of the queue's lane runs now: another may still start in the
+    /// set-aside lane, but not a second of the queue's, whose job holds the
+    /// compile lock.
+    pub foreground_busy: bool,
+    /// A slice of the set-aside lane runs now.
+    pub aside_busy: bool,
 }
 
 /// What a processor runs of [`Lanes`].
@@ -360,11 +390,18 @@ pub enum Pick {
 /// due, and whenever nothing else is; otherwise the job in slices runs on,
 /// and with none, the oldest queued job starts.
 pub const fn pick(lanes: Lanes) -> Pick {
-    let aside = matches!(lanes.aside, Some(true));
+    let aside = matches!(lanes.aside, Some(true)) && !lanes.aside_busy;
     if aside && lanes.since_aside >= ASIDE_EVERY {
         return Pick::Aside;
     }
     match lanes.foreground {
+        _ if lanes.foreground_busy => {
+            if aside {
+                Pick::Aside
+            } else {
+                Pick::Nothing
+            }
+        }
         Some(true) => Pick::Foreground,
         None if lanes.queued => Pick::Start,
         _ if aside => Pick::Aside,
@@ -401,8 +438,20 @@ pub const fn runs_again(tried: Option<u64>, now: u64, after: u64) -> bool {
 mod tests {
     use super::{
         ASIDE_EVERY, BACKGROUND_AFTER_MILLIS, Lanes, Owner, Pick, Taker, URGENT_WAIT_MILLIS,
-        Waited, busy_pause_after_slice, busy_pause_millis, busy_wait_millis, pick, sets_aside,
+        Waited, busy_pause_after_slice, busy_pause_millis, busy_wait_millis, memory_wait_millis,
+        pick, sets_aside,
     };
+
+    /// A compile that finds no memory outlasts the longest one set aside,
+    /// 45 s, whose memory it waits for; alone it does not wait long, and for
+    /// what the heap could never give not at all.
+    #[test]
+    fn a_starved_compile_waits_for_the_others_memory() {
+        let total = 3030 << 20;
+        assert!(memory_wait_millis(84 << 20, total, true) > 45_000);
+        assert!(memory_wait_millis(84 << 20, total, false) <= 2_000);
+        assert_eq!(memory_wait_millis(total / 2 + 1, total, true), 0);
+    }
 
     /// Runs calls that each wait `wait` ms for a job, polled every 4 ms,
     /// `run` ms apart: when each was answered, and whether it went on
@@ -471,6 +520,7 @@ mod tests {
                 queued: queued != 0,
                 aside: (aside != 0).then_some(true),
                 since_aside,
+                ..Lanes::default()
             };
             match pick(lanes) {
                 Pick::Foreground => {
@@ -511,6 +561,7 @@ mod tests {
             queued: true,
             aside: Some(true),
             since_aside: 0,
+            ..Lanes::default()
         };
         assert_eq!(pick(lanes), Pick::Aside);
         let none_due = Lanes {
@@ -546,10 +597,8 @@ mod tests {
     fn a_job_in_slices_takes_half_a_busy_processor_and_the_boot_one_last() {
         assert_eq!(Taker::Waiting.resume_after_millis(), 0);
         assert_eq!(Taker::Busy.resume_after_millis(), 0);
-        assert_eq!(
-            Taker::Boot.resume_after_millis(),
-            Taker::Boot.after_millis()
-        );
+        assert!(Taker::Boot.resume_after_millis() < Taker::Boot.after_millis());
+        assert!(Taker::Boot.resume_after_millis() > 0);
         assert_eq!(busy_pause_after_slice(2_000, 1_000, 0), 2_000);
         assert_eq!(busy_pause_after_slice(10, 1_000, 0), 1_000);
     }

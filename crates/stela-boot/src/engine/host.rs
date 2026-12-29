@@ -73,7 +73,8 @@ pub(crate) use signals::{
     clear_interrupted, completion_signal, device_signals, doorbell_counter, doorbells,
     end_stale_in_service, in_interrupt, interrupted, join_shootdown, network_interrupt,
     network_signal, nmi, ring, root_irq_active, shootdown, shootdown_interrupt, signal_interrupt,
-    sleep_for, stale_in_service_report, take_network_signal, undelivered_doorbells, wake_interrupt,
+    sleep_for, stale_in_service_report, take_network_signal, try_sleep_for, undelivered_doorbells,
+    wake_interrupt,
 };
 pub use signals::{spurious_interrupt, stray_interrupt, timer_interrupt};
 #[cfg(feature = "diagnostics")]
@@ -576,6 +577,9 @@ pub struct State {
     /// This processor's doorbell, when it waits with MWAIT on one
     /// (`native_idle::Ring`): a PE's wake is then a store, not an IPI.
     ring: Option<crate::native_idle::Ring>,
+    /// The changes of the cores' request this processor asked again for
+    /// ([`follow_performance`]).
+    performance_seen: u32,
     pub fills: u64,
     pub resets: u64,
     /// Resets because a half's shadow frames ran out.
@@ -850,6 +854,7 @@ pub unsafe fn install(config: Config) -> Result<HostOwner> {
             timer_lvt: None,
             ring,
             fills: 0,
+            performance_seen: 0,
             native_ticks: 0,
             native_stamps: [0; 2],
             outside: stela_boot_core::exit_times::ExitTimes::new(),
@@ -1086,6 +1091,22 @@ pub(super) fn clock() -> stela_engine::machine::engine::HostClock {
     state().clock.sample(rdtsc(), |features| unsafe {
         stela_boot_core::host_clock::Reading::take(features)
     })
+}
+
+/// Take the balanced request on this PE's processor where the cores' request
+/// changed since it last asked (`stela_boot_core::cpu_balance`): where it
+/// waits, and where it publishes its counts, as a PE that is busy for
+/// minutes, which is what holds a laptop at its power limit, may not wait.
+pub(super) fn follow_performance() {
+    // SAFETY: CPL0 on this PE's own processor between two runs of its
+    // guest; it asked for its speed when it started, and nothing else on it
+    // writes its P-state registers.
+    unsafe {
+        stela_boot_core::host_performance::follow(
+            &mut state().performance_seen,
+            &mut pmu::PerformanceRegisters,
+        );
+    }
 }
 
 /// From `now` (a TSC reading) this core does the host's work between two
@@ -1537,10 +1558,15 @@ impl State {
         self.lower_used[entry / 64] |= 1 << (entry % 64);
     }
 
+    /// Root entry `entry` of the upper half may be in use.
+    fn record_upper(&mut self, entry: usize) {
+        self.upper_used[entry / 64] |= 1 << (entry % 64);
+    }
+
     /// A fill made the current set's upper root entry `entry` of root
     /// `view` `value`: every set of the same rights shares the table.
     fn share_upper(&mut self, view: usize, entry: usize, value: u64) {
-        self.upper_used[entry / 64] |= 1 << (entry % 64);
+        self.record_upper(entry);
         let Some((_, rights)) = self.sets[self.set].key else {
             return;
         };

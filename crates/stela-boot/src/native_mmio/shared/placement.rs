@@ -19,8 +19,11 @@ impl Source {
     /// window the firmware's root bridges report and inside every bridge
     /// window above the function, clear of `firmware`'s claims, of every
     /// entry of the memory map, of every BAR, ROM and bridge window the
-    /// census read and of this source's reservations. Logs what it placed
-    /// or why it placed nothing.
+    /// census read and of this source's reservations. Where that leaves no
+    /// room, a BAR counts as no larger than its root bridge's window can
+    /// hold, and then other root bridges' windows count no more
+    /// ([`placement::Claims::rounds`]). Logs what it placed or why it
+    /// placed nothing, with the widest claim over each window it found full.
     ///
     /// # Safety
     /// The caller owns the function and programs the returned span into
@@ -94,30 +97,57 @@ impl Source {
         for bridge in &fabric.upstream {
             windows = placement::intersect(&windows, &bridge.admitting(request));
         }
-        let mut claimed = firmware.claimed.clone();
-        claimed.extend(fabric.claimed);
-        claimed.extend(wire.memory().iter().map(|entry| entry.start..entry.end));
+        let mut exact = firmware.claimed.clone();
+        exact.extend(fabric.claimed);
+        exact.extend(wire.memory().iter().map(|entry| entry.start..entry.end));
+        let claims = placement::Claims {
+            exact,
+            beside: fabric.beside,
+            elsewhere: fabric.elsewhere,
+            others: firmware.others.clone(),
+        };
+        let list = |each: &dyn Fn(&Range<u64>) -> String| {
+            windows.iter().take(8).map(each).collect::<String>()
+        };
+        let full = || {
+            list(&|window| match claims.widest(window) {
+                Some((claim, by)) => alloc::format!(
+                    " {:#x}-{:#x} by {:#x}-{:#x} ({by})",
+                    window.start,
+                    window.end - 1,
+                    claim.start,
+                    claim.end - 1
+                ),
+                None => alloc::format!(" {:#x}-{:#x} by nothing", window.start, window.end - 1),
+            })
+        };
+        let rounds = claims.rounds(&firmware.windows);
+        let mut round = 0;
+        // Spans another owner holds, stepped over in every round.
+        let mut stepped: Vec<Range<u64>> = Vec::new();
         let kind = if request.prefetchable {
             ResourceKind::PrefetchableMemory
         } else {
             ResourceKind::Registers
         };
         for _ in 0..RETRIES {
+            let mut claimed = rounds[round].clone();
+            claimed.extend(stepped.iter().cloned());
             let span = match placement::place(&windows, &claimed, request) {
                 Ok(span) => span,
+                Err(placement::Refusal::NoRoom(_)) if round + 1 < placement::ROUNDS => {
+                    round += 1;
+                    continue;
+                }
                 Err(refusal) => {
-                    let mut listed = String::new();
-                    for window in windows.iter().take(8) {
-                        listed.push_str(&alloc::format!(
-                            " {:#x}-{:#x}",
-                            window.start,
-                            window.end - 1
-                        ));
-                    }
+                    let listed = list(&|window| {
+                        alloc::format!(" {:#x}-{:#x}", window.start, window.end - 1)
+                    });
                     return Err(refuse(
                         &alloc::format!(
-                            "{refusal} (windows:{listed}; {} claimed ranges)",
-                            claimed.len()
+                            "{refusal} (windows:{listed}; {} claimed ranges; most taken:{})",
+                            claimed.len(),
+                            full()
                         ),
                         "no free span",
                     ));
@@ -143,10 +173,22 @@ impl Source {
                         window.end - 1,
                         claimed.len()
                     ));
+                    if round != 0 {
+                        let rule = if round == 1 {
+                            "with each BAR as large as its root bridge's window can hold"
+                        } else {
+                            "with other root bridges' windows left out too"
+                        };
+                        crate::output::arguments(format_args!(
+                            "HOST PCI {address} BAR{index} placed {rule}, as its windows read \
+                             full at first:{}\n",
+                            full()
+                        ));
+                    }
                     return Ok(resource);
                 }
                 // Another owner holds it: step over it.
-                Err(Error::ResourceConflict) => claimed.push(span),
+                Err(Error::ResourceConflict) => stepped.push(span),
                 Err(error) => {
                     return Err(refuse(
                         &alloc::format!("reserving {:#x}: {error:?}", span.start),

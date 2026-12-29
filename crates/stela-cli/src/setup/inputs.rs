@@ -35,6 +35,24 @@ pub(super) fn names(
     (environment.bundle_inputs)(&mut archive, model)
 }
 
+/// Whether the archive or image at `ipsw` holds every member this stela
+/// reads to prepare `model`'s bundles. An earlier version's boot files may
+/// not: 0.6.5 kept the erase restore's alone, and 0.6.6 reads the update
+/// restore's too.
+pub(super) fn complete(environment: &Environment<'_>, ipsw: &Path, model: &str) -> bool {
+    let Ok(names) = names(environment, ipsw, model) else {
+        return false;
+    };
+    fs::File::open(ipsw)
+        .ok()
+        .and_then(|file| zip::ZipArchive::new(file).ok())
+        .is_some_and(|archive| {
+            names
+                .iter()
+                .all(|name| archive.index_for_name(name).is_some())
+        })
+}
+
 /// Whether `record` keeps inputs: its installs stream the image.
 fn wanted(record: &Record) -> bool {
     record.install_kind() == super::InstallImage::Network
@@ -57,12 +75,7 @@ pub(super) fn kept(
     {
         return None;
     }
-    let names = names(environment, &path, model).ok()?;
-    let archive = zip::ZipArchive::new(fs::File::open(&path).ok()?).ok()?;
-    names
-        .iter()
-        .all(|name| archive.index_for_name(name).is_some())
-        .then_some(path)
+    complete(environment, &path, model).then_some(path)
 }
 
 /// The bytes keeping `ipsw`'s inputs for `build` takes on `record`'s USB:

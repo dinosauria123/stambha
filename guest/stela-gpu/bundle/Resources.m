@@ -1,6 +1,8 @@
 /* Buffers, textures, samplers, heaps, events and counters. */
 #include "Bundle.h"
 
+#include <stdatomic.h>
+
 #define PAGE 0x4000ull
 
 static uint64_t page_aligned(uint64_t length)
@@ -348,9 +350,6 @@ NSUInteger stela_purgeable_state(NSUInteger *slot, NSUInteger state)
 		_resourceID = response->resource_id;
 		_sparse = response->sparse != 0;
 		_copied = response->copied != 0;
-		if (_copied) {
-			[device noteCopied:self];
-		}
 		_firstMipmapInTail = response->first_mipmap_in_tail;
 		_tailSizeInBytes = response->tail_size;
 		_textureType = record->texture_type;
@@ -436,9 +435,26 @@ NSUInteger stela_purgeable_state(NSUInteger *slot, NSUInteger state)
 	return 0;
 }
 
+/* A shader reaches a texture no command names only through this: a video
+ * frame Core Animation binds by name alone is not reported while its decoder
+ * writes it, which copied each frame half written for nothing. */
 - (MTLResourceID)gpuResourceID
 {
+	StelaGPUTexture *root = [self copiedRoot];
+	if (root && !atomic_load(&root->_reportsSeeds)) {
+		[_device noteCopied:root];
+		atomic_store(&root->_reportsSeeds, true);
+	}
 	return (MTLResourceID){_resourceID};
+}
+
+- (StelaGPUTexture *)copiedRoot
+{
+	StelaGPUTexture *root = self;
+	while (root->_parent) {
+		root = root->_parent;
+	}
+	return root->_copied ? root : nil;
 }
 
 - (MTLTextureSwizzleChannels)swizzle

@@ -1462,3 +1462,55 @@ fn performance_cores_the_firmware_lists_last_are_taken_first() {
     single[0].flags |= BSP;
     assert_eq!(first(&single), [0x0, 0x2, 0x4, 0x6, 0x8, 0xa, 0xc, 0xe]);
 }
+
+/// lunarsheep-125's P8Z68-V PRO (i7-2600K, 2011 AMI firmware) has no UEFI
+/// MP Services: its MADT lists the eight threads, APIC IDs 0-7, with
+/// unused entries disabled. The boot processor alone runs a PE; every other
+/// enabled processor gets INIT at the handoff.
+#[test]
+fn a_madt_inventory_runs_the_boot_processor_and_stops_the_rest() {
+    let mut madt = vec![0u8; 44];
+    madt[..4].copy_from_slice(b"APIC");
+    let lapic = |uid: u8, id: u8, flags: u32| {
+        let mut entry = vec![0, 8, uid, id];
+        entry.extend_from_slice(&flags.to_le_bytes());
+        entry
+    };
+    for id in [0u8, 2, 4, 6, 1, 3, 5, 7] {
+        madt.extend(lapic(id + 1, id, 1));
+    }
+    // A disabled slot, a repeated ID, an I/O APIC and an x2APIC entry.
+    madt.extend(lapic(9, 8, 0));
+    madt.extend(lapic(10, 2, 1));
+    madt.extend([1, 12, 2, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0]);
+    let mut x2apic = vec![9, 16, 0, 0];
+    x2apic.extend_from_slice(&0x20u32.to_le_bytes());
+    x2apic.extend_from_slice(&1u32.to_le_bytes());
+    x2apic.extend_from_slice(&11u32.to_le_bytes());
+    madt.extend(x2apic);
+    let length = madt.len() as u32;
+    madt[4..8].copy_from_slice(&length.to_le_bytes());
+
+    let mut processors = madt_inventory(&madt, 0).unwrap();
+    let ids: Vec<_> = processors
+        .iter()
+        .map(|processor| processor.apic_id)
+        .collect();
+    assert_eq!(ids, [0, 2, 4, 6, 1, 3, 5, 7, 0x20]);
+    place_by_apic_id(&mut processors, Some((1, 4)));
+    assert_eq!(select(&processors), Ok(vec![0]));
+    let stopped: Vec<_> = enabled_unselected(&processors, &[0]).unwrap().collect();
+    assert_eq!(stopped, [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(
+        assignment_count(None, select(&processors).unwrap().len()).unwrap(),
+        1
+    );
+
+    // A boot processor the table does not list, or a cut table, gives none.
+    assert!(madt_inventory(&madt, 9).is_none());
+    assert!(madt_inventory(&madt[..40], 0).is_none());
+    // An entry running past the table's length is malformed.
+    let mut cut = madt.clone();
+    cut[4..8].copy_from_slice(&(length - 4).to_le_bytes());
+    assert!(madt_inventory(&cut, 0).is_none());
+}
